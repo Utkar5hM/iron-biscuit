@@ -7,7 +7,7 @@
 
 use crate::image::Region;
 use crate::pe::{self, Headers, Mapped};
-use crate::process::{Process, installed, lock};
+use crate::process::{Process, ShimRecord, installed, lock};
 use crate::registry::{ExportKey, INTERPOSED, ModuleKind, Target};
 use crate::{LoadError, trap};
 use std::collections::HashMap;
@@ -134,7 +134,7 @@ impl Process {
 
     /// The canonical module name behind a handle we gave out, and whether it is a shim module.
     fn module_of(&self, h: usize) -> Option<(Box<str>, bool)> {
-        if let Some(r) = self.shims.iter().find(|r| r as *const _ as usize == h) {
+        if let Some(r) = self.shims.iter().find(|r| std::ptr::from_ref::<ShimRecord>(r) as usize == h) {
             return Some((r.name.clone(), true));
         }
         lock(&self.hosts).iter().find(|(_, x)| *x == h).map(|(n, _)| (n.clone(), false))

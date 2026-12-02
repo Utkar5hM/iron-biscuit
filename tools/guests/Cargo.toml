@@ -1,0 +1,37 @@
+[package]
+name = "biscuit-guests"
+description = "Slice 6 verification targets (Stage 6C): PE64 guest fixtures built from Rust source into target/, never committed. Not part of the runtime."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The fixture ABI shared by the guests and the harnesses (no_std, plain data).
+[lib]
+name = "biscuit_guests"
+path = "src/lib.rs"
+doctest = false
+
+# Boots every service and the aliasing engine through the loader (spec 17 §7.1 and §7.2).
+[[bin]]
+name = "guest1"
+path = "src/guest1/main.rs"
+test = false
+bench = false
+
+# Imports one unimplemented export and calls it with four recognizable arguments (spec 17 §7.3).
+[[bin]]
+name = "guest1-trap"
+path = "src/trap/main.rs"
+test = false
+bench = false
+
+[dev-dependencies]
+biscuit-mem = { path = "../../crates/mem" }
+biscuit-os = { path = "../../crates/os", features = ["fault-injection"] }
+biscuit-svc = { path = "../../crates/svc" }
+windows-sys = { workspace = true, features = ["Win32_System_Diagnostics_Debug", "Win32_System_LibraryLoader"] }
+
+[lints]
+workspace = true

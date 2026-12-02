@@ -39,6 +39,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "biscuit-guests"
+version = "0.0.0"
+dependencies = [
+ "biscuit-mem",
+ "biscuit-os",
+ "biscuit-svc",
+ "windows-sys",
+]
+
+[[package]]
 name = "biscuit-isa"
 version = "0.0.0"
 
@@ -123,6 +133,21 @@ dependencies = [
  "biscuit-isa",
  "biscuit-lift",
  "biscuit-mem",
+ "windows-sys",
+]
+
+[[package]]
+name = "biscuit-slice6-load"
+version = "0.0.0"
+dependencies = [
+ "ash",
+ "biscuit-gpu",
+ "biscuit-guests",
+ "biscuit-isa",
+ "biscuit-lift",
+ "biscuit-mem",
+ "biscuit-os",
+ "biscuit-svc",
  "windows-sys",
 ]
 

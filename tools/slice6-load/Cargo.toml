@@ -1,0 +1,28 @@
+[package]
+name = "biscuit-slice6-load"
+description = "Slice 6 gate harness (Stage 6C): the source-built guest booted through the loader on a live device, aliased pages published through the visibility boundary into a sparse window and read back byte-exact. Not part of the runtime."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "slice6-load"
+path = "src/main.rs"
+
+[dependencies]
+ash.workspace = true
+biscuit-gpu = { path = "../../crates/gpu", features = ["fault-injection"] }
+biscuit-guests = { path = "../guests" }
+biscuit-isa = { path = "../../crates/isa" }
+biscuit-lift = { path = "../../crates/lift" }
+biscuit-mem = { path = "../../crates/mem" }
+biscuit-os = { path = "../../crates/os" }
+biscuit-svc = { path = "../../crates/svc" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
+
+[lints]
+workspace = true
