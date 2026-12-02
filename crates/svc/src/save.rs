@@ -161,18 +161,19 @@ unsafe extern "system" fn XGameSaveSubmitBlobWrite(
     update: usize,
     name: *const c_char,
     data: *const u8,
-    len: usize,
+    byte_count: usize,
 ) -> Hresult {
     // SAFETY: guest string, NULL-checked inside.
     let Some(name) = (unsafe { cstr(name) }) else { return E_INVALIDARG };
-    if (data.is_null() && len != 0) || u32::try_from(len).is_err() {
+    // `byteCount` is a `size_t` [A]; a blob's recorded size (`XGameSaveBlobInfo::size`) is a `u32`, so larger is refused.
+    if (data.is_null() && byte_count != 0) || u32::try_from(byte_count).is_err() {
         return E_INVALIDARG;
     }
-    let bytes = if len == 0 {
+    let bytes = if byte_count == 0 {
         Vec::new()
     } else {
-        // SAFETY: `data` is non-NULL and readable for `len` bytes per the guest's contract; copied before returning.
-        unsafe { std::slice::from_raw_parts(data, len) }.to_vec()
+        // SAFETY: `data` is non-NULL and readable for `byte_count` bytes per the guest's contract; copied before returning.
+        unsafe { std::slice::from_raw_parts(data, byte_count) }.to_vec()
     };
     queue(update, name, Some(bytes))
 }

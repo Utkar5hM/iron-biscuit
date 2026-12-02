@@ -68,12 +68,13 @@ const FORWARDS: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// Declares `kernelx.dll` as a shim module, allow-lists the three System32 DLLs it forwards to, and registers the
-/// K1 and K2 shims and every K2 forward. This call is the exact `kernelx` surface.
+/// Declares `kernelx.dll` as a shim module, the three System32 DLLs it forwards to as forward targets (a guest
+/// import of them traps; only the K2 forwards reach them), and registers the K1 and K2 shims and every K2 forward.
+/// This call is the exact `kernelx` surface.
 pub fn register_kernelx(reg: &mut Registry) -> Result<(), RegistryError> {
     reg.shim(KERNELX)?;
     for dll in [KERNEL32, KERNELBASE, NTDLL] {
-        reg.system(dll)?;
+        reg.forward_target(dll)?;
     }
     let shims: [(&str, usize); 10] = [
         ("VirtualAlloc2", mem::VirtualAlloc2 as *const () as usize),
@@ -197,4 +198,23 @@ unsafe extern "system" fn ExitProcess(code: u32) -> ! {
     let _ = std::io::stdout().flush();
     // SAFETY: the guest asked for it.
     unsafe { host::ExitProcess(code) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use biscuit_loader::Coverage;
+
+    /// The System32 DLLs behind the K2 forwards are forward targets: a guest import of them is a trap, never a
+    /// wholesale System32 export, while the `kernelx` forwards still reach them.
+    #[test]
+    fn system32_modules_are_forward_targets_only() {
+        let mut reg = Registry::new();
+        assert_eq!(register_kernelx(&mut reg), Ok(()));
+        let cov = |dll: &str, name: &str| reg.coverage(dll, &ExportKey::Name(name.into()));
+        assert_eq!(cov(KERNEL32, "MapViewOfFile3"), Coverage::Trap);
+        assert_eq!(cov(KERNEL32, "CreateThread"), Coverage::Trap);
+        assert_eq!(cov(NTDLL, "LdrLoadDll"), Coverage::Trap);
+        assert_eq!(cov(KERNELX, "QueryPerformanceCounter"), Coverage::Forward);
+    }
 }

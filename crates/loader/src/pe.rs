@@ -17,6 +17,8 @@ pub(crate) const RELOCS_STRIPPED: u16 = 0x0001;
 const MAX_SECTIONS: usize = 96;
 const MAX_DESCRIPTORS: usize = 1 << 14;
 const MAX_THUNKS: usize = 1 << 16;
+/// Imports across every static and delay descriptor: descriptors that share one thunk table cannot multiply it.
+const MAX_TOTAL_IMPORTS: usize = 1 << 16;
 const MAX_CALLBACKS: usize = 1 << 12;
 
 /// One section header, `VirtualSize = 0` already replaced by `SizeOfRawData`.
@@ -229,6 +231,9 @@ fn thunks(v: &impl View, dll: &str, delay: bool, lookup: u32, iat: u32, out: &mu
         };
         let slot = iat.checked_add(8 * k).ok_or(LoadError::BadImport(iat))?;
         v.at(slot, 8)?;
+        if out.len() >= MAX_TOTAL_IMPORTS {
+            return Err(LoadError::BadImport(at));
+        }
         out.push(Import { dll: dll.into(), delay, key, iat: slot });
     }
     Err(LoadError::BadImport(lookup))

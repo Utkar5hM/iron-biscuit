@@ -3,13 +3,24 @@
 //! The harness passes the guest one [`HostTable`] as the only argument of its entry point, so a guest needs no
 //! harness-only import: every import of `guest1` is a real `kernelx`, `xgameruntime`, `gameinput` or `xaudio2_9` name
 //! and `biscuit-inspect --deny-trap` passes on it. Plain data only: `no_std`, no unsafe.
+//!
+//! The executables themselves are built from `bins/` (a nested workspace with `panic = "abort"`) by `build.rs`;
+//! [`GUEST1_EXE`] and [`GUEST1_TRAP_EXE`] are their paths (empty inside that nested build and off Windows MSVC).
 
 #![no_std]
+
+/// Path of the built `guest1.exe`.
+pub const GUEST1_EXE: &str = env!("BISCUIT_GUEST1_EXE");
+/// Path of the built `guest1-trap.exe`.
+pub const GUEST1_TRAP_EXE: &str = env!("BISCUIT_GUEST1_TRAP_EXE");
 
 /// `HostTable::mode`: boot every service of spec 17 §7.1.
 pub const MODE_SERVICES: u32 = 0;
 /// `HostTable::mode`: the aliasing scenario of spec 17 §7.2, in the phases below.
 pub const MODE_ALIAS: u32 = 1;
+/// `HostTable::mode`: the one planted dynamic miss (`GetProcAddress` of `xgameruntime.dll!NonExistentExport`), which
+/// counts exactly one loader probe. Never part of a clean boot, so clean boots report 0 probes (spec 17 §8).
+pub const MODE_PROBE: u32 = 2;
 
 /// Aliasing phase 0: allocate, map both aliases, write through A, verify through B, remap, publish set 1.
 pub const PHASE_SETUP: u32 = 0;
@@ -113,7 +124,7 @@ pub const fn pattern(i: u64, seed: u64) -> u64 {
 pub struct HostTable {
     /// `size_of::<HostTable>()` (the guest refuses a table of another size).
     pub size: u32,
-    /// `MODE_SERVICES` or `MODE_ALIAS`.
+    /// `MODE_SERVICES`, `MODE_ALIAS` or `MODE_PROBE`.
     pub mode: u32,
     /// Aliasing phase.
     pub phase: u32,

@@ -9,18 +9,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-/// The guest to boot: `--guest`, else `guest1.exe` next to this executable (Cargo puts both in `target/<profile>`).
+/// The guest to boot: `--guest`, else the `guest1.exe` that `biscuit-guests` built with this executable.
 pub fn guest_path(arg: Option<&Path>) -> Res<PathBuf> {
     if let Some(p) = arg {
         return Ok(p.to_path_buf());
     }
-    let exe = std::env::current_exe()?;
-    let dir = exe.parent().ok_or("this executable has no directory")?;
-    let found = [dir.to_path_buf(), dir.join("..").join("release"), dir.join("..").join("debug")]
-        .into_iter()
-        .map(|d| d.join("guest1.exe"))
-        .find(|p| p.is_file());
-    found.ok_or_else(|| "guest1.exe not found next to slice6-load.exe: run `cargo build -p biscuit-guests` or pass --guest".into())
+    let built = Path::new(biscuit_guests::GUEST1_EXE);
+    if built.is_file() {
+        return Ok(built.to_path_buf());
+    }
+    Err(format!("guest1.exe not found at `{}`: rebuild slice6-load (it builds the guests) or pass --guest", built.display()).into())
 }
 
 /// One boot in this process: prints `boot-once ...` and returns whether it passed.
@@ -46,7 +44,7 @@ pub fn boot_once(guest: &Path) -> Res<bool> {
         boot.failures,
         boot.leaks
     );
-    Ok(boot.ok() && boot.traps == 0)
+    Ok(boot.ok() && boot.traps == 0 && boot.probes == 0)
 }
 
 fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
@@ -63,7 +61,7 @@ pub fn run(guest: &Path, n: u32) -> Res<bool> {
         let text = String::from_utf8_lossy(&out.stdout);
         let line = text.lines().find(|l| l.starts_with("boot-once "));
         let ok = out.status.success()
-            && line.is_some_and(|l| field(l, "ok") == Some("true") && field(l, "traps") == Some("0") && field(l, "probes") == Some("1") && field(l, "trampolines") == Some("0"));
+            && line.is_some_and(|l| field(l, "ok") == Some("true") && field(l, "traps") == Some("0") && field(l, "probes") == Some("0") && field(l, "trampolines") == Some("0"));
         let Some(line) = line.filter(|_| ok) else {
             bad += 1;
             println!("boot {i}: FAILED (exit {:?}): {}{}", out.status.code(), text.trim(), String::from_utf8_lossy(&out.stderr).trim());
@@ -80,7 +78,7 @@ pub fn run(guest: &Path, n: u32) -> Res<bool> {
     let fast = l99 < Duration::from_millis(10);
     let pass = bad == 0 && !digests.is_empty() && identical && fast;
     println!(
-        "boots: {n} requested, {} passed, {bad} failed; results identical: {identical} (digest {}); traps 0, probes 1 each (the planted dynamic miss)",
+        "boots: {n} requested, {} passed, {bad} failed; results identical: {identical} (digest {}); traps 0, probes 0 each",
         digests.len(),
         digests.first().map_or("-", String::as_str)
     );

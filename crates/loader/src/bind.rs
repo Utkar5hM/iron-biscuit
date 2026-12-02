@@ -2,8 +2,8 @@
 //! interposed `GetProcAddress`, `GetModuleHandle*`, `LoadLibrary*` and `FreeLibrary` (N1) [A Win32].
 //!
 //! A guest string never reaches the host search path: System modules load by full System32 path with
-//! `LOAD_LIBRARY_SEARCH_SYSTEM32`, shim modules are never looked up on the host, and every other name fails with
-//! `ERROR_MOD_NOT_FOUND`.
+//! `LOAD_LIBRARY_SEARCH_SYSTEM32`, shim modules are never looked up on the host, and every other name (forward-target
+//! modules included) fails with `ERROR_MOD_NOT_FOUND`.
 
 use crate::image::Region;
 use crate::pe::{self, Headers, Mapped};
@@ -16,7 +16,7 @@ use windows_sys::Win32::Foundation::{
     ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_MOD_NOT_FOUND, ERROR_PROC_NOT_FOUND, SetLastError,
 };
 use windows_sys::Win32::System::LibraryLoader::{
-    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GetModuleHandleExW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
@@ -31,14 +31,14 @@ impl Process {
 
     fn resolve_canonical(&self, dll: &str, key: &ExportKey) -> Option<usize> {
         match (self.reg.kind(dll)?, self.reg.target(dll, key)) {
+            (ModuleKind::ForwardTarget, _) | (ModuleKind::Shim, None) => None,
             (_, Some(Target::Shim(f))) => Some(*f),
             (_, Some(Target::Forward(sys, name))) => self.host_export(sys, &ExportKey::Name(name.clone())),
             (ModuleKind::System, None) => self.host_export(dll, key),
-            (ModuleKind::Shim, None) => None,
         }
     }
 
-    /// N3: the host handle of the allow-listed System module `sys`, loaded once by full System32 path.
+    /// N3: the host handle of the System or forward-target module `sys`, loaded once by full System32 path.
     fn host_module(&self, sys: &str) -> Option<usize> {
         let mut hosts = lock(&self.hosts);
         if let Some((_, h)) = hosts.iter().find(|(n, _)| &**n == sys) {
@@ -79,6 +79,7 @@ impl Process {
         match self.reg.kind(canonical) {
             Some(ModuleKind::Shim) => self.shim_handle(canonical),
             Some(ModuleKind::System) => self.host_module(canonical).unwrap_or(0),
+            Some(ModuleKind::ForwardTarget) => 0,
             None => self.guest_base(Some(canonical)).unwrap_or(0) as usize,
         }
     }
@@ -132,12 +133,34 @@ impl Process {
         }
     }
 
-    /// The canonical module name behind a handle we gave out, and whether it is a shim module.
+    /// The canonical module name behind a handle we gave out, and whether it is a shim module. Host handles of
+    /// forward-target modules were never given out and are not recognized.
     fn module_of(&self, h: usize) -> Option<(Box<str>, bool)> {
         if let Some(r) = self.shims.iter().find(|r| std::ptr::from_ref::<ShimRecord>(r) as usize == h) {
             return Some((r.name.clone(), true));
         }
-        lock(&self.hosts).iter().find(|(_, x)| *x == h).map(|(n, _)| (n.clone(), false))
+        let hosts = lock(&self.hosts);
+        let system = hosts.iter().find(|(n, x)| *x == h && self.reg.kind(n) == Some(ModuleKind::System));
+        system.map(|(n, _)| (n.clone(), false))
+    }
+}
+
+impl Process {
+    /// `GetModuleHandleEx(FROM_ADDRESS)`: a loaded guest image, a shim module record, or a System module we gave out;
+    /// any other host module (the harness, a driver, a forward target) is never revealed. 0 when none matches.
+    fn handle_from_address(&self, addr: usize) -> usize {
+        if let Some(base) = self.guest_containing(addr as u64) {
+            return base as usize;
+        }
+        if self.module_of(addr).is_some_and(|(_, shim)| shim) {
+            return addr;
+        }
+        let mut host: *mut c_void = std::ptr::null_mut();
+        let query = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+        // SAFETY: an address query with no reference taken (no string reaches the host search path); `host` is our local.
+        let ok = unsafe { GetModuleHandleExW(query, addr as *const u16, &mut host) };
+        let h = host as usize;
+        if ok != 0 && self.module_of(h).is_some() { h } else { 0 }
     }
 }
 
@@ -272,23 +295,13 @@ unsafe fn handle_ex(flags: u32, name: Result<Option<String>, ()>, addr: usize, o
         return fail(ERROR_INVALID_PARAMETER, 0);
     }
     let h = if flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS != 0 {
-        match installed().and_then(|p| p.guest_containing(addr as u64)) {
-            Some(base) => base as *const () as usize,
-            None => {
-                let mut host: *mut c_void = std::ptr::null_mut();
-                // SAFETY: an address query (no string reaches the host search path); `host` is our local.
-                let ok = unsafe { GetModuleHandleExW(flags, addr as *const u16, &mut host) };
-                // SAFETY: caller contract on `out`.
-                unsafe { *out = host as usize };
-                return ok;
-            }
-        }
+        installed().map_or(0, |p| p.handle_from_address(addr))
     } else {
         by_name(name)
     };
     // SAFETY: caller contract on `out`.
     unsafe { *out = h };
-    i32::from(h != 0)
+    if h == 0 { fail(ERROR_MOD_NOT_FOUND, 0) } else { 1 }
 }
 
 /// # Safety

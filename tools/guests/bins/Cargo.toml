@@ -1,0 +1,57 @@
+# The two Slice 6 guest executables (spec 17 §7), in their own workspace so `panic = "abort"` (which stable Rust
+# needs to link a `#![no_std]` PE) never reaches the main workspace. Built by `tools/guests/build.rs` into its
+# `OUT_DIR`, never committed; not a member of the root workspace.
+[workspace]
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+mem_forget = "deny"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+
+[package]
+name = "biscuit-guest-bins"
+description = "Slice 6 PE64 guest fixtures (Stage 6C), built from source by tools/guests/build.rs. Not part of the runtime."
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+publish = false
+autobins = false
+
+# Boots every service and the aliasing engine through the loader (spec 17 §7.1 and §7.2).
+[[bin]]
+name = "guest1"
+path = "src/guest1/main.rs"
+test = false
+bench = false
+
+# Imports one unimplemented export and calls it with four recognizable arguments (spec 17 §7.3).
+[[bin]]
+name = "guest1-trap"
+path = "src/trap/main.rs"
+test = false
+bench = false
+
+# The fixture ABI shared with the harnesses (`no_std`, plain data).
+[dependencies]
+biscuit-guests = { path = ".." }
+
+[lints]
+workspace = true

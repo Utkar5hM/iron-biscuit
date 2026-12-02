@@ -1,5 +1,6 @@
 //! `MODE_SERVICES` (spec 17 §7.1): the loader, thread and exception checks, the task engine, `XSystem`, offline
-//! `XUser`, `XGameSave`, the absent-device sinks and a dynamic `GetProcAddress` miss.
+//! `XUser`, `XGameSave`, the absent-device sinks and dynamic lookup hits; `MODE_PROBE` is the one planted
+//! `GetProcAddress` miss ([`probe`]), kept out of the services boot so a clean boot counts 0 probes.
 
 use crate::api::*;
 use crate::{Shared, check, tasks, tls, wide};
@@ -259,8 +260,16 @@ fn dynamic_lookup() {
         check!(device() == EXPECT_DEVICE_TYPE);
     }
     SetLastError(0);
+    check!(GetModuleHandleW(MISSING_DLL.as_ptr()).is_null() && GetLastError() == ERROR_MOD_NOT_FOUND);
+}
+
+/// `MODE_PROBE`: the planted dynamic miss. `GetProcAddress` of an export `xgameruntime.dll` does not have returns NULL
+/// with `ERROR_PROC_NOT_FOUND` and counts one loader probe.
+pub fn probe() {
+    static RUNTIME: [u16; 17] = wide("xgameruntime.dll");
+    let module = GetModuleHandleW(RUNTIME.as_ptr());
+    check!(!module.is_null());
+    SetLastError(0);
     let missing = GetProcAddress(module, c"NonExistentExport".as_ptr());
     check!(missing.is_null() && GetLastError() == ERROR_PROC_NOT_FOUND);
-    SetLastError(0);
-    check!(GetModuleHandleW(MISSING_DLL.as_ptr()).is_null() && GetLastError() == ERROR_MOD_NOT_FOUND);
 }

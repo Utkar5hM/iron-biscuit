@@ -53,7 +53,7 @@ struct Log {
 }
 
 static LOG: Mutex<Log> = Mutex::new(Log { notes: Vec::new(), published: Vec::new(), drop_publish: false });
-/// The engine `host_publish` marks pages in; set by [`new_xmem`] (the `Arc` is kept alive by the caller).
+/// The engine `host_publish` marks pages in; set by [`new_xmem`] (the `Arc` is kept alive by its [`XmemGuard`]).
 static XMEM: AtomicPtr<Xmem> = AtomicPtr::new(std::ptr::null_mut());
 
 fn log() -> MutexGuard<'static, Log> {
@@ -74,8 +74,8 @@ unsafe extern "system" fn host_publish(addr: u64, bytes: u64) -> u32 {
         return 0; // the planted fault: accepted, never marked
     }
     let x = XMEM.load(Ordering::Acquire);
-    // SAFETY: `XMEM` points into the `Arc<Xmem>` that `new_xmem` returned, which the caller keeps alive until it
-    // calls `drop_xmem` (after the guest has stopped); `Xmem::publish` takes `&self` and is `Sync`.
+    // SAFETY: `XMEM` points into the `Arc<Xmem>` held by the `XmemGuard` that `new_xmem` returned, which nulls `XMEM`
+    // before it lets the `Arc` go (after the guest has stopped); `Xmem::publish` takes `&self` and is `Sync`.
     u32::from(x.is_null() || unsafe { &*x }.publish(addr, bytes).is_err())
 }
 
@@ -165,19 +165,38 @@ pub fn digest(runs: &[&Run]) -> u64 {
 
 // ---- engine and image lifetime ---------------------------------------------------------------------------------------
 
+/// The installed guest window. Dropping it uninstalls the engine from the `kernelx` shims (also on an early `?`
+/// return), so a failed run never leaves the next one `AlreadyInstalled`.
+pub struct XmemGuard(Arc<Xmem>);
+
+impl std::ops::Deref for XmemGuard {
+    type Target = Xmem;
+
+    fn deref(&self) -> &Xmem {
+        &self.0
+    }
+}
+
+impl Drop for XmemGuard {
+    fn drop(&mut self) {
+        XMEM.store(std::ptr::null_mut(), Ordering::Release);
+        drop(clear_xmem());
+    }
+}
+
 /// Reserves the guest window (before any Vulkan device exists, spec 17 §5.1) and installs it for the `kernelx` shims.
-pub fn new_xmem() -> Result<Arc<Xmem>, String> {
+pub fn new_xmem() -> Result<XmemGuard, String> {
     let x = Arc::new(Xmem::new(XmemConfig { window_bytes: WINDOW, lowest: 0, phys_budget: WINDOW }).map_err(|e| format!("xmem: {e}"))?);
     install_xmem(x.clone()).map_err(|e| format!("install_xmem: {e}"))?;
     XMEM.store(Arc::as_ptr(&x).cast_mut(), Ordering::Release);
-    Ok(x)
+    Ok(XmemGuard(x))
 }
 
 /// Uninstalls the engine and returns its final record counts.
-pub fn drop_xmem(x: Arc<Xmem>) -> XmemStats {
-    XMEM.store(std::ptr::null_mut(), Ordering::Release);
-    drop(clear_xmem());
-    x.stats()
+pub fn drop_xmem(x: XmemGuard) -> XmemStats {
+    let engine = x.0.clone();
+    drop(x);
+    engine.stats()
 }
 
 /// Loads `bytes` and runs the TLS process-attach callbacks.

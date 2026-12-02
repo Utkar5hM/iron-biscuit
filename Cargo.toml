@@ -32,9 +32,3 @@ mem_forget = "deny"
 
 [profile.release]
 debug = "line-tables-only"
-panic = "abort"
-
-# `tools/guests` builds `#![no_std]` PE executables, which stable Rust only links with `panic = "abort"`. Test targets and
-# their dependencies ignore this setting (they unwind), so `cargo test` is unchanged.
-[profile.dev]
-panic = "abort"

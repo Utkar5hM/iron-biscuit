@@ -40,7 +40,9 @@ pub(crate) fn valid_name(s: &str) -> bool {
         return false;
     }
     let base = s.split('.').next().unwrap_or(s).trim_end().to_ascii_uppercase();
-    let numbered = |p: &str| base.strip_prefix(p).is_some_and(|d| d.len() == 1 && matches!(d.as_bytes()[0], b'1'..=b'9'));
+    // `COM0`..`COM9` and `LPT0`..`LPT9`, plus the superscript digits Windows also treats as device suffixes.
+    let digit = |c: char| c.is_ascii_digit() || matches!(c, '\u{00B9}' | '\u{00B2}' | '\u{00B3}');
+    let numbered = |p: &str| base.strip_prefix(p).is_some_and(|d| d.chars().count() == 1 && d.chars().all(digit));
     !(RESERVED.contains(&base.as_str()) || numbered("COM") || numbered("LPT"))
 }
 

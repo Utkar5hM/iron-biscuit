@@ -151,7 +151,7 @@ unsafe extern "system" {
     pub safe fn XGameSaveCloseContainer(container: usize);
     pub safe fn XGameSaveCreateUpdate(container: usize, display: *const c_char, out: *mut usize) -> i32;
     pub safe fn XGameSaveCloseUpdate(update: usize);
-    pub safe fn XGameSaveSubmitBlobWrite(update: usize, name: *const c_char, data: *const u8, len: usize) -> i32;
+    pub safe fn XGameSaveSubmitBlobWrite(update: usize, name: *const c_char, data: *const u8, byte_count: usize) -> i32;
     pub safe fn XGameSaveSubmitBlobDelete(update: usize, name: *const c_char) -> i32;
     pub safe fn XGameSaveSubmitUpdate(update: usize) -> i32;
     pub safe fn XGameSaveReadBlobDataAsync(container: usize, names: *const *const c_char, count: u32, block: *mut AsyncBlock) -> i32;

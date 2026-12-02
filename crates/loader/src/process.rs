@@ -59,7 +59,9 @@ pub fn install(registry: Registry, opts: ProcessOptions) -> Result<&'static Proc
     if PROCESS.get().is_some() {
         return Err(LoadError::AlreadyInstalled);
     }
-    std::fs::create_dir_all(&opts.scratch).map_err(|e| LoadError::Options(os_code(&e)))?;
+    // T1 loads the donor by full path: a relative `scratch` would let `LoadLibraryExW` search for it.
+    let scratch = std::path::absolute(&opts.scratch).map_err(|e| LoadError::Options(os_code(&e)))?;
+    std::fs::create_dir_all(&scratch).map_err(|e| LoadError::Options(os_code(&e)))?;
     let log = match &opts.trap_log {
         Some(p) => Some(std::fs::OpenOptions::new().create(true).append(true).open(p).map_err(|e| LoadError::Options(os_code(&e)))?),
         None => None,
@@ -68,7 +70,7 @@ pub fn install(registry: Registry, opts: ProcessOptions) -> Result<&'static Proc
     names.sort_unstable();
     let shims = names.into_iter().map(|n| ShimRecord { name: n.into() }).collect();
     let p = Process {
-        scratch: opts.scratch,
+        scratch,
         on_trap: opts.on_trap,
         log: Mutex::new(log),
         traps: AtomicU64::new(0),

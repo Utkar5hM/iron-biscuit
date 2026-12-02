@@ -18,8 +18,8 @@ use std::process::{Command, Output};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
-const GUEST1: &str = env!("CARGO_BIN_EXE_guest1");
-const GUEST_TRAP: &str = env!("CARGO_BIN_EXE_guest1-trap");
+const GUEST1: &str = GUEST1_EXE;
+const GUEST_TRAP: &str = GUEST1_TRAP_EXE;
 const CHILD_ENV: &str = "BISCUIT_GUEST_CHILD";
 const IMAGE_BASE: u64 = 0x1_4000_0000;
 
@@ -88,6 +88,7 @@ fn guest1_services_boot_and_save_persistence() {
     let _g = serial();
     let w = world();
     let guest = bytes_of(GUEST1);
+    let probes = w.process.probes();
     let container = w.saves.join("CFG-0001").join(EXPECT_USER_ID.to_string()).join("slot1");
     let mut code_addr = 0;
     // Boot 1 commits the blobs and leaves them on disk; boot 2 (a fresh image) reads them and deletes them; boot 3
@@ -114,8 +115,23 @@ fn guest1_services_boot_and_save_persistence() {
         assert_eq!(w.process.traps(), 0);
     }
     assert!(!has_unwind_entry(code_addr));
-    assert!(w.process.probes() >= 3, "each boot probed the missing export once: {}", w.process.probes());
+    assert_eq!(w.process.probes(), probes, "a clean services boot makes no dynamic-lookup miss");
     let _ = std::fs::remove_dir_all(&w.saves);
+}
+
+/// `MODE_PROBE`, the planted dynamic miss: one `GetProcAddress` of a missing `xgameruntime.dll` export returns NULL
+/// with `ERROR_PROC_NOT_FOUND` and counts exactly one probe (and no trap).
+#[test]
+fn guest1_probe_mode_counts_exactly_one_probe() {
+    let _g = serial();
+    let w = world();
+    let (probes, traps) = (w.process.probes(), w.process.traps());
+    let image = boot::load(w.process, &bytes_of(GUEST1), BasePolicy::ForceRelocate).expect("load guest1");
+    let run = boot::call(&image, MODE_PROBE, 0, 0);
+    assert_eq!(run.code, 0, "probe mode: first failing check guest1 check id {}", run.code);
+    assert_eq!(w.process.probes(), probes + 1, "exactly the one planted miss");
+    assert_eq!(w.process.traps(), traps);
+    boot::retire(image).expect("retire");
 }
 
 // ---- 2. aliasing, boundary, publish ------------------------------------------------------------------------------
@@ -387,9 +403,15 @@ fn inspect(path: &str, deny_trap: bool) -> Output {
     static EXE: OnceLock<PathBuf> = OnceLock::new();
     let exe = EXE.get_or_init(|| {
         let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-        let ok = Command::new(cargo).args(["build", "--quiet", "-p", "biscuit-svc", "--bin", "biscuit-inspect"]).status().expect("cargo").success();
-        assert!(ok, "building biscuit-inspect");
-        Path::new(GUEST1).with_file_name("biscuit-inspect.exe")
+        let out = Command::new(cargo)
+            .args(["build", "--quiet", "--message-format=json", "-p", "biscuit-svc", "--bin", "biscuit-inspect"])
+            .output()
+            .expect("cargo");
+        assert!(out.status.success(), "building biscuit-inspect: {}", String::from_utf8_lossy(&out.stderr));
+        // Where Cargo put the bin, from its own artifact message (the build-dir layout varies between Cargo versions).
+        let json = String::from_utf8_lossy(&out.stdout);
+        let mut exe = json.lines().filter_map(|l| l.split_once("\"executable\":\"").and_then(|(_, rest)| rest.split_once('"'))).map(|(p, _)| p.replace("\\\\", "\\"));
+        PathBuf::from(exe.rfind(|p| p.ends_with("biscuit-inspect.exe")).expect("biscuit-inspect artifact"))
     });
     let mut cmd = Command::new(exe);
     cmd.arg(path);
@@ -512,7 +534,7 @@ fn isolated_boots_in_separate_processes_are_identical() {
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert_eq!(out.status.code(), Some(0), "boot {i}: {stdout}\n{}", String::from_utf8_lossy(&out.stderr));
         let line = stdout.find("boot-result ").map(|at| stdout[at..].lines().next().unwrap_or_default()).unwrap_or_else(|| panic!("no result: {stdout}"));
-        assert!(line.contains("ok=true traps=0 probes=1 "), "{line}");
+        assert!(line.contains("ok=true traps=0 probes=0 "), "{line}");
         digests.push(line.split_whitespace().nth(1).expect("digest").to_owned());
     }
     assert!(digests.windows(2).all(|w| w[0] == w[1]), "{digests:?}");

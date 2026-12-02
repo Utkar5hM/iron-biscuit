@@ -97,6 +97,7 @@ fn run_device(a: &Args, c: &Candidate, process: &'static Process, guest: &[u8]) 
     let planted = a.plant_drop_publish || a.plant_drop_epoch;
     let mut v = Verdict::default();
     // Spec 17 §5.1: the guest window is reserved before the Vulkan device exists, so the driver cannot take the address space.
+    // The guard uninstalls it on every return, so an early `?` never leaves the next device `AlreadyInstalled`.
     let xmem = boot::new_xmem()?;
     println!("guest window reserved before vkCreateDevice: {:#x} + {} MiB (below 2^40)", xmem.base(), xmem.bytes() >> 20);
     let win = if a.no_swapchain { None } else { Some(window::AppWindow::new(640, 360)?) };
@@ -198,8 +199,8 @@ fn win_was_used(a: &Args) -> bool {
 }
 
 /// Re-runs this command under the Khronos validation layer with synchronization validation and counts its reports. A clean
-/// run passes only with 0 `VUID-` and 0 `SYNC-HAZARD` reports; a planted run passes when it was detected (by the readback or
-/// by the layer).
+/// run passes only with 0 `VUID-` and 0 `SYNC-HAZARD` reports; a planted run passes only when the child exited 1 and
+/// printed `PLANT DETECTED`.
 fn validated(a: &Args) -> Res<bool> {
     let out = std::process::Command::new(std::env::current_exe()?)
         .args(std::env::args().skip(1))
@@ -236,8 +237,10 @@ fn validated(a: &Args) -> Res<bool> {
     }
     println!("validation: layer instances={loaded} VUID={vuid} SYNC-HAZARD={hazard} other={other}");
     if a.plant_drop_publish || a.plant_drop_epoch {
-        let seen = detected || vuid + hazard > 0;
-        println!("plant: {} (readback {}, validation layer {})", if seen { "DETECTED" } else { "NOT DETECTED" }, detected, vuid + hazard > 0);
+        // Only the child's own verdict counts: exit 1 together with its `PLANT DETECTED` line. Exit 3 (not detected),
+        // an error exit or validation reports unrelated to the plant never pass a planted run.
+        let seen = out.status.code() == Some(1) && detected;
+        println!("plant: {} (exit {:?}, readback {detected}, validation layer reports {})", if seen { "DETECTED" } else { "NOT DETECTED" }, out.status.code(), vuid + hazard);
         return Ok(seen);
     }
     Ok(out.status.success() && loaded >= 1 && vuid == 0 && hazard == 0 && other == 0)

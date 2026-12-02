@@ -1,7 +1,8 @@
 //! The one resolution table for static imports, delay imports and dynamic lookup (spec 17 §4.3).
 //!
-//! A module is declared once, as a **shim** (our exports only; never looked up on the host) or as a **system**
-//! module (an allow-listed System32 DLL, loaded by full path). Import names are normalized (N0) before every lookup:
+//! A module is declared once, as a **shim** (our exports only; never looked up on the host), as a **system**
+//! module (an allow-listed System32 DLL, loaded by full path), or as a **forward target** (a System32 DLL that only
+//! `forward` entries reach: a guest import, `LoadLibrary`, `GetModuleHandle` or `GetProcAddress` on it fails). Import names are normalized (N0) before every lookup:
 //! last path component, ASCII-lowercased, `.dll` appended when there is no extension, then one alias hop.
 
 use std::collections::HashMap;
@@ -72,7 +73,7 @@ pub enum RegistryError {
     Duplicate(Box<str>),
     /// The module (or forward target) is not declared, or is not of the required kind.
     UnknownModule(Box<str>),
-    /// A [`SHIM_ONLY`] name used as a System module, an alias, or a forward target.
+    /// A [`SHIM_ONLY`] name used as a System module, a forward target or an alias.
     ShimOnly(Box<str>),
     /// An export address of zero.
     NullExport(Box<str>),
@@ -96,6 +97,8 @@ impl std::error::Error for RegistryError {}
 pub(crate) enum ModuleKind {
     Shim,
     System,
+    /// Reached only through `forward` entries of other modules; never bound or looked up by the guest itself.
+    ForwardTarget,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,7 +120,12 @@ pub struct Registry {
 /// N0: last path component, ASCII-lowercased, `.dll` appended when it has no extension. `None` when invalid.
 pub(crate) fn normalize(dll: &str) -> Option<Box<str>> {
     let last = dll.rsplit(['/', '\\', ':']).next().unwrap_or(dll);
-    if last.is_empty() || last == "." || last == ".." || !last.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
+    // Windows strips trailing dots and spaces from a file name, so `xgameruntime.dll.` must not slip past `SHIM_ONLY`:
+    // such names, and a leading space, are refused rather than rewritten. Control characters are refused below.
+    if last.is_empty() || last.ends_with(['.', ' ']) || last.starts_with(' ') {
+        return None;
+    }
+    if !last.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
         return None;
     }
     let mut name = last.to_ascii_lowercase();
@@ -143,7 +151,7 @@ impl Registry {
 
     fn declare(&mut self, dll: &str, kind: ModuleKind) -> Result<(), RegistryError> {
         let name = Self::name(dll)?;
-        if kind == ModuleKind::System && shim_only(&name) {
+        if kind != ModuleKind::Shim && shim_only(&name) {
             return Err(RegistryError::ShimOnly(name));
         }
         if self.modules.contains_key(&name) || self.aliases.contains_key(&name) {
@@ -163,6 +171,12 @@ impl Registry {
         self.declare(dll, ModuleKind::System)
     }
 
+    /// Declares a System32 DLL that only [`Registry::forward`] entries reach: every guest import of it is a
+    /// [`Coverage::Trap`] and dynamic lookup refuses it. [`RegistryError::ShimOnly`] for [`SHIM_ONLY`] names.
+    pub fn forward_target(&mut self, dll: &str) -> Result<(), RegistryError> {
+        self.declare(dll, ModuleKind::ForwardTarget)
+    }
+
     /// Makes `dll` a second import name of the declared module `target`.
     pub fn alias(&mut self, dll: &str, target: &str) -> Result<(), RegistryError> {
         let name = Self::name(dll)?;
@@ -179,7 +193,7 @@ impl Registry {
 
     /// Registers our function `f` as `key` of the declared module `dll`.
     pub fn export(&mut self, dll: &str, key: ExportKey, f: usize) -> Result<(), RegistryError> {
-        let dll = self.module_name(dll)?;
+        let dll = self.bindable(dll)?;
         if let ExportKey::Name(n) = &key {
             if n.is_empty() {
                 return Err(RegistryError::InvalidName(n.clone()));
@@ -191,15 +205,16 @@ impl Registry {
         self.insert(dll, key, Target::Shim(f))
     }
 
-    /// Makes `dll!name` resolve to `system_name` of the declared System module `system_dll` on the host.
+    /// Makes `dll!name` resolve to `system_name` of the declared System or forward-target module `system_dll` on the
+    /// host.
     pub fn forward(&mut self, dll: &str, name: &str, system_dll: &str, system_name: &str) -> Result<(), RegistryError> {
-        let dll = self.module_name(dll)?;
+        let dll = self.bindable(dll)?;
         let sys = Self::name(system_dll)?;
         if shim_only(&sys) {
             return Err(RegistryError::ShimOnly(sys));
         }
         let sys = self.resolve_alias(&sys);
-        if self.modules.get(&sys) != Some(&ModuleKind::System) {
+        if !matches!(self.modules.get(&sys), Some(ModuleKind::System | ModuleKind::ForwardTarget)) {
             return Err(RegistryError::UnknownModule(sys));
         }
         if name.is_empty() || system_name.is_empty() {
@@ -227,6 +242,12 @@ impl Registry {
         if self.modules.contains_key(&name) { Ok(name) } else { Err(RegistryError::UnknownModule(name)) }
     }
 
+    /// A declared module that may carry exports and forwards (not a forward target).
+    fn bindable(&self, dll: &str) -> Result<Box<str>, RegistryError> {
+        let name = self.module_name(dll)?;
+        if self.modules.get(&name) == Some(&ModuleKind::ForwardTarget) { Err(RegistryError::UnknownModule(name)) } else { Ok(name) }
+    }
+
     /// N0 plus the alias hop: the name every lookup uses. `None` for an invalid name.
     pub(crate) fn canonical(&self, dll: &str) -> Option<Box<str>> {
         normalize(dll).map(|n| self.resolve_alias(&n))
@@ -252,9 +273,9 @@ impl Registry {
         }
         let Some(dll) = self.canonical(dll) else { return Coverage::Trap };
         match (self.kind(&dll), self.target(&dll, key)) {
+            (Some(ModuleKind::ForwardTarget) | None, _) | (Some(ModuleKind::Shim), None) => Coverage::Trap,
             (Some(_), Some(Target::Shim(_))) => Coverage::Shim,
             (Some(_), Some(Target::Forward(..))) | (Some(ModuleKind::System), None) => Coverage::Forward,
-            (Some(ModuleKind::Shim), None) | (None, _) => Coverage::Trap,
         }
     }
 }

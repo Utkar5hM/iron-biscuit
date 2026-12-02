@@ -1,13 +1,14 @@
-//! `guest1`: the source-built PE64 guest of Slice 6 (spec 17 §7). One executable, two modes chosen by the harness
+//! `guest1`: the source-built PE64 guest of Slice 6 (spec 17 §7). One executable, three modes chosen by the harness
 //! through the [`HostTable`] it receives as the only argument of its entry point:
 //!
 //! - `MODE_SERVICES` (§7.1): TLS callbacks and a template value on the primary and a worker thread, an exception
 //!   raised three frames deep and caught by a frame handler declared in `.pdata`, `RtlLookupFunctionEntry`, the task
-//!   queue in all four modes, `XAsync`, `XSystem`, offline `XUser`, `XGameSave`, the absent-device sinks and a
-//!   dynamic `GetProcAddress` miss;
+//!   queue in all four modes, `XAsync`, `XSystem`, offline `XUser`, `XGameSave`, the absent-device sinks and dynamic
+//!   lookup hits;
 //! - `MODE_ALIAS` (§7.2): 64 KiB and 4 MiB views of one physical allocation at two addresses through the `kernelx`
 //!   placeholder calls, byte-exact writes through A read through B, a subrange remapped onto a second allocation, and
-//!   `host.publish` of chosen pages.
+//!   `host.publish` of chosen pages;
+//! - `MODE_PROBE`: the one planted `GetProcAddress` miss (one loader probe), never part of a clean boot.
 //!
 //! `#![no_std]`, no C runtime: the image links only the four runtime modules (`api`), so it is a real PE32+ with a
 //! base relocation table, a static TLS directory with callbacks, and a `.pdata` that holds our own frame handler.
@@ -16,7 +17,7 @@
 #![no_std]
 #![no_main]
 
-use biscuit_guests::{HostTable, KEY_CODE_ADDR, KEY_RESULT, MODE_ALIAS, MODE_SERVICES};
+use biscuit_guests::{HostTable, KEY_CODE_ADDR, KEY_RESULT, MODE_ALIAS, MODE_PROBE, MODE_SERVICES};
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering::SeqCst};
 
@@ -133,6 +134,7 @@ pub unsafe extern "system" fn guest_entry(host: *const HostTable) -> u32 {
     match h.mode {
         MODE_SERVICES => services::run(h),
         MODE_ALIAS => alias::run(h),
+        MODE_PROBE => services::probe(),
         _ => return 0xFFFF_0003,
     }
     let failed = FAILED.load(SeqCst);

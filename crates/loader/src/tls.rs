@@ -101,6 +101,13 @@ impl Donor {
         // SAFETY: the donor is mapped as an image of at least `SECT_RVA + OFF_TEMPLATE` bytes and Windows wrote the
         // assigned index into `AddressOfIndex` (rebased with the image) during the load.
         let index = unsafe { std::ptr::read_volatile((module as usize + (SECT_RVA + OFF_INDEX) as usize) as *const u32) };
+        if index == u32::MAX {
+            // The sentinel survived: Windows assigned no index. Never hand back a guess (index 0 is the host's own).
+            // SAFETY: our own module handle from the `LoadLibraryExW` above, freed exactly once.
+            unsafe { FreeLibrary(module) };
+            let _ = std::fs::remove_file(&path);
+            return Err(LoadError::TlsDonor(0));
+        }
         Ok(Self { module: module as usize, path, index })
     }
 
@@ -211,7 +218,9 @@ fn image(template: &[u8], zero_fill: u32, align_bits: u32) -> Vec<u8> {
     put64(&mut b, s + OFF_DIR as usize + 16, va(OFF_INDEX));
     put64(&mut b, s + OFF_DIR as usize + 24, va(OFF_CALLBACKS));
     put32(&mut b, s + OFF_DIR as usize + 36, align_bits);
-    // Index slot, callback list, import terminator, `SizeOfZeroFill` and the zero fill stay zero. Relocations: IMAGE_REL_BASED_DIR64 (10) for the four VAs.
+    // Index slot: a sentinel Windows overwrites when it assigns the index, so a load that assigned none is detected.
+    put32(&mut b, s + OFF_INDEX as usize, u32::MAX);
+    // Callback list, import terminator, `SizeOfZeroFill` and the zero fill stay zero. Relocations: IMAGE_REL_BASED_DIR64 (10) for the four VAs.
     let r = s + OFF_RELOC as usize;
     put32(&mut b, r, SECT_RVA);
     put32(&mut b, r + 4, RELOC_SIZE);

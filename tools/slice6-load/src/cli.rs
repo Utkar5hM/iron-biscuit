@@ -46,7 +46,7 @@ pub enum Cli {
 /// Usage text.
 pub const USAGE: &str = "usage: slice6-load [--device <index|uuid|nvidia|amd|name>] [--guest PATH] [--frames N] [--boots N]
                    [--plant-drop-publish] [--plant-drop-epoch] [--no-swapchain] [--validate] [--list]
-defaults: --frames 120, the guest is guest1.exe next to this executable, a presenting window unless --no-swapchain
+defaults: --frames 120, the guest is the guest1.exe built with this executable, a presenting window unless --no-swapchain
 --boots N      N boots of the guest, one fresh process each (no GPU): identical results, 0 traps, load time p50 / p99
 --validate     re-run under the Khronos validation layer with synchronization validation (implicit layers off)
 --plant-drop-publish   the guest's publish calls are accepted and dropped: the readback must detect it (exit 1)

@@ -69,9 +69,10 @@ OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 libHttpClient (Microsoft), XTaskQueue / XAsync ABI
 ================================================================================================================
 
-Used by:     crates/svc/src/task.rs and crates/svc/src/job.rs (the 23 flat XTaskQueue* / XAsync* export names, their
-             parameter lists, the XTaskQueueDispatchMode, XTaskQueuePort and XAsyncOp values, and the XAsyncBlock,
-             XAsyncProviderData and XTaskQueueRegistrationToken layouts) and the biscuit_os::task engine semantics.
+Used by:     crates/os/src/task.rs and crates/os/src/task/* (abi.rs, queue.rs, sched.rs, xasync.rs: the
+             XTaskQueueDispatchMode, XTaskQueuePort and XAsyncOp values, the XAsyncBlock, XAsyncProviderData and
+             XTaskQueueRegistrationToken layouts and the biscuit_os::task engine semantics) and crates/svc/src/{task.rs,
+             job.rs} (the 23 flat XTaskQueue* / XAsync* export names and their parameter lists).
 Source:      https://github.com/microsoft/libHttpClient, commit a91d4592d0c8708ffc73fa08f4eb25601971dbe9.
 Files used:  Include/XTaskQueue.h, Include/XAsync.h, Include/XAsyncProvider.h, Source/Task/* (read for behaviour the
              headers leave open). Not vendored; no source line is copied. The declarations are restated in Rust.
