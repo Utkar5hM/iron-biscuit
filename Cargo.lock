@@ -99,6 +99,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "biscuit-slice5-load"
+version = "0.0.0"
+dependencies = [
+ "ash",
+ "biscuit-gpu",
+ "biscuit-isa",
+ "biscuit-lift",
+ "biscuit-mem",
+ "windows-sys",
+]
+
+[[package]]
 name = "biscuit-stream"
 version = "0.0.0"
 dependencies = [
