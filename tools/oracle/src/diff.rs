@@ -107,7 +107,7 @@ pub fn entry_abi(m: &pal::CsMeta) -> Result<EntryAbi, String> {
         }
     }
     let lid = |a: u32| (m.tid_comps >= a).then_some(a as u8);
-    Ok(EntryAbi { sgprs, local_id_vgprs: [lid(0), lid(1), lid(2)], lds_bytes: m.lds_bytes })
+    Ok(EntryAbi { sgprs, vgprs: Vec::new(), local_id_vgprs: [lid(0), lid(1), lid(2)], lds_bytes: m.lds_bytes })
 }
 
 fn base_config(m: &pal::CsMeta) -> Result<LiftConfig, String> {

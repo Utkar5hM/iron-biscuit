@@ -78,7 +78,7 @@ fn entry_abi(m: &pal::CsMeta) -> Res<EntryAbi> {
         }
     }
     let lid = |a: u32| (m.tid_comps >= a).then_some(a as u8);
-    Ok(EntryAbi { sgprs, local_id_vgprs: [lid(0), lid(1), lid(2)], lds_bytes: m.lds_bytes })
+    Ok(EntryAbi { sgprs, vgprs: Vec::new(), local_id_vgprs: [lid(0), lid(1), lid(2)], lds_bytes: m.lds_bytes })
 }
 
 /// Lifts `obj` for `dev` (`Native32`), validates with spirv-val 1.3 + 1.4 and times the lift.

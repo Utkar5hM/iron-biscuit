@@ -100,7 +100,7 @@ fn config(float_mode: u8) -> LiftConfig {
         float: FloatMode::from_rsrc1(float_mode, false, true),
         host: HostFloatCaps::default(),
         push: PushLayout::default(),
-        abi: EntryAbi { sgprs, local_id_vgprs: [Some(0), None, None], lds_bytes: 0 },
+        abi: EntryAbi { sgprs, vgprs: Vec::new(), local_id_vgprs: [Some(0), None, None], lds_bytes: 0 },
         local_size: [64, 1, 1],
         ..LiftConfig::default()
     }
