@@ -6,32 +6,78 @@ use biscuit_isa::MaskWidth;
 use biscuit_lift::ir::{Builtin, Function, IntCmp, IrOp, Ty, Value, Var, VarKind};
 use biscuit_lift::{EntryAbi, LiftConfig, LiftOutput, Module, Stage, WaveStrategy, compile_ir};
 use std::error::Error;
+use std::ffi::OsStr;
+use std::io::ErrorKind;
+use std::path::Path;
 use std::process::Command;
+use std::sync::Once;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Test result.
 pub type R<T = ()> = Result<T, Box<dyn Error>>;
 
+/// Structural SPIR-V check used when `spirv-val` is absent: magic number, a five-word header and instruction word
+/// counts that tile the module exactly.
+pub fn well_formed(words: &[u32]) -> bool {
+    if words.first() != Some(&0x0723_0203) || words.len() < 5 {
+        return false;
+    }
+    let mut i = 5;
+    while i < words.len() {
+        let len = (words[i] >> 16) as usize;
+        if len == 0 || i + len > words.len() {
+            return false;
+        }
+        i += len;
+    }
+    i == words.len()
+}
+
 /// Runs `spirv-val --target-env vulkan1.3` and `vulkan1.4` (from `SPIRV_VAL`, else `PATH`) on `words`.
+///
+/// When the tool is not installed the module only gets the structural [`well_formed`] check and one stderr note, so a
+/// clean Rust-only checkout passes; `BISCUIT_REQUIRE_SPIRV_VAL=1` (or `true`, CI lane 2) turns a missing tool into a
+/// failure. The temporary `.spv` file is removed on every path.
 pub fn validate(name: &str, words: &[u32]) -> R {
     static N: AtomicU32 = AtomicU32::new(0);
+    static NOTE: Once = Once::new();
+    let require =
+        std::env::var("BISCUIT_REQUIRE_SPIRV_VAL").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let tool = std::env::var_os("SPIRV_VAL").unwrap_or_else(|| "spirv-val".into());
     let n = N.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!("biscuit-lift-{}-{n}-{name}.spv", std::process::id()));
     std::fs::write(&path, words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>())?;
-    for env in ["vulkan1.3", "vulkan1.4"] {
-        let out = Command::new(&tool)
-            .args(["--target-env", env])
-            .arg(&path)
-            .output()
-            .map_err(|e| format!("spirv-val not runnable ({e}); set SPIRV_VAL or put it on PATH"))?;
-        if !out.status.success() {
-            let msg = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-            return Err(format!("spirv-val ({env}) rejected {name} ({}): {msg}", path.display()).into());
+    let result = run_spirv_val(&tool, &path, name);
+    let _ = std::fs::remove_file(&path);
+    match result {
+        Err(e) if e.kind() == ErrorKind::NotFound && !require => {
+            if !well_formed(words) {
+                return Err(format!("{name}: malformed SPIR-V (spirv-val not installed)").into());
+            }
+            NOTE.call_once(|| eprintln!("note: spirv-val not found; SPIR-V checked structurally only"));
+            Ok(())
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            Err(format!("spirv-val not runnable ({e}) and BISCUIT_REQUIRE_SPIRV_VAL is set; set SPIRV_VAL or PATH").into())
+        }
+        Err(e) => Err(e.to_string().into()),
+        Ok(()) => {
+            eprintln!("spirv-val ok: {name}");
+            Ok(())
         }
     }
-    std::fs::remove_file(&path)?;
-    eprintln!("spirv-val ok: {name}");
+}
+
+/// Runs the validator for both target environments; a rejection is an `InvalidData` error carrying the tool output.
+fn run_spirv_val(tool: &OsStr, path: &Path, name: &str) -> std::io::Result<()> {
+    for env in ["vulkan1.3", "vulkan1.4"] {
+        let out = Command::new(tool).args(["--target-env", env]).arg(path).output()?;
+        if !out.status.success() {
+            let msg = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            let what = format!("spirv-val ({env}) rejected {name}: {msg}");
+            return Err(std::io::Error::new(ErrorKind::InvalidData, what));
+        }
+    }
     Ok(())
 }
 

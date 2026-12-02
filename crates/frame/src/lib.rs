@@ -4,11 +4,14 @@
 //! (rebased constant bases, slot offsets, merged waits, barrier flags) into commands; neither crate calls the other.
 //!
 //! - [`cbv`]: constant-buffer base rebasing and the guest pages a constant range touches.
-//! - [`slots`]: epoch-gated descriptor-heap slot spaces and the embedded-sampler intern table.
+//! - [`slots`]: epoch-gated descriptor-heap slot spaces, the guest-indexed descriptor table over them, and the
+//!   embedded-sampler intern table.
 //! - [`track`]: per-submission page set (I3 `required_epoch` merge) and per-slot alias hazards (I10).
+//! - [`record`]: lock-free thread-local recording summaries and the page alias bitmap, merged by `track`.
 
 #![forbid(unsafe_code)]
 
 pub mod cbv;
+pub mod record;
 pub mod slots;
 pub mod track;

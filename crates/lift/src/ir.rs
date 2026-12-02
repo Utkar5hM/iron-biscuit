@@ -7,6 +7,7 @@
 //! argument; scalar ops never do.
 
 use crate::config::ImageDim;
+use std::sync::Arc;
 
 /// Scalar component type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -251,17 +252,30 @@ pub enum Builtin {
     SubgroupId,
 }
 
-/// A resolved descriptor-backed resource slot (index into the binding lists), or [`Res::UNRESOLVED`] while the
-/// descriptor value is still the first argument.
+/// A resolved descriptor-backed resource slot (index into the binding lists), or a pending descriptor while its dwords
+/// are still the leading arguments ([`Res::UNRESOLVED`]: one dword, [`Res::unresolved`]: `n` dwords).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Res(pub u32);
 
 impl Res {
     /// Not yet resolved: argument 0 is the descriptor's first dword.
     pub const UNRESOLVED: Self = Self(u32::MAX);
+
+    /// Not yet resolved: the leading `words` (1..=8) arguments are the descriptor dwords in order (a V# has 4, a T# 8
+    /// or 4 with `r128`, an S# 4). Discovery checks that every dword traces to the same descriptor.
+    pub const fn unresolved(words: u32) -> Self {
+        let w = if words == 0 { 1 } else if words > 8 { 8 } else { words };
+        Self(u32::MAX - (w - 1))
+    }
+
+    /// Descriptor dwords still carried as arguments, or `None` once resolved.
+    pub const fn pending_words(self) -> Option<usize> {
+        if self.0 >= u32::MAX - 7 { Some((u32::MAX - self.0) as usize + 1) } else { None }
+    }
 }
 
-/// Image resource and shape. For a sample, `sampler` is resolved alongside (argument 1 while unresolved).
+/// Image resource and shape. For a sample, `sampler` is resolved alongside (its dwords follow the image's while
+/// unresolved).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ImgRes {
     /// Image slot.
@@ -270,6 +284,30 @@ pub struct ImgRes {
     pub sampler: Res,
     /// Dimensionality.
     pub dim: ImageDim,
+}
+
+/// Level-of-detail source of an [`IrOp::ImageSampleOp`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SampleLod {
+    /// Implicit derivatives (fragment stage only).
+    Implicit,
+    /// Implicit derivatives plus a bias argument (fragment stage only).
+    Bias,
+    /// Explicit LOD argument.
+    Lod,
+    /// Explicit gradients: `dx`, `dy` arguments.
+    Grad,
+}
+
+/// Shape of an [`IrOp::ImageSampleOp`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SampleOp {
+    /// LOD source.
+    pub lod: SampleLod,
+    /// Depth compare: a `dref` argument follows the coordinate; the result is one F32.
+    pub dref: bool,
+    /// Gather of this component (0..=3) instead of a filtered sample: base level, no LOD argument (`lod` is `Lod`).
+    pub gather: Option<u8>,
 }
 
 /// IR operation. Argument layouts are listed per variant; `pred` is the lane EXEC predicate.
@@ -490,6 +528,11 @@ pub enum IrOp {
     ImageStore(ImgRes),
     /// `[(desc), (sampler), coord, lod, pred]` explicit-LOD sample (Vec4 F32).
     ImageSample(ImgRes),
+    /// `[(desc), (sampler), coord, (dref), (bias | lod | dx, dy), pred]` sample or gather (Vec4 F32; F32 for a
+    /// non-gather depth compare).
+    ImageSampleOp(ImgRes, SampleOp),
+    /// `[(desc), lod, pred]` `image_get_resinfo`: size (zero-padded to 3 components) and mip level count (Vec4 U32).
+    ImageQuery(ImgRes),
     /// `[(desc), coord, data, pred]` storage-image atomic (`R32ui`).
     ImageAtomic(ImgRes, AtomicOp),
     /// `[byte_addr, pred]` LDS dword load (relaxed Workgroup atomic).
@@ -537,11 +580,19 @@ impl IrOp {
                 | Self::ImageLoad(_)
                 | Self::ImageStore(_)
                 | Self::ImageSample(_)
+                | Self::ImageSampleOp(..)
+                | Self::ImageQuery(_)
                 | Self::ImageAtomic(..)
                 | Self::LdsLoad
                 | Self::LdsStore
                 | Self::LdsAtomic(_)
         )
+    }
+
+    /// True for a sample with implicit derivatives (implicit LOD or bias, not a gather). It has no side effects, and
+    /// its derivatives need quad-uniform control flow, so it is emitted outside the EXEC predicate and masked after.
+    pub fn is_implicit_sample(&self) -> bool {
+        matches!(self, Self::ImageSampleOp(_, s) if s.gather.is_none() && matches!(s.lod, SampleLod::Implicit | SampleLod::Bias))
     }
 
     /// True for guest cross-lane operations (spec 02 §1.2).
@@ -742,7 +793,7 @@ pub struct Function {
     /// Variables.
     pub vars: Vec<VarInfo>,
     /// Guest program image read by [`IrOp::CodeLoad`] (PC-relative constant tables).
-    pub code: Vec<u32>,
+    pub code: Arc<[u32]>,
 }
 
 /// A lifted program (one entry point).
@@ -765,7 +816,7 @@ impl Function {
             blocks: vec![Block { insts: Vec::new(), term: Terminator::Return, merge: None }],
             values: Vec::new(),
             vars: Vec::new(),
-            code: Vec::new(),
+            code: Arc::from(Vec::new()),
         }
     }
 

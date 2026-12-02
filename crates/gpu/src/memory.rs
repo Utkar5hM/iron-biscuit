@@ -103,6 +103,10 @@ pub struct BoundBuffer {
     pub bytes: u64,
     /// Memory type index.
     pub memory_type: u32,
+    /// The memory type is `HOST_COHERENT` (or not host-visible): [`BoundBuffer::flush`] is a no-op.
+    pub coherent: bool,
+    /// `nonCoherentAtomSize`: flush ranges are widened to it.
+    pub atom: u64,
 }
 
 impl BoundBuffer {
@@ -111,8 +115,18 @@ impl BoundBuffer {
         Self::with_usage(dev, bytes, memory_type, usage())
     }
 
-    /// As [`BoundBuffer::new`] with `usage` (which must include `SHADER_DEVICE_ADDRESS`).
+    /// As [`BoundBuffer::new`] with `usage` (which must include `SHADER_DEVICE_ADDRESS`). `Invalid` when it does not,
+    /// or when `memory_type` is not one of the device's memory types.
     pub fn with_usage(dev: &Device, bytes: u64, memory_type: u32, usage: vk::BufferUsageFlags) -> Result<Self> {
+        if memory_type >= dev.memory.memory_type_count || memory_type >= 32 {
+            return Err(Error::Invalid("memory type index out of range"));
+        }
+        if !usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS) {
+            return Err(Error::Invalid("bound buffer usage must include SHADER_DEVICE_ADDRESS"));
+        }
+        if bytes == 0 {
+            return Err(Error::Invalid("bound buffer size is zero"));
+        }
         let d = &dev.device;
         // SAFETY: valid create info; destroyed by `destroy` or on the failure paths below.
         let buffer = unsafe { d.create_buffer(&vk::BufferCreateInfo::default().size(bytes).usage(usage), None)? };
@@ -134,7 +148,10 @@ impl BoundBuffer {
                 return Err(e.into());
             }
         };
-        let host_visible = dev.memory.memory_types[memory_type as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
+        let flags = dev.memory.memory_types[memory_type as usize].property_flags;
+        let host_visible = flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
+        let coherent = !host_visible || flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT);
+        let atom = dev.caps.non_coherent_atom.max(1);
         // SAFETY: fresh buffer and memory of matching requirements; mapping once, freed with the memory.
         let mapped = unsafe {
             d.bind_buffer_memory(buffer, memory, 0)
@@ -153,18 +170,57 @@ impl BoundBuffer {
         };
         // SAFETY: SHADER_DEVICE_ADDRESS usage and the feature are enabled.
         let address = unsafe { d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
-        Ok(Self { buffer, memory, address, ptr, bytes, memory_type })
+        Ok(Self { buffer, memory, address, ptr, bytes, memory_type, coherent, atom })
     }
 
-    /// Copies `data` into the mapping at `offset`. Errors when unmapped or out of bounds.
-    pub fn write(&self, offset: u64, data: &[u8]) -> Result<()> {
+    /// Copies `data` into the mapping at `offset`. Errors when unmapped or out of bounds. On non-coherent memory,
+    /// follow with [`BoundBuffer::flush`] before the submission that reads the range.
+    ///
+    /// # Safety
+    /// No pending or concurrently recorded GPU work reads or writes `[offset, offset + data.len())` (the caller's
+    /// ring / retire discipline: the range is reserved and its last use has retired), and no other host thread
+    /// accesses that range during the call. On non-coherent memory the caller owns the range widened to
+    /// `nonCoherentAtomSize` (see [`BoundBuffer::flush`]), since the flush that follows covers it whole.
+    pub unsafe fn write(&self, offset: u64, data: &[u8]) -> Result<()> {
         let end = offset.checked_add(data.len() as u64).ok_or(Error::Invalid("write range overflows"))?;
         if self.ptr.is_null() || end > self.bytes {
             return Err(Error::Invalid("write outside a mapped buffer"));
         }
-        // SAFETY: `[offset, end)` lies inside the mapping; the caller's ring/retire discipline guarantees the GPU
-        // is not reading this range.
+        // SAFETY: `[offset, end)` lies inside the mapping (checked above); no GPU or host access overlaps it
+        // (caller contract).
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.add(offset as usize), data.len()) };
+        Ok(())
+    }
+
+    /// Makes host writes to `[offset, offset + len)` available to the device: `vkFlushMappedMemoryRanges` over the
+    /// range widened to `nonCoherentAtomSize` (to the end of the allocation when the widened end passes the buffer),
+    /// or nothing on coherent memory. Call it after [`BoundBuffer::write`] and before the submission.
+    ///
+    /// # Safety
+    /// On non-coherent memory the flush makes the host's view of every byte of the widened range
+    /// `[offset rounded down to the atom, end rounded up to the atom or to the allocation end)` available to the
+    /// device, so the caller owns that whole widened range, not only `[offset, offset + len)`: no pending or
+    /// concurrently recorded GPU work writes any byte of it (a device write there could be overwritten by stale host
+    /// data), and no other host thread writes it during the call. Ranges aligned to `nonCoherentAtomSize` (staging
+    /// spans: [`crate::StagingBuffer::span_align`]) own their widened range by construction.
+    pub unsafe fn flush(&self, dev: &Device, offset: u64, len: u64) -> Result<()> {
+        let end = offset.checked_add(len).filter(|e| *e <= self.bytes).ok_or(Error::Invalid("flush outside the buffer"))?;
+        if self.coherent || len == 0 {
+            return Ok(());
+        }
+        if self.ptr.is_null() {
+            return Err(Error::Invalid("flush of an unmapped buffer"));
+        }
+        let start = offset - offset % self.atom;
+        // VUID-VkMappedMemoryRange-size-01390: a multiple of the atom, or reaching the end of the allocation.
+        let size = match end.checked_next_multiple_of(self.atom) {
+            Some(e) if e <= self.bytes => e - start,
+            _ => vk::WHOLE_SIZE,
+        };
+        let range = [vk::MappedMemoryRange::default().memory(self.memory).offset(start).size(size)];
+        // SAFETY: the memory is mapped whole for the buffer's lifetime; `start` is atom-aligned and inside the
+        // allocation; `size` is an atom multiple inside it, or WHOLE_SIZE; the caller owns the widened range.
+        unsafe { dev.device.flush_mapped_memory_ranges(&range)? };
         Ok(())
     }
 

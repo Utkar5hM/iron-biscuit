@@ -6,7 +6,7 @@
 //! semaphores is the GPU layer's job, and nothing here ever waits.
 
 /// Maximum number of queues whose timelines a retire condition can name.
-pub const MAX_QUEUES: usize = 4;
+pub const MAX_QUEUES: usize = 8;
 
 /// Index of a queue timeline, below [`MAX_QUEUES`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

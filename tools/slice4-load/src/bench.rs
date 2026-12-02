@@ -73,8 +73,11 @@ fn detile(ctx: &mut Ctx<'_>) -> Res<()> {
                     return Err(format!("bench: {mode:?} {fmt:?} needs {size} staging bytes").into());
                 }
                 let tiled: Vec<u8> = (0..size).map(|i| (i.wrapping_mul(0x9E37_79B9) >> 13) as u8).collect();
-                staging.write_span(0, &tiled)?;
-                staging.flush_span(dev, 0, size)?;
+                // SAFETY: every earlier bench pass waited for its submission (`ctx.wait` below), so nothing reads
+                // the staging buffer during the write.
+                unsafe { staging.write_span(0, &tiled)? };
+                // SAFETY: as above; the span starts at 0, so its atom-widened range is this pass's own.
+                unsafe { staging.flush_span(dev, 0, size)? };
                 // Per mip: push words, extent, packed bytes, region.
                 let mut out = 0u64;
                 let mut mips = Vec::new();

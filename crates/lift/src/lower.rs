@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 
 mod ext;
 mod fdiv;
+mod image;
 mod mem;
 
 type R = Result<(), LiftError>;
@@ -788,7 +789,8 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// `s_setreg*` to `HW_REG_MODE` FP_DENORM (bits 7:4); anything else is refused.
+    /// `s_setreg*` to `HW_REG_MODE`: a write covering the FP32 denorm field (bits 5:4) changes the float mode; a write
+    /// that touches only one of those two bits is refused (the other bit is not tracked); anything else is refused.
     fn setreg(&mut self, inst: &Inst, m: &str) -> R {
         let simm = Self::simm(inst);
         let (id, off, size) = (simm & 0x3F, (simm >> 6) & 0x1F, ((simm >> 11) & 0x1F) + 1);
@@ -802,9 +804,9 @@ impl<'a> Lowerer<'a> {
                 return Err(LiftError::FloatMode { reason: "non-constant MODE write" });
             }
         };
-        let field = (value << off) & (((1u32 << size) - 1) << off);
-        if off <= 4 && off + size > 4 {
-            self.void(IrOp::SetFloatMode(((field >> 4) & 3) as u8), &[]);
+        let field = mode_field(value, off, size).ok_or(LiftError::FloatMode { reason: "partial FP32 denorm write" })?;
+        if let Some(d32) = field {
+            self.void(IrOp::SetFloatMode(d32), &[]);
         }
         Ok(())
     }
@@ -946,6 +948,13 @@ impl<'a> Lowerer<'a> {
                     };
                     self.fresult(inst, r)
                 }
+                // Sources in field order `[src0, vsrc1, K]` [A]: fmaak = S0 * S1 + K, fmamk = S0 * K + S1.
+                "v_fmaak_f32" | "v_fmamk_f32" => {
+                    let (bi, ci) = if m == "v_fmaak_f32" { (1, 2) } else { (2, 1) };
+                    let (a, b, c) = (self.fsrc(inst, 0)?, self.fsrc(inst, bi)?, self.fsrc(inst, ci)?);
+                    let r = self.op(IrOp::Fma, &[a, b, c], Ty::F32);
+                    self.fresult(inst, r)
+                }
                 "v_ldexp_f32" => {
                     let a = self.fsrc(inst, 0)?;
                     let e = self.isrc(inst, 1)?;
@@ -968,9 +977,21 @@ impl<'a> Lowerer<'a> {
                         self.op(IrOp::Const(u64::from(lo.to_bits())), &[], Ty::F32),
                         self.op(IrOp::Const(u64::from(hi.to_bits())), &[], Ty::F32),
                     );
+                    // Spec 01 row 14: saturate in float, NaN -> 0. `NMax(NaN, lo)` would yield `lo`, so NaN is
+                    // selected out explicitly after the conversion.
                     let c = self.bin(IrOp::FMax, a, l);
                     let c = self.bin(IrOp::FMin, c, h);
                     let r = self.op(op, &[c], Ty::U32);
+                    // `hi` is the largest float below 2^31 (2^32): at or above the bound the result is the integer
+                    // maximum, which no float converts to exactly [M: oracle diff isa_cvt_f32_nan].
+                    let (bound, max) = if m == "v_cvt_u32_f32" { (4_294_967_296.0f32, u32::MAX) } else { (2_147_483_648.0f32, i32::MAX as u32) };
+                    let bound = self.op(IrOp::Const(u64::from(bound.to_bits())), &[], Ty::F32);
+                    let big = self.op(IrOp::FCmp(FloatCmp::OGe), &[a, bound], Ty::Bool);
+                    let max = self.c32(max);
+                    let r = self.sel(big, max, r);
+                    let nan = self.op(IrOp::FCmp(FloatCmp::Unord), &[a, a], Ty::Bool);
+                    let z = self.c32(0);
+                    let r = self.sel(nan, z, r);
                     self.write_vdst(inst, r)
                 }
                 "v_readfirstlane_b32" => {
@@ -1214,5 +1235,45 @@ impl<'a> Lowerer<'a> {
             }
         })();
         Some(r)
+    }
+}
+
+/// FP32 denorm mode carried by an `s_setreg` of `value` into `HW_REG_MODE[off + size - 1 : off]` (`size` in `1..=32`):
+/// `Some(None)` when the write leaves bits 5:4 alone, `Some(Some(d32))` when it covers both, `None` when it touches only
+/// one of them. Masks are computed in `u64`, so `size == 32` cannot overflow the shift.
+fn mode_field(value: u32, off: u16, size: u16) -> Option<Option<u8>> {
+    let (off, size) = (u32::from(off), u32::from(size));
+    let end = off + size;
+    if off >= 6 || end <= 4 {
+        return Some(None);
+    }
+    if off > 4 || end < 6 {
+        return None;
+    }
+    let mask = ((1u64 << size) - 1) << off;
+    let field = (u64::from(value) << off) & mask;
+    Some(Some(((field >> 4) & 3) as u8))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mode_field;
+
+    /// P0-4: full-width, single-bit and two-bit `HW_REG_MODE` writes.
+    #[test]
+    fn setreg_mode_field() {
+        // size 32 at offset 0: no shift overflow; bits 5:4 of 0x30 are 3.
+        assert_eq!(mode_field(0x30, 0, 32), Some(Some(3)));
+        assert_eq!(mode_field(0x00, 0, 32), Some(Some(0)));
+        // One bit of the two-bit field: refused rather than dropped or clobbered.
+        assert_eq!(mode_field(1, 5, 1), None);
+        assert_eq!(mode_field(1, 4, 1), None);
+        // Exactly bits 5:4.
+        assert_eq!(mode_field(2, 4, 2), Some(Some(2)));
+        assert_eq!(mode_field(0x7, 4, 4), Some(Some(3)));
+        // Disjoint writes (round mode bits 3:0, bits 31:6) leave the denorm mode alone.
+        assert_eq!(mode_field(0xF, 0, 4), Some(None));
+        assert_eq!(mode_field(u32::MAX, 6, 26), Some(None));
+        assert_eq!(mode_field(u32::MAX, 31, 1), Some(None));
     }
 }

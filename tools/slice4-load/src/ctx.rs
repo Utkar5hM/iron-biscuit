@@ -1,14 +1,15 @@
 //! GPU context shared by the modes: the device, four timelines, the Slice 1 W window (sparse buffer + page pool +
 //! `Remap`) with its bind timeline, a second binder for sparse texture tiles on its own bind timeline, a command pool
-//! and a `vkQueueSubmit2` helper with per-wait stage masks (the production `Submitter` waits at `ALL_COMMANDS` only,
-//! the async-queue graphics submit waits at `COPY | FRAGMENT_SHADER`, spec 12 §7).
+//! and production `Submitter`s with per-wait stage masks (the async-queue graphics submit waits at
+//! `COPY | FRAGMENT_SHADER`, spec 12 §7): one on the work queue signalling `MAIN`, one on the async queue signalling
+//! `AUX` when the device has that queue.
 //!
-//! Timelines: `MAIN` (work queue), `WBIND` (W remaps, `Remap` chains its binds), `IBIND` (texture tile binds, chained
-//! here: each waits the previous one), `AUX` (async queue, or the host-signalled gate of `--plant-staging-reuse`).
+//! Timelines: `MAIN` (work queue), `WBIND` (W remaps), `IBIND` (texture tile binds), `AUX` (async queue, or the
+//! host-signalled gate of `--plant-staging-reuse`). Each `SparseBinder` chains its binds on its own bind timeline.
 
 use crate::Res;
 use ash::vk;
-use biscuit_gpu::{BoundBuffer, Device, Slab, SparseBinder, SparseWindow, Timeline, WINDOW_PAGE};
+use biscuit_gpu::{BoundBuffer, Device, Slab, SparseBinder, SparseWindow, Submitter, Timeline, WINDOW_PAGE};
 use biscuit_mem::page::{GuestPage, PageTable, Slot};
 use biscuit_mem::pool::PagePool;
 use biscuit_mem::remap::{Remap, RemapError, RemapOp, Target};
@@ -51,6 +52,8 @@ pub struct Ctx<'d> {
     pub remap: Remap,
     wbinder: SparseBinder,
     ibinder: SparseBinder,
+    main_sub: Submitter,
+    aux_sub: Option<Submitter>,
     pub cmd_pool: vk::CommandPool,
     pub done: Completed,
     /// Memory type for host readback (host-visible, cached when available, coherent).
@@ -71,6 +74,14 @@ impl<'d> Ctx<'d> {
         }
         wbinder.set_bind_timeline(WBIND, tl[WBIND.index()].semaphore());
         ibinder.set_bind_timeline(IBIND, tl[IBIND.index()].semaphore());
+        let mut main_sub = Submitter::new(dev, MAIN);
+        let mut aux_sub = dev.async_queue.map(|q| Submitter::with_queue(dev, q, AUX));
+        for q in QUEUES {
+            main_sub.set_timeline(q, tl[q.index()].semaphore());
+            if let Some(a) = aux_sub.as_mut() {
+                a.set_timeline(q, tl[q.index()].semaphore());
+            }
+        }
         type F = vk::MemoryPropertyFlags;
         let hvc = F::HOST_VISIBLE | F::HOST_COHERENT;
         let host_type = biscuit_gpu::caps::pick(&dev.memory, u32::MAX, &[(hvc | F::HOST_CACHED, F::empty()), (hvc, F::empty())]).ok_or("no host-coherent memory type")?;
@@ -87,6 +98,8 @@ impl<'d> Ctx<'d> {
             remap: Remap::new(WBIND),
             wbinder,
             ibinder,
+            main_sub,
+            aux_sub,
             cmd_pool,
             done: Completed::default(),
             host_type,
@@ -217,10 +230,8 @@ impl<'d> Ctx<'d> {
     }
 
     /// Binds (`Some`) or unbinds texture tiles / tail pages of `image` on the image bind timeline, after `waits` and
-    /// the previous image bind. Returns the bind's value.
+    /// the previous image bind (chained by the binder). Returns the bind's value.
     pub fn bind_image(&mut self, image: &biscuit_gpu::ResidentImage, tiles: &[biscuit_gpu::ImageTile], tail: &[biscuit_gpu::TailPage], waits: RetireAt) -> Res<u64> {
-        let prev = self.last(IBIND);
-        let waits = if prev > 0 { waits.after(Point { queue: IBIND, value: prev }) } else { waits };
         let signal = Point { queue: IBIND, value: self.peek(IBIND) };
         self.ibinder.bind_image(image, tiles, tail, &waits, signal).map_err(|e| format!("image bind: {e:?}"))?;
         Ok(self.claim(IBIND))
@@ -263,24 +274,23 @@ impl<'d> Ctx<'d> {
         Ok(())
     }
 
-    /// Submits `cbs` on `queue`, waiting `waits` (each timeline at `stage`, `ALL_COMMANDS` unless overridden in
-    /// `stages`) and signalling the next value of `signal` at `ALL_COMMANDS`; returns that value.
+    /// Submits `cbs` on `queue` through the `Submitter` that signals `signal` (`MAIN` on the work queue, `AUX` on the
+    /// async queue), waiting `waits` (each timeline at `ALL_COMMANDS` unless overridden in `stages`) and signalling
+    /// the next value of `signal` at `ALL_COMMANDS`; returns that value.
     pub fn submit(&mut self, queue: vk::Queue, cbs: &[vk::CommandBuffer], waits: &RetireAt, stages: &[(QueueId, vk::PipelineStageFlags2)], signal: QueueId) -> Res<u64> {
-        let mut wait = Vec::new();
-        for q in QUEUES {
-            let v = waits.value(q);
-            if v > 0 {
-                let stage = stages.iter().find(|(s, _)| *s == q).map_or(vk::PipelineStageFlags2::ALL_COMMANDS, |(_, s)| *s);
-                wait.push(vk::SemaphoreSubmitInfo::default().semaphore(self.tl[q.index()].semaphore()).value(v).stage_mask(stage));
-            }
+        let point = Point { queue: signal, value: self.peek(signal) };
+        let sub = match signal {
+            MAIN => &mut self.main_sub,
+            AUX => self.aux_sub.as_mut().ok_or("no async queue for an AUX submit")?,
+            _ => return Err("work never signals a bind timeline".into()),
+        };
+        if sub.queue() != queue {
+            return Err("submit queue differs from the queue of the signalled timeline".into());
         }
-        let value = self.peek(signal);
-        let sig = [vk::SemaphoreSubmitInfo::default().semaphore(self.tl[signal.index()].semaphore()).value(value).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-        let cbi: Vec<_> = cbs.iter().map(|&cb| vk::CommandBufferSubmitInfo::default().command_buffer(cb)).collect();
-        let info = vk::SubmitInfo2::default().wait_semaphore_infos(&wait).command_buffer_infos(&cbi).signal_semaphore_infos(&sig);
-        // SAFETY: executable command buffers of this device; live semaphores; `value` is the next value of its
-        // timeline (strictly increasing, only this thread submits).
-        unsafe { self.dev.device.queue_submit2(queue, &[info], vk::Fence::null())? };
+        // SAFETY: executable command buffers of this device; live semaphores; `point.value` is the next value of its
+        // timeline (strictly increasing, only this thread submits); every stage mask is a graphics/compute stage of
+        // the main family, which both queues belong to.
+        unsafe { sub.submit_with_stages(cbs, waits, stages, point)? };
         Ok(self.claim(signal))
     }
 

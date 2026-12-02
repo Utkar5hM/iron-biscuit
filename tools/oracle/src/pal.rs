@@ -1,6 +1,6 @@
 //! PAL code-object metadata of the compute shader `VK_AMD_shader_info` returns: the ELF `.note` entry named `AMDGPU`
 //! (type 32, `NT_AMDGPU_METADATA`) holds a MessagePack map (public format: msgpack.org spec; key names from LLVM
-//! `AMDGPUUsage`, "AMDGPU PAL Code Object Metadata" — provenance [A]/[B]). Only the compute-stage keys the lifter's
+//! `AMDGPUUsage`, "AMDGPU PAL Code Object Metadata"; provenance [A]/[B]). Only the compute-stage keys the lifter's
 //! entry ABI needs are read; everything else is skipped.
 
 /// A decoded MessagePack value (only the kinds PAL metadata uses).

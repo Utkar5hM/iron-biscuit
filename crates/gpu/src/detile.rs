@@ -9,11 +9,17 @@
 //! - [`DetileMode::Heap`]: `VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT`, no layout, `vkCmdPushDataEXT`: the
 //!   fallback if mixing a classic pipeline into a heap command buffer is ever refused.
 //!
-//! No subgroup ops, LDS or barriers: wave-size independent, so no `requiredSubgroupSize`.
+//! No subgroup ops, LDS or barriers: wave-size independent, so no `requiredSubgroupSize`. 1 B / 2 B elements use
+//! core 32-bit storage-buffer atomics on the destination dword, so no 8/16-bit storage feature is required; an
+//! unknown element size writes nothing. Because a 1 B / 2 B dispatch reads and rewrites whole dwords, it is recorded
+//! only through [`DetilePipeline::record_dispatch_subdword`], which checks that the caller's source and destination
+//! spans are dword-padded and cover the dispatch's padded footprint ([`subdword_footprint`]); the caller orders every
+//! other access to the padded destination range against the dispatch.
 
 use crate::device::{Device, DeviceOwner, Error, Result};
 use crate::ext;
 use ash::vk;
+use std::ops::Range;
 use std::sync::Arc;
 
 /// The committed SPIR-V of `shaders/detile.comp`.
@@ -60,7 +66,7 @@ impl DetilePipeline {
     /// Builds the pipeline for `mode`. Needs `shaderInt64` (enabled by [`Device`] when present); `Heap` also needs the
     /// descriptor heap enabled with `maxPushDataSize` ≥ 128.
     pub fn new(dev: &Device, mode: DetileMode) -> Result<Self> {
-        if !dev.slice4.shader_int64 {
+        if !dev.image_caps.shader_int64 {
             return Err(Error::Invalid("detile needs shaderInt64"));
         }
         let push_data = match mode {
@@ -112,14 +118,45 @@ impl DetilePipeline {
         self.layout
     }
 
-    /// Binds the pipeline, pushes `push` and dispatches `(ceil(ex/8), ceil(ey/8), 1)` for one (mip, slice) region.
-    /// `extent` (elements) must equal the push words' `extent` field (word 6); an empty extent records nothing.
+    /// Binds the pipeline, pushes `push` and dispatches `(ceil(ex/8), ceil(ey/8), 1)` for one (mip, slice) region of
+    /// 4, 8 or 16 B elements (1 B / 2 B: [`DetilePipeline::record_dispatch_subdword`]). `extent` (elements) must equal
+    /// the push words' `extent` field (word 6); an empty extent records nothing.
     ///
     /// # Safety
     /// `cb` is a recording command buffer of this device outside a render pass instance, on a compute-capable queue;
     /// for [`DetileMode::Heap`], descriptor heaps are bound in `cb`. When it runs, `push`'s `src` span and `dst` rows
     /// lie in live BDA buffers and every read/write of them is ordered by barriers (spec 12 §7).
-    pub unsafe fn record_dispatch(&self, cb: vk::CommandBuffer, push: &[u32; 32], (ex, ey): (u32, u32)) -> Result<()> {
+    pub unsafe fn record_dispatch(&self, cb: vk::CommandBuffer, push: &[u32; 32], extent: (u32, u32)) -> Result<()> {
+        if !(2..=4).contains(&(push[10] & 0xF)) {
+            return Err(Error::Invalid("detile element size is not 4, 8 or 16 B (1 B / 2 B: record_dispatch_subdword)"));
+        }
+        // SAFETY: caller contract.
+        unsafe { self.record(cb, push, extent) }
+    }
+
+    /// [`DetilePipeline::record_dispatch`] for 1 B / 2 B elements, which read whole source dwords and atomically
+    /// rewrite whole destination dwords. `src` and `dst` are the device-address spans the caller owns for this
+    /// dispatch (the staging span and the W output); both must start and end on a dword and contain the dispatch's
+    /// dword-padded footprint ([`subdword_footprint`]), else nothing is recorded.
+    ///
+    /// # Safety
+    /// As [`DetilePipeline::record_dispatch`], for the whole spans: when it runs, no other work reads or writes any
+    /// byte of `dst` and no other work writes any byte of `src` unless ordered against the dispatch by barriers
+    /// (the padded dwords are shared with neighbouring bytes outside the element extent).
+    pub unsafe fn record_dispatch_subdword(&self, cb: vk::CommandBuffer, push: &[u32; 32], extent: (u32, u32), src: Range<u64>, dst: Range<u64>) -> Result<()> {
+        if push[10] & 0xF >= 2 {
+            return Err(Error::Invalid("detile element size is not 1 or 2 B"));
+        }
+        check_subdword_spans(push, extent, &src, &dst)?;
+        // SAFETY: caller contract; the spans cover the padded footprint (checked).
+        unsafe { self.record(cb, push, extent) }
+    }
+
+    /// Records one dispatch (element size already checked).
+    ///
+    /// # Safety
+    /// As [`DetilePipeline::record_dispatch`].
+    unsafe fn record(&self, cb: vk::CommandBuffer, push: &[u32; 32], (ex, ey): (u32, u32)) -> Result<()> {
         if ex > 0xFFFF || ey > 0xFFFF || push[6] != ex | (ey << 16) {
             return Err(Error::Invalid("dispatch extent differs from the push words' extent"));
         }
@@ -153,6 +190,50 @@ impl DetilePipeline {
     }
 }
 
+/// The dword-padded device-address footprints `(source, destination)` of a 1 B / 2 B detile of `push` over
+/// `(ex, ey)` elements, from the push words alone (spec 12 §5 ABI): linear sources exactly, swizzled ones as the 64 KiB
+/// blocks between the first and the last block the extent reaches; destinations as the rows' bytes. Both widen to
+/// whole dwords. `Invalid` for an empty extent or an address overflow.
+pub fn subdword_footprint(push: &[u32; 32], (ex, ey): (u32, u32)) -> Result<(Range<u64>, Range<u64>)> {
+    const BAD: Error = Error::Invalid("detile footprint out of range");
+    if ex == 0 || ey == 0 {
+        return Err(BAD);
+    }
+    let w = |i: usize| u64::from(push[i]);
+    let (src, dst, base, pitch, row, shape) = (w(0) | w(1) << 32, w(2) | w(3) << 32, w(4), w(5), w(8), push[10]);
+    let bpe_log2 = shape & 0xF;
+    let (ex, ey) = (u64::from(ex), u64::from(ey));
+    let rel = if shape & 0x1000 != 0 {
+        base..base + (((ey - 1) * row + ex) << bpe_log2)
+    } else {
+        let (tx, ty) = (u64::from(push[7] & 0xFFFF), u64::from(push[7] >> 16));
+        let (bw, bh) = ((shape >> 4) & 0xF, (shape >> 8) & 0xF);
+        let block = |x: u64, y: u64| ((y >> bh) * row + (x >> bw)) << 16;
+        base + block(tx, ty)..base + block(ex - 1 + tx, ey - 1 + ty) + (1 << 16)
+    };
+    let source = src.wrapping_add(rel.start)..src.wrapping_add(rel.end);
+    let rows = (ey - 1).checked_mul(pitch).and_then(|r| r.checked_add(ex << bpe_log2)).ok_or(BAD)?;
+    let dest = dst..dst.checked_add(rows).ok_or(BAD)?;
+    let pad = |r: Range<u64>| -> Option<Range<u64>> { (r.start < r.end).then_some(r.start & !3..r.end.checked_next_multiple_of(4)?) };
+    Ok((pad(source).ok_or(BAD)?, pad(dest).ok_or(BAD)?))
+}
+
+/// Checks the caller's spans of a 1 B / 2 B dispatch: dword-aligned at both ends and containing the padded footprint.
+fn check_subdword_spans(push: &[u32; 32], extent: (u32, u32), src: &Range<u64>, dst: &Range<u64>) -> Result<()> {
+    if extent.0 == 0 || extent.1 == 0 {
+        return Ok(());
+    }
+    if [src.start, src.end, dst.start, dst.end].iter().any(|a| a % 4 != 0) {
+        return Err(Error::Invalid("1 B / 2 B detile spans must be dword-padded"));
+    }
+    let (need_src, need_dst) = subdword_footprint(push, extent)?;
+    let covers = |have: &Range<u64>, need: &Range<u64>| have.start <= need.start && need.end <= have.end;
+    if !covers(src, &need_src) || !covers(dst, &need_dst) {
+        return Err(Error::Invalid("1 B / 2 B detile spans do not cover the dword-padded footprint"));
+    }
+    Ok(())
+}
+
 impl Drop for DetilePipeline {
     fn drop(&mut self) {
         // SAFETY: owned handles (null ones are ignored); the GPU is done with them (type contract).
@@ -160,5 +241,46 @@ impl Drop for DetilePipeline {
             self.device.destroy_pipeline(self.pipeline, None);
             self.device.destroy_pipeline_layout(self.layout, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Linear push words: `bpe_log2`, `ex` x `ey` elements, source row pitch `row` elements, destination pitch `pitch`.
+    fn linear(src: u64, dst: u64, bpe_log2: u32, (ex, ey): (u32, u32), row: u32, pitch: u32) -> [u32; 32] {
+        let mut w = [0u32; 32];
+        (w[0], w[1], w[2], w[3]) = (src as u32, (src >> 32) as u32, dst as u32, (dst >> 32) as u32);
+        (w[5], w[6], w[8], w[10]) = (pitch, ex | ey << 16, row, bpe_log2 | 1 << 12);
+        w
+    }
+
+    /// A 3 x 2 region of 1 B elements: 3 B rows end mid-dword, so the padded footprint reaches the next dword and an
+    /// unpadded or short span is refused.
+    #[test]
+    fn subdword_spans_cover_padded_dwords() -> Result<()> {
+        let w = linear(0x1000, 0x2000, 0, (3, 2), 256, 3);
+        let (src, dst) = subdword_footprint(&w, (3, 2))?;
+        assert_eq!((src, dst.clone()), (0x1000..0x1104, 0x2000..0x2008), "259 B and 6 B, padded");
+        check_subdword_spans(&w, (3, 2), &(0x1000..0x1104), &(0x2000..0x2008))?;
+        assert!(check_subdword_spans(&w, (3, 2), &(0x1000..0x1104), &(0x2000..0x2006)).is_err(), "unpadded destination");
+        assert!(check_subdword_spans(&w, (3, 2), &(0x1000..0x1103), &dst).is_err(), "unpadded source");
+        assert!(check_subdword_spans(&w, (3, 2), &(0x1004..0x1104), &dst).is_err(), "source misses the first dword");
+        // A destination starting mid-dword pads down: the caller owns the whole first dword.
+        let w = linear(0x1000, 0x2002, 1, (1, 1), 1, 2);
+        assert_eq!(subdword_footprint(&w, (1, 1))?.1, 0x2000..0x2004);
+        assert!(check_subdword_spans(&w, (1, 1), &(0x1000..0x1004), &(0x2000..0x2004)).is_ok());
+        Ok(())
+    }
+
+    /// Swizzled: the footprint spans the 64 KiB blocks of the extent (a chunk's `tail` word carries `y0`).
+    #[test]
+    fn subdword_swizzled_blocks() -> Result<()> {
+        let mut w = linear(0x10_0000, 0x2000, 0, (300, 10), 2, 300);
+        (w[7], w[10]) = (256 << 16, 8 << 4 | 8 << 8);
+        let (src, _) = subdword_footprint(&w, (300, 10))?;
+        assert_eq!(src, 0x10_0000 + (2 << 16)..0x10_0000 + (4 << 16), "block row 1, blocks 0 and 1");
+        Ok(())
     }
 }

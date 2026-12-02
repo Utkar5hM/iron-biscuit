@@ -1,4 +1,4 @@
-# 02 — Architecture RFC (Gate 2)
+# 02: Architecture RFC (Gate 2)
 
 Status: **approved 2026-12-02** (Gate 2 record in §13). Phase 3 starts with Slice 1; E9, E10 and the ring check
 are recorded in `specs/05-slice1-memory-measurements.md`.
@@ -19,8 +19,8 @@ Everything else in Gate 1 holds.
 
 | ID | Owner's pick | Consequence in this RFC |
 |---|---|---|
-| D1 | **A** — clean core, `bind` empty | No proprietary-derived constants anywhere; slices are driven by load generators and oracles (§11) |
-| D2 | **V-any** — Vulkan; Win11 + RTX 5070 primary, Linux portable | Every feature is gated individually by query; no vendor branch outside `gpu` |
+| D1 | **A**: clean core, `bind` empty | No proprietary-derived constants anywhere; slices are driven by load generators and oracles (§11) |
+| D2 | **V-any**: Vulkan; Win11 + RTX 5070 primary, Linux portable | Every feature is gated individually by query; no vendor branch outside `gpu` |
 | D3 | **M1**, gated on E1 | **E1 failed.** Revised host-split design in §5, pending re-approval |
 | D4 | **Recommended** | GFX10.1/10.3 decoder, typed SSA, ReadLaneElimination, checked Erosa–Hendren, paired Wave64 for compute only, graphics stages fail closed (§8) |
 | D5 | **Recommended** | `IoRing`/`io_uring`, CPU SIMD BCPack behind a codec plug-in, detile on write, Mesa AddrLib oracle (§9) |
@@ -59,7 +59,7 @@ Everything else in Gate 1 holds.
 | E4 | `vkMapMemory` address for 8 × 1 GiB in types 2, 3, 4 | 0x1C8_1370_0000 … 0x1C9_D370_0000 (~1.78 TiB) | **FAIL**: every mapping lands above 2^40 |
 | E5 | heap 0 (device-local) | 11.66 GiB, budget 10.91 GiB at idle | 7/8 guard ≈ **9.55 GiB** |
 | | heap 1 (system) | 15.55 GiB, budget 14.80 GiB | |
-| | types | 0: — (h1) · 1: DL (h0) · 2: HV\|HC (h1) · 3: HV\|HC\|HCached (h1) · **4: DL\|HV\|HC on heap 0** | full ReBAR: the whole of VRAM is CPU-mappable |
+| | types | 0: none (h1) · 1: DL (h0) · 2: HV\|HC (h1) · 3: HV\|HC\|HCached (h1) · **4: DL\|HV\|HC on heap 0** | full ReBAR: the whole of VRAM is CPU-mappable |
 | | `VK_EXT_memory_budget` | present | |
 | E6 | `minUniformBufferOffsetAlignment` / `minStorageBufferOffsetAlignment` | 64 / **16** | a UBO cannot sit at a 16-byte guest base; an SSBO can |
 | | `maxPushConstantsSize`, `nonCoherentAtomSize`, `minMemoryMapAlignment` | 256, 64, 64 | |
@@ -117,7 +117,7 @@ What E1 + E4 remove: CPU and GPU sharing one physical VRAM page *inside the wind
 | GPU-read-only, CPU-written (constants, upload rings) | **H** if it fits the H budget, else W + publish | Immediate in H; in W, a copy at the publish boundary | not needed |
 | Runtime staging (publish sources, stream uploads) | **R**: non-sparse device-local host-visible ring, sized from the BAR heap and budget | CPU writes only; GPU reads by device address; chunks retire by timeline value | never read by the CPU |
 | Non-coherent (CPU reads after an explicit flush) | W | Copy at publish | Copy back on the guest's flush call only, rounded to `nonCoherentAtomSize` |
-| CPU-only | Ordinary sections | — | — |
+| CPU-only | Ordinary sections | n/a | n/a |
 
 - **Publish** is the single API boundary through which a CPU-written W range becomes GPU-visible. Under D1 = A
   only the load generator calls it; whether a real guest reaches it is a `bind` question this RFC does not answer.
@@ -218,3 +218,28 @@ submit and retire path (S1); the per-draw push path (S2); paired-Wave64 lowering
 3. **Slice order and checks:** accepted.
 4. **fp32 denormals:** host-divergent on GPUs without float-control support, accepted.
 5. **Gate 2:** approved; Phase 3 Slice 1 starts after the mentorship walk-through of `mem` and the timeline path.
+
+## 14. Gate 3 amendment: slice order from Slice 4.5 on
+
+Status: **proposed** (2026-12-02), for owner approval at Gate 3 before Slice 5 implementation starts. Source:
+`specs/13-slice4-handoff.md` §5 (Slice 5 entry state) and the Slices 1-4 audit roadmap. Where this section and §10 or
+§11 disagree, this section wins once approved.
+
+**Why.** §11 placed RT (R1) in Slice 5. Spec 13 §5 shows the next blockers are graphics-stage lifting and
+presentation, not ray tracing: no guest frame can reach the screen before vertex/pixel stages, a swapchain and a
+pipeline cache exist. R1 moves to Slice 9, after the loader and the command path that first exercise it.
+
+| Slice | Delivers | External check (pass condition) |
+|---|---|---|
+| **4.5 Audit Zero hardening** | Every audit item: P0-1..P0-5 with regressions; P1-1..P1-5 lift surface (Wave64 graphics scalarized EXEC/VCC, uniform barriers, FTZ dedup, `allow_unrooted_bda` roots with the whole-window I3 wait, MIMG sample / gather / resinfo, LDS `read2/write2/swizzle`, implicit-LOD samples outside the EXEC predicate); P1-6 thread-local recording with execute-time merge; P1-7 slab suballocator and general image specs; P1-8 sampling stages; P1-9 `MAX_QUEUES` 8, per-wait stage `Submitter`, chained `SparseBinder`; P1-10 placeholder coalescing; P1-11 8192 px, 13 formats, chunked regions, `Streamer::cancel`, detile 1 B / 2 B; P1-12 guest-indexed heaps, thread-safe heaps, root push words; P1-13 `spirv-val` gating; P2-1..P2-5; `xtask check` crate-DAG guardrail. Note: `specs/14-slice4.5-hardening-handoff.md` | `cargo test --workspace` on a clean clone, and with `BISCUIT_REQUIRE_SPIRV_VAL=1`; `cargo xtask check` 0 errors; AddrLib sweep 0 mismatches; `slice1-load`, `slice2-load`, `slice4-load` (incl. `--mode alloc`) and `oracle diff` (incl. `isa_ds_read2_swizzle`) stay 0 VUID / 0 SyncVal hazard on the RTX 5070 and the RDNA2 iGPU |
+| **5 Graphics lifting, swapchain, two-level cache** | `isa`: `Vintrp`, `Exp`, `Vop3p`, `Dpp8`, `mimg::A16`; `image_bvh*` decode and print only. `lift`: vertex/pixel stage I/O, cube sampling, `OpImageFetch` on sampled-only formats, bindless image / sampler dynamic indexing, FP16 ALU lowering, tessellation-control LDS (all deferred from Slice 4.5, spec 14 §6), deterministic L1 SPIR-V cache. `gpu`: surface-aware selection, `VK_KHR_swapchain`, L2 `VkPipelineCache` with off-thread compiles | VS + PS oracle on the iGPU against lifted SPIR-V on both GPUs (pixel parity, 0 VUID, 0 SyncVal hazard, `spirv-val` 1.3 + 1.4); 2,000-frame windowed present with resize and minimize |
+| **6 Loader and OS** | In-process PE32+ loader (relocations, import registry, TLS, unwind); `os` memory aliasing, threads, sync, time | Source-built guest load generator #1 boots 100/100 under forced relocation |
+| **7 Thread-direct `d3d12_xs`** | D3D12 command lists on the Slice 4.5 recording merge and guest-indexed heaps; dedicated compute / transfer queue submissions with queue-family ownership transfers; minimum D3D12 COM surface | Guest #2: 4 recording threads, 2,000 presented frames byte-exact against a native Vulkan twin |
+| **8 Services and DirectStorage** | Runtime services (async queue, input, audio null sink); `IoRing` + zlib + BCPack plug-in into the Slice 4 detiler; AddrLib-derived 1 B / 2 B, 3D and MSAA swizzle tables | Guest #3: streamed texture visibly changes the presented frame; byte-exact inflate; 0 leaked pages or slots |
+| **9 Advanced graphics, Wave64 classifier, compute RT (R1)** | Four-pattern Wave64 graphics classifier; mesh/amplification and tessellation stages; full `ExecuteIndirect`; R1 `IMAGE_BVH*_INTERSECT_RAY` software node test (the §10 R1 work, moved here) | Guest #4: exact agreement with a CPU BVH4 reference and the native RDNA2 oracle over generated rays, boxes and triangles; planted child-order flip detected |
+| **10 Optional `VK_KHR_ray_query` acceleration** | Hardware ray queries only for recognized whole-traversal loops whose geometry the frontend tracks; R1 stays the universal fallback | 0 mismatches against Slice 9 R1 and the CPU reference, and at least 20% end-to-end speedup including AS builds, before any workload class is switched |
+
+Unchanged: one slice at a time, each verified externally before the next (§11 rule); implicit layers off in every
+run (S7); mentorship walk-throughs before each hot path (§12): graphics lowering and the pipeline cache (Slice 5),
+thread-direct recording and the execute-time merge (Slice 7), `IoRing` and the codecs (Slice 8), BVH4 node-test
+lowering (Slice 9). Every upper crate depends downward only; `cargo xtask check` enforces the core crate DAG.

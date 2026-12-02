@@ -269,17 +269,20 @@ impl Remap {
         }
     }
 
-    /// Closes the old bindings: each page's current `users` is frozen as the bind's wait set, and later `used_at`
-    /// calls on those pages count toward the new binding (I3). An alias source's current `last_writer` joins the
-    /// bind's waits (I10).
+    /// Closes the old bindings: each page's current `users`, plus every window-wide use
+    /// ([`PageTable::window_users`]: a shader that may reach the page without listing it), is frozen as the bind's
+    /// wait set and the old slot's release condition, and later `used_at` calls on those pages count toward the new
+    /// binding (I3). An alias source's current `last_writer` joins the bind's waits (I10; a window-wide write is
+    /// already among the window uses).
     pub fn seal(&mut self, tx: TxId, table: &mut PageTable) -> Result<(), RemapError> {
         let t = self.txs.get_mut(&tx).ok_or(RemapError::UnknownTx)?;
         if t.state != State::Staged {
             return Err(RemapError::BadState);
         }
+        let window = table.window_users();
         for c in &mut t.changes {
             c.writer = c.alias.and_then(|g| table.get(g)).and_then(|r| r.last_writer);
-            c.old_users = std::mem::take(&mut table.entry(c.page).users);
+            c.old_users = std::mem::take(&mut table.entry(c.page).users).merge(window);
         }
         t.state = State::Sealed;
         Ok(())
@@ -394,9 +397,45 @@ impl Remap {
         self.epochs.get(&page).copied().unwrap_or(RetireAt::NOW)
     }
 
+    /// [`Remap::required_epoch`] merged over the `count` pages from page number `first`. Costs O(min(count, pending
+    /// epochs)) map work, so a large run touched by many commands costs nothing once its epochs have completed.
+    pub fn required_epoch_span(&self, first: u32, count: u32) -> RetireAt {
+        let end = u64::from(first) + u64::from(count);
+        if (count as usize) <= self.epochs.len() {
+            (first..first.saturating_add(count)).filter_map(GuestPage::new).fold(RetireAt::NOW, |w, p| w.merge(self.required_epoch(p)))
+        } else {
+            let inside = |p: &GuestPage| (u64::from(first)..end).contains(&u64::from(p.number()));
+            self.epochs.iter().filter(|(p, _)| inside(p)).fold(RetireAt::NOW, |w, (_, at)| w.merge(*at))
+        }
+    }
+
+    /// Every pending bind epoch merged (the whole guest window): what a submission must wait for when it may touch
+    /// pages it cannot list, e.g. a shader lifted with `allow_unrooted_bda` dereferencing a `WindowRelative` address.
+    /// O(pending epochs); `RetireAt::NOW` once `prune` has dropped them all.
+    pub fn max_pending_epoch(&self) -> RetireAt {
+        self.epochs.values().fold(RetireAt::NOW, |w, at| w.merge(*at))
+    }
+
+    /// The lowest page of the `count` pages from page number `first` that is in flight ([`Remap::is_in_flight`]), in
+    /// O(min(count, in-flight pages)).
+    pub fn in_flight_in(&self, first: u32, count: u32) -> Option<GuestPage> {
+        let end = u64::from(first) + u64::from(count);
+        if (count as usize) <= self.in_flight.len() {
+            (first..first.saturating_add(count)).filter_map(GuestPage::new).find(|p| self.in_flight.contains(p))
+        } else {
+            self.in_flight.iter().filter(|p| (u64::from(first)..end).contains(&u64::from(p.number()))).min().copied()
+        }
+    }
+
     /// Drops epochs that have completed. Call with `pool.reclaim` each frame, after polling the timelines.
     pub fn prune(&mut self, completed: &Completed) {
         self.epochs.retain(|_, at| !at.is_retired(completed));
+    }
+
+    /// The lowest page of any open transaction: a submission that may touch any page of the window must not be
+    /// recorded while this is `Some`.
+    pub fn first_in_flight(&self) -> Option<GuestPage> {
+        self.in_flight.iter().min().copied()
     }
 
     /// True while `page` belongs to a staged, sealed or enqueued transaction: submit nothing that touches it
@@ -587,6 +626,54 @@ mod tests {
         r.publish(tx, &mut table, &mut pool)?;
         assert_eq!(table.get(pg(1)?).and_then(|x| x.last_writer), Some(w2));
         commit(&mut r, &mut q, &mut pool, &mut table, &[unbind(0)?], 3)?;
+        Ok(())
+    }
+
+    /// P0-1: a staged `Bind(slot)` does not pin page A; A is unbound and published (`release` behind A's users), then
+    /// the staged transaction aborts (`cancel` drops the last reference). The slot must wait for A's users.
+    #[test]
+    fn aborted_bind_share_after_unbind_waits_for_the_old_users() -> R {
+        let (mut pool, mut table, mut r) = world(1)?;
+        let mut q = Recorder::default();
+        commit(&mut r, &mut q, &mut pool, &mut table, &[alloc(0)?], 1)?;
+        let slot = table.get(pg(0)?).and_then(|x| x.slot).ok_or("slot")?;
+        table.entry(pg(0)?).used_at(pt(9));
+        let bind = r.stage(&[RemapOp { page: pg(3)?, to: Target::Bind(slot) }], &mut pool, &table)?;
+        assert_eq!(pool.refs(slot), Some(2));
+        commit(&mut r, &mut q, &mut pool, &mut table, &[unbind(0)?], 2)?;
+        r.abort(bind, &mut pool, &mut table)?;
+        assert_eq!((pool.refs(slot), pool.free_pages(), pool.pending_pages()), (Some(0), 0, 1));
+        assert_eq!(r.stage(&[alloc(5)?], &mut pool, &table), Err(RemapError::PoolExhausted(Some(RetireAt::NOW.after(pt(9))))));
+        let mut done = Completed::default();
+        done.observe(BQ, 8);
+        assert_eq!(pool.reclaim(&done), 0, "page A's draw at 9 still reads the slot");
+        done.observe(BQ, 9);
+        assert_eq!(pool.reclaim(&done), 1);
+        Ok(())
+    }
+
+    /// A submission that may reach any page without listing it (unrooted BDA) is a user of every binding: unbinding a
+    /// page it never listed still waits for it, and the old slot is released only behind it (no use-after-free).
+    #[test]
+    fn window_use_holds_every_unbind() -> R {
+        let (mut pool, mut table, mut r) = world(1)?;
+        let mut q = Recorder::default();
+        commit(&mut r, &mut q, &mut pool, &mut table, &[alloc(0)?], 1)?;
+        let gfx = QueueId::new(1).ok_or("q")?;
+        table.window_used_at(Point { queue: gfx, value: 9 });
+        assert_eq!(table.get(pg(0)?).map(|x| x.users), Some(RetireAt::NOW), "page 0 was never listed");
+        let tx = r.stage(&[unbind(0)?], &mut pool, &table)?;
+        assert_eq!(r.first_in_flight(), Some(pg(0)?));
+        r.seal(tx, &mut table)?;
+        r.enqueue(tx, &mut q, pt(2))?;
+        r.publish(tx, &mut table, &mut pool)?;
+        assert_eq!((q.0[1].1.value(gfx), r.first_in_flight()), (9, None), "the bind waits for the window user");
+        let mut done = Completed::default();
+        done.observe(BQ, 2);
+        done.observe(gfx, 8);
+        assert_eq!(pool.reclaim(&done), 0, "the unrooted shader at 9 may still touch the slot");
+        done.observe(gfx, 9);
+        assert_eq!(pool.reclaim(&done), 1);
         Ok(())
     }
 

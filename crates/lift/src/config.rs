@@ -21,15 +21,71 @@ pub enum Stage {
     TessControl,
     /// Domain (tessellation evaluation) shader.
     TessEval,
-    /// Mesh shader.
+    /// Mesh shader (`MeshEXT`).
     Mesh,
+    /// Amplification (task) shader (`TaskEXT`).
+    Amplification,
 }
 
 impl Stage {
-    /// True for every stage that is not compute or mesh (one guest lane per host invocation, spec 10 §5).
+    /// True for every stage that runs one guest lane per host invocation (not compute, mesh or amplification,
+    /// spec 10 §5).
     pub const fn is_graphics(self) -> bool {
-        !matches!(self, Self::Compute | Self::Mesh)
+        !matches!(self, Self::Compute | Self::Mesh | Self::Amplification)
     }
+
+    /// True when the stage can declare `Workgroup` memory (guest LDS): SPIR-V limits that storage class to the
+    /// `GLCompute`, `TaskEXT` and `MeshEXT` execution models.
+    pub const fn allows_lds(self) -> bool {
+        matches!(self, Self::Compute | Self::Mesh | Self::Amplification)
+    }
+
+    /// True when the stage may execute `s_barrier` (`OpControlBarrier`): the workgroup stages plus hull
+    /// (tessellation control), whose invocations of one patch synchronise with `barrier()`.
+    pub const fn allows_barrier(self) -> bool {
+        self.allows_lds() || matches!(self, Self::TessControl)
+    }
+}
+
+/// Output primitive topology of a mesh shader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MeshTopology {
+    /// `OutputPoints`.
+    Points,
+    /// `OutputLinesEXT`.
+    Lines,
+    /// `OutputTrianglesEXT`.
+    Triangles,
+}
+
+/// Mesh-shader output limits declared as execution modes (`OutputVertices`, `OutputPrimitivesEXT`, topology).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MeshOutput {
+    /// `OutputVertices` (at least 1).
+    pub max_vertices: u32,
+    /// `OutputPrimitivesEXT` (at least 1).
+    pub max_primitives: u32,
+    /// Output topology.
+    pub topology: MeshTopology,
+}
+
+impl Default for MeshOutput {
+    /// One point: the smallest valid declaration (dead-export pruning against device budgets is Slice 9).
+    fn default() -> Self {
+        Self { max_vertices: 1, max_primitives: 1, topology: MeshTopology::Points }
+    }
+}
+
+/// Component type an image binding is declared with (`OpTypeImage` sampled type). Guest VGPRs carry raw dwords, so
+/// the emitter bitcasts between this type and the IR value type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ImageSampledType {
+    /// 32-bit float (float, unorm and snorm formats).
+    Float,
+    /// 32-bit unsigned integer.
+    Uint,
+    /// 32-bit signed integer.
+    Sint,
 }
 
 /// How guest waves map onto host subgroups (spec 10 §5). The caller picks it from device caps.
@@ -128,7 +184,15 @@ pub struct PushLayout {
     pub bda_stride: u32,
     /// Push bytes available (`maxPushDataSize` / `maxPushConstantsSize`).
     pub max_bytes: u32,
+    /// Byte offset (8-aligned) of the guest-window record that [`LiftConfig::allow_unrooted_bda`] accesses are rebased
+    /// through: guest window base `u64` at `+0`, host device address of that base `u64` at `+8`, window size in
+    /// bytes `u64` at `+16` ([`WINDOW_RECORD_BYTES`]). `None` (default): no record, so unrooted addresses are refused
+    /// even under `allow_unrooted_bda`.
+    pub window_offset: Option<u32>,
 }
+
+/// Size of the push-data window record ([`PushLayout::window_offset`]).
+pub const WINDOW_RECORD_BYTES: u32 = 24;
 
 impl Default for PushLayout {
     fn default() -> Self {
@@ -140,6 +204,7 @@ impl Default for PushLayout {
             heap_stride: 16,
             bda_stride: 8,
             max_bytes: 256,
+            window_offset: None,
         }
     }
 }
@@ -219,6 +284,22 @@ pub struct LiftConfig {
     pub abi: EntryAbi,
     /// Guest workgroup size.
     pub local_size: [u32; 3],
+    /// Skip mode-driven software FP32 flushes (static or dynamic guest flush modes the host cannot express): smaller,
+    /// faster SPIR-V whose denormal results may differ from the guest (reported as `host_divergent`). The op-forced
+    /// flushes of `rcp`/`rsq`/`sqrt`/`exp`/`log` stay. `false` (default) keeps strict parity for the oracle.
+    pub fast_ftz: bool,
+    /// Accept device addresses that do not trace to a declared root (pointers loaded from memory: BVH nodes, scene
+    /// tables) and buffer descriptors read at wave-uniform dynamic constant-bank offsets. They are reported as
+    /// [`DescSource::WindowRelative`] / [`DescSource::DynamicBank`] roots, which the runtime must cover with a
+    /// conservative whole-window bind-timeline wait. Such a guest address is never dereferenced as is: the shader
+    /// rebases it through the window record at [`PushLayout::window_offset`] (`host + (g - guest)`) and accesses it
+    /// only when the whole 4-byte access lies inside the window and is 4-byte aligned (else loads read 0, stores and
+    /// atomics are dropped). Without a window record they are refused. `false` (default) fails closed (I3).
+    pub allow_unrooted_bda: bool,
+    /// Mesh-shader output declaration ([`Stage::Mesh`] only).
+    pub mesh: MeshOutput,
+    /// Sampled type per image descriptor location; images not listed are `Float`, except atomics (`Uint`).
+    pub image_types: Vec<(DescSource, ImageSampledType)>,
 }
 
 impl Default for LiftConfig {
@@ -232,6 +313,10 @@ impl Default for LiftConfig {
             push: PushLayout::default(),
             abi: EntryAbi::default(),
             local_size: [32, 1, 1],
+            fast_ftz: false,
+            allow_unrooted_bda: false,
+            mesh: MeshOutput::default(),
+            image_types: Vec::new(),
         }
     }
 }
@@ -256,6 +341,19 @@ pub enum DescSource {
         /// Bank.
         bank: u32,
     },
+    /// Buffer descriptors read from constant bank `bank` at a wave-uniform run-time offset; the accesses go through
+    /// the descriptor's base address, rebased through the window (BDA roots only, [`LiftConfig::allow_unrooted_bda`]).
+    /// Only raw V#s are in bounds [A: RDNA2 ISA buffer resource]: `TYPE` (word 3 `[31:30]`) 0, `ADD_TID_ENABLE`
+    /// (word 3 `[23]`) 0, `SWIZZLE_ENABLE` (word 1 `[31]`) 0, `STRIDE` 0 and `OOB_SELECT` (word 3 `[29:28]`) 3
+    /// (in range when `offset + 4 <= num_records`) or 2 (in range when `num_records != 0`). Structured modes 0 / 1
+    /// and every other encoding are out of range: loads read 0, stores and atomics are dropped.
+    DynamicBank {
+        /// Bank.
+        bank: u32,
+    },
+    /// A device address loaded from memory or otherwise not traceable to declared entry state: anywhere in the guest
+    /// GPU window (BDA roots only, [`LiftConfig::allow_unrooted_bda`]).
+    WindowRelative,
 }
 
 /// A storage buffer the shader accesses through a guest V#.
@@ -282,6 +380,55 @@ pub enum ImageDim {
     D3,
     /// 2D array.
     D2Array,
+    /// Cube (storage access by `(x, y, face)`; sampling refused).
+    Cube,
+    /// 1D array.
+    D1Array,
+    /// 2D multisample.
+    D2Ms,
+    /// 2D multisample array.
+    D2MsArray,
+}
+
+impl ImageDim {
+    /// From the MIMG `DIM` field (`SQ_RSRC_IMG_*`: 1D, 2D, 3D, Cube, 1D array, 2D array, 2D MSAA, 2D MSAA array).
+    pub const fn from_mimg(dim: u8) -> Option<Self> {
+        Some(match dim {
+            0 => Self::D1,
+            1 => Self::D2,
+            2 => Self::D3,
+            3 => Self::Cube,
+            4 => Self::D1Array,
+            5 => Self::D2Array,
+            6 => Self::D2Ms,
+            7 => Self::D2MsArray,
+            _ => return None,
+        })
+    }
+
+    /// Address dwords of the texel coordinate (including the array slice, cube face and MSAA fragment index).
+    pub const fn coords(self) -> usize {
+        match self {
+            Self::D1 => 1,
+            Self::D2 | Self::D1Array => 2,
+            Self::D3 | Self::Cube | Self::D2Array | Self::D2Ms => 3,
+            Self::D2MsArray => 4,
+        }
+    }
+
+    /// Multisampled: the last coordinate dword is the fragment (sample) index.
+    pub const fn is_ms(self) -> bool {
+        matches!(self, Self::D2Ms | Self::D2MsArray)
+    }
+
+    /// Gradient axes (`dx`/`dy` pairs per axis) of a derivative sample.
+    pub const fn grad_axes(self) -> usize {
+        match self {
+            Self::D1 | Self::D1Array => 1,
+            Self::D3 => 3,
+            _ => 2,
+        }
+    }
 }
 
 /// How an image binding is used.

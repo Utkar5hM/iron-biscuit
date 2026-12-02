@@ -186,8 +186,11 @@ pub fn run(ctx: &mut Ctx<'_>, plant: bool) -> Res<Report> {
                     }
                     match ring.reserve(rs.size) {
                         Ok(sp) => {
-                            staging.write_span(sp.offset, region)?;
-                            staging.flush_span(dev, sp.offset, sp.len)?;
+                            // SAFETY: `sp` was just reserved from the ring, which reuses bytes only after their last
+                            // GPU read retired (`ring.retire` in `flush`); only this thread writes the staging buffer.
+                            unsafe { staging.write_span(sp.offset, region)? };
+                            // SAFETY: as above; ring spans are `span_align`-aligned, so the widened range is `sp`'s.
+                            unsafe { staging.flush_span(dev, sp.offset, sp.len)? };
                             spans.push((rs.offset, rs.size, sp.offset));
                             break sp.offset;
                         }

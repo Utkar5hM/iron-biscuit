@@ -4,7 +4,13 @@ use crate::operand::{
     BufferModifiers, DppModifiers, DsModifiers, DstOperand, FlatModifiers, ImageModifiers, SdwaModifiers, SmemModifiers,
     SrcOperand, VopModifiers,
 };
+use crate::operand_vec::OperandVec;
 use std::fmt;
+
+/// Explicit destinations of an [`Inst`] (at most two in gfx1030: `v_swap_b32`, VOP3B `vdst` + `sdst`).
+pub type DstList = OperandVec<DstOperand, 2>;
+/// Explicit sources of an [`Inst`] (at most 16: an NSA MIMG address of 13 dwords plus resource, sampler, data).
+pub type SrcList = OperandVec<SrcOperand, 16>;
 
 /// Microcode format of an instruction. Formats outside Slice 3 scope (`Vop3p`, `Vintrp`, `Exp`, `Dpp8`) are classified
 /// so the error can name them, then refused with [`DecodeError::UnsupportedEncoding`]. `Dpp16` and `Sdwa` (spec 10 §2
@@ -272,9 +278,9 @@ pub struct Inst {
     /// Typed opcode.
     pub op: Opcode,
     /// Explicit destinations.
-    pub dst: Vec<DstOperand>,
+    pub dst: DstList,
     /// Explicit sources.
-    pub src: Vec<SrcOperand>,
+    pub src: SrcList,
     /// Format immediates.
     pub mods: Modifiers,
     /// Implicit register reads and writes.

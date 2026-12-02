@@ -18,7 +18,7 @@ biscuit-gpu = { path = "../../crates/gpu" }
 biscuit-isa = { path = "../../crates/isa" }
 biscuit-lift = { path = "../../crates/lift" }
 biscuit-mem = { path = "../../crates/mem" }
-biscuit-stream = { path = "../../crates/stream" }
+biscuit-stream = { path = "../../crates/stream", features = ["fault-injection"] }
 
 [lints]
 workspace = true

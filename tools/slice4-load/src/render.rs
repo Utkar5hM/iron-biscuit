@@ -668,12 +668,17 @@ impl R<'_, '_> {
                 if span.size != sp.len {
                     return Err("staging span size differs from the region".into());
                 }
-                self.stage_a.write_span(sp.offset, &tiled)?;
-                self.stage_a.flush_span(self.ctx.dev, sp.offset, sp.len)?;
+                // SAFETY: `sp` and `bsp` were just staged from their rings, which reuse bytes only after the last
+                // GPU read of them retired (R1); only this thread writes the staging buffers.
+                unsafe { self.stage_a.write_span(sp.offset, &tiled)? };
+                // SAFETY: as above; ring spans are `span_align`-aligned, so the widened range is `sp`'s.
+                unsafe { self.stage_a.flush_span(self.ctx.dev, sp.offset, sp.len)? };
                 for reg in &regs {
-                    self.stage_b.write_span(reg.b_off, &reg.cpu)?;
+                    // SAFETY: as above, inside `bsp`.
+                    unsafe { self.stage_b.write_span(reg.b_off, &reg.cpu)? };
                 }
-                self.stage_b.flush_span(self.ctx.dev, bsp.offset, bsp.len)?;
+                // SAFETY: as above, for `bsp`.
+                unsafe { self.stage_b.flush_span(self.ctx.dev, bsp.offset, bsp.len)? };
                 if plant_staging && planted_span.is_none() && sp.offset == 0 {
                     for reg in &mut regs {
                         reg.planted = true;
@@ -813,8 +818,11 @@ impl R<'_, '_> {
                 return Err(format!("decoy span at {} instead of {}", dsp.offset, sp.offset).into());
             }
             let bad: Vec<u8> = tiled.iter().map(|b| !b).collect();
-            self.stage_a.write_span(dsp.offset, &bad)?;
-            self.stage_a.flush_span(dev, dsp.offset, dsp.len)?;
+            // SAFETY: planted fault: the work that reads this span is still gated on the unsignalled AUX gate, so
+            // no GPU access overlaps the write; the overwrite itself is the staging reuse the check must catch.
+            unsafe { self.stage_a.write_span(dsp.offset, &bad)? };
+            // SAFETY: as above; the decoy span is `span_align`-aligned and no GPU work has touched it yet.
+            unsafe { self.stage_a.flush_span(dev, dsp.offset, dsp.len)? };
             self.streamer.cancel(decoy).map_err(|e| format!("decoy cancel: {e}"))?;
             self.open_gate()?;
             println!("frame {f}: staging-reuse planted ({} bytes at offset {})", sp.len, sp.offset);
@@ -854,10 +862,14 @@ impl R<'_, '_> {
                     table.extend_from_slice(&[slot, t.resident_min, r.mips - 1, r.width, r.height, r.slices, r.fmt.kind(), 0]);
                 }
                 let fr = [f, ids.len() as u32, 0, 0, hash(f, g as u32), hash(g as u32, 7), hash(f ^ 0xA5A5, 3), hash(11, f)];
-                bank.write(base, &words_bytes(&fr))?;
-                bank.write(base + LIVE_OFF, &words_bytes(&table))?;
+                // SAFETY: slot `s`'s bank is read only by slot `s`'s submission, which `frame` retired before
+                // calling this (`retire_slot`); only this thread writes it.
+                unsafe { bank.write(base, &words_bytes(&fr))? };
+                // SAFETY: as above.
+                unsafe { bank.write(base + LIVE_OFF, &words_bytes(&table))? };
                 let inst = self.ctx.w_addr(static_off(s, path_static as usize, g));
-                bank.write(base + UBO_OFF, &words_bytes(&[inst as u32, (inst >> 32) as u32, g as u32 * 256, 0]))?;
+                // SAFETY: as above.
+                unsafe { bank.write(base + UBO_OFF, &words_bytes(&[inst as u32, (inst >> 32) as u32, g as u32 * 256, 0]))? };
             }
         }
         Ok(())

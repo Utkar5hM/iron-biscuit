@@ -1,8 +1,12 @@
 //! Work submission with the I3 wait (spec 08 section 6): a submission waits on the GPU for the merged bind-timeline
 //! values of every page it touches (`biscuit_frame::track::Batch::wait`) and signals its queue's timeline. A
-//! submitter is bound to one queue timeline at construction and refuses to signal any other, so work can never signal
-//! the bind timeline (specs 06, 07: only binds signal it). Nothing here blocks (I9): [`Submitter::completed`] polls
-//! the timelines for slot and page retirement.
+//! submitter is bound to one queue and one queue timeline at construction and refuses to signal any other, so work
+//! can never signal the bind timeline (specs 06, 07: only binds signal it). Nothing here blocks (I9):
+//! [`Submitter::completed`] polls the timelines for slot and page retirement.
+//!
+//! Slice 4.5 (audit P1-9): any queue ([`Submitter::with_queue`]), per-timeline wait stage masks
+//! ([`Submitter::submit_with_stages`]), and no heap allocation per submit (waits live in a `MAX_QUEUES` array, the
+//! command-buffer infos in a scratch vector reused across submits).
 
 use crate::device::{Device, DeviceOwner, Error, Result};
 use ash::vk;
@@ -16,17 +20,36 @@ pub struct Submitter {
     queue: vk::Queue,
     queue_id: QueueId,
     timelines: [vk::Semaphore; MAX_QUEUES],
+    cbs: Vec<vk::CommandBufferSubmitInfo<'static>>,
 }
+
+// SAFETY: every field is a handle, a function table or plain data; `CommandBufferSubmitInfo` holds a raw `p_next`
+// pointer that is always null here (only command-buffer handles are stored). Queue use is externally synchronized
+// by `&mut self` on every submit.
+unsafe impl Send for Submitter {}
+// SAFETY: as above; `&self` methods only read handles and query semaphores (no external synchronization needed);
+// the scratch vector is touched only through `&mut self`.
+unsafe impl Sync for Submitter {}
 
 impl Submitter {
     /// Submits on the device's work queue, whose timeline is `queue_id`: the only timeline `submit` signals.
     pub fn new(dev: &Device, queue_id: QueueId) -> Self {
-        Self { _owner: dev.owner.clone(), device: dev.device.clone(), queue: dev.queue, queue_id, timelines: [vk::Semaphore::null(); MAX_QUEUES] }
+        Self::with_queue(dev, dev.queue, queue_id)
+    }
+
+    /// Submits on `queue` (any queue of `dev`: `async_queue`, `dedicated_compute`, ...), signalling only `queue_id`.
+    pub fn with_queue(dev: &Device, queue: vk::Queue, queue_id: QueueId) -> Self {
+        Self { _owner: dev.owner.clone(), device: dev.device.clone(), queue, queue_id, timelines: [vk::Semaphore::null(); MAX_QUEUES], cbs: Vec::with_capacity(4) }
     }
 
     /// The timeline this submitter signals.
     pub fn queue_id(&self) -> QueueId {
         self.queue_id
+    }
+
+    /// The queue this submitter submits on.
+    pub fn queue(&self) -> vk::Queue {
+        self.queue
     }
 
     /// Registers the timeline semaphore of `queue` (the work timeline, the bind timeline, ...).
@@ -40,11 +63,22 @@ impl Submitter {
     /// # Safety
     /// `cbs` are executable command buffers of this device; registered semaphores are live; `signal.value` exceeds
     /// every value already signalled or pending on its timeline.
-    pub unsafe fn submit(&self, cbs: &[vk::CommandBuffer], waits: &RetireAt, signal: Point) -> Result<()> {
+    pub unsafe fn submit(&mut self, cbs: &[vk::CommandBuffer], waits: &RetireAt, signal: Point) -> Result<()> {
+        // SAFETY: caller contract.
+        unsafe { self.submit_with_stages(cbs, waits, &[], signal) }
+    }
+
+    /// As [`Submitter::submit`], waiting each timeline in `stages` at its stage mask instead of `ALL_COMMANDS` (e.g.
+    /// `COPY | FRAGMENT_SHADER` for a draw that samples what an async queue copied). The signal is at `ALL_COMMANDS`.
+    ///
+    /// # Safety
+    /// As [`Submitter::submit`]; every stage mask is supported by this submitter's queue.
+    pub unsafe fn submit_with_stages(&mut self, cbs: &[vk::CommandBuffer], waits: &RetireAt, stages: &[(QueueId, vk::PipelineStageFlags2)], signal: Point) -> Result<()> {
         if signal.queue != self.queue_id {
             return Err(Error::Invalid("signal on foreign queue timeline"));
         }
-        let mut wait = Vec::new();
+        let mut wait = [vk::SemaphoreSubmitInfo::default(); MAX_QUEUES];
+        let mut n = 0;
         for (i, sem) in self.timelines.iter().enumerate() {
             let Some(q) = u8::try_from(i).ok().and_then(QueueId::new) else { continue };
             let v = waits.value(q);
@@ -54,15 +88,18 @@ impl Submitter {
             if *sem == vk::Semaphore::null() {
                 return Err(Error::Invalid("wait on a queue with no timeline"));
             }
-            wait.push(vk::SemaphoreSubmitInfo::default().semaphore(*sem).value(v).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
+            let stage = stages.iter().find(|(s, _)| *s == q).map_or(vk::PipelineStageFlags2::ALL_COMMANDS, |(_, s)| *s);
+            wait[n] = vk::SemaphoreSubmitInfo::default().semaphore(*sem).value(v).stage_mask(stage);
+            n += 1;
         }
         let sig = self.timelines[signal.queue.index()];
         if sig == vk::Semaphore::null() {
             return Err(Error::Invalid("signal on a queue with no timeline"));
         }
         let signal = [vk::SemaphoreSubmitInfo::default().semaphore(sig).value(signal.value).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-        let cbs: Vec<_> = cbs.iter().map(|&cb| vk::CommandBufferSubmitInfo::default().command_buffer(cb)).collect();
-        let info = vk::SubmitInfo2::default().wait_semaphore_infos(&wait).command_buffer_infos(&cbs).signal_semaphore_infos(&signal);
+        self.cbs.clear();
+        self.cbs.extend(cbs.iter().map(|&cb| vk::CommandBufferSubmitInfo::default().command_buffer(cb)));
+        let info = vk::SubmitInfo2::default().wait_semaphore_infos(&wait[..n]).command_buffer_infos(&self.cbs).signal_semaphore_infos(&signal);
         // SAFETY: caller contract; synchronization2 is enabled at device creation; every array outlives the call.
         unsafe { self.device.queue_submit2(self.queue, &[info], vk::Fence::null())? };
         Ok(())

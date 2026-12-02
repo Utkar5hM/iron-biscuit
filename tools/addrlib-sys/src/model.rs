@@ -24,13 +24,20 @@ pub struct Format {
 }
 
 /// The spec 12 §2 format matrix.
-pub const FORMATS: [Format; 6] = [
+pub const FORMATS: [Format; 13] = [
     Format { name: "R8G8B8A8_UNORM", addr_fmt: 0, bpe: 4 },
     Format { name: "D32_SFLOAT", addr_fmt: 0, bpe: 4 },
     Format { name: "BC1_RGBA_UNORM_BLOCK", addr_fmt: biscuit_addrlib_sys::ADDR_FMT_BC1, bpe: 8 },
     Format { name: "BC3_UNORM_BLOCK", addr_fmt: biscuit_addrlib_sys::ADDR_FMT_BC3, bpe: 16 },
     Format { name: "BC5_UNORM_BLOCK", addr_fmt: biscuit_addrlib_sys::ADDR_FMT_BC5, bpe: 16 },
     Format { name: "BC7_UNORM_BLOCK", addr_fmt: biscuit_addrlib_sys::ADDR_FMT_BC7, bpe: 16 },
+    Format { name: "B8G8R8A8_UNORM", addr_fmt: 0, bpe: 4 },
+    Format { name: "R16G16_SFLOAT", addr_fmt: 0, bpe: 4 },
+    Format { name: "R16G16B16A16_SFLOAT", addr_fmt: 0, bpe: 8 },
+    Format { name: "R32G32B32A32_SFLOAT", addr_fmt: 0, bpe: 16 },
+    Format { name: "BC2_UNORM_BLOCK", addr_fmt: biscuit_addrlib_sys::ADDR_FMT_BC2, bpe: 16 },
+    Format { name: "BC4_UNORM_BLOCK", addr_fmt: biscuit_addrlib_sys::ADDR_FMT_BC4, bpe: 8 },
+    Format { name: "BC6H_UFLOAT_BLOCK", addr_fmt: biscuit_addrlib_sys::ADDR_FMT_BC6, bpe: 16 },
 ];
 
 /// Probed tables for one (mode, bpe).

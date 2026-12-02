@@ -71,7 +71,11 @@ impl Asm {
         self.w.extend([0xD400_0000 | u32::from(op.raw()) << 16 | d, s1 << 9 | s0]);
     }
     fn ds(&mut self, op: DsOp, vdst: u32, addr: u32, data0: u32) {
-        self.w.extend([0xD800_0000 | u32::from(op.raw()) << 18, vdst << 24 | data0 << 8 | addr]);
+        self.ds2(op, vdst, addr, [data0, 0], [0, 0]);
+    }
+    /// DS with both data VGPRs and both 8-bit offsets (`offset1:offset0` is `ds_swizzle_b32`'s 16-bit pattern).
+    fn ds2(&mut self, op: DsOp, vdst: u32, addr: u32, data: [u32; 2], offset: [u32; 2]) {
+        self.w.extend([0xD800_0000 | u32::from(op.raw()) << 18 | offset[1] << 8 | offset[0], vdst << 24 | data[1] << 16 | data[0] << 8 | addr]);
     }
     fn global(&mut self, op: FlatOp, vdst: u32, addr: u32, data: u32, saddr: u32, offset: u32) {
         self.w.extend([0xDC00_0000 | (u32::from(op.raw()) & 0x7F) << 18 | 2 << 14 | offset, vdst << 24 | saddr << 16 | data << 8 | addr]);
@@ -98,6 +102,7 @@ fn config(float_mode: u8) -> LiftConfig {
         push: PushLayout::default(),
         abi: EntryAbi { sgprs, local_id_vgprs: [Some(0), None, None], lds_bytes: 0 },
         local_size: [64, 1, 1],
+        ..LiftConfig::default()
     }
 }
 
@@ -315,14 +320,183 @@ fn fp32_legacy_golden() -> Vec<u32> {
     g
 }
 
+/// `v_cvt_i32_f32` / `v_cvt_u32_f32` on `x`, `-x` (sign flipped: -NaN, -Inf, negatives) and `x * 1e10`
+/// (out of range): NaN converts to 0 and out-of-range values clamp [A: RDNA2 ISA VOP1 conversions].
+pub fn cvt_f32_nan() -> Result<Vec<u32>, String> {
+    let mut a = Asm::default();
+    a.vop2(Vop2Op::VLshlrevB32, 9, ic(2), 0);
+    a.vop2(Vop2Op::VAndB32, 10, ic(15), 0);
+    a.vop2(Vop2Op::VLshlrevB32, 10, ic(2), 10);
+    a.global(FlatOp::GlobalLoadDword, 1, 10, 0, 0, 0);
+    a.sopp(SoppOp::SWaitcnt, 0x3F70);
+    a.vop2(Vop2Op::VXorB32, 4, LIT, 1);
+    a.lit(0x8000_0000);
+    a.vop2(Vop2Op::VMulF32, 11, LIT, 1);
+    a.lit(1e10f32.to_bits());
+    for (d, src, signed) in [(2, 1, true), (3, 1, false), (5, 4, true), (6, 4, false), (7, 11, true), (8, 11, false)] {
+        a.vop1(if signed { Vop1Op::VCvtI32F32 } else { Vop1Op::VCvtU32F32 }, d, v(src));
+    }
+    for (i, d) in [2u32, 3, 5, 6, 7, 8].into_iter().enumerate() {
+        store(&mut a, 9, d, 256 * i as u32);
+    }
+    a.finish()
+}
+
+fn cvt_f32_nan_golden() -> Vec<u32> {
+    let mut g = vec![0u32; 1024];
+    for l in 0..64usize {
+        let bits = PATTERNS[l % 16];
+        let (x, neg) = (f32::from_bits(bits), f32::from_bits(bits ^ 0x8000_0000));
+        let big = x * 1e10;
+        // Rust float-to-int casts saturate and map NaN to 0, which is the RDNA2 rule.
+        let slots = [x as i32 as u32, x as u32, neg as i32 as u32, neg as u32, big as i32 as u32, big as u32];
+        for (s, w) in slots.into_iter().enumerate() {
+            g[64 * s + l] = w;
+        }
+    }
+    g
+}
+
+/// `v_fmaak_f32` (`l * l + 0.5`) and `v_fmamk_f32` (`l * 0.25 + l`) with trailing literals; exact in FP32.
+pub fn fmaak_fmamk() -> Result<Vec<u32>, String> {
+    let mut a = Asm::default();
+    a.vop2(Vop2Op::VLshlrevB32, 9, ic(2), 0);
+    a.vop1(Vop1Op::VCvtF32U32, 1, v(0));
+    a.vop2(Vop2Op::VFmaakF32, 2, v(1), 1);
+    a.lit(0.5f32.to_bits());
+    a.vop2(Vop2Op::VFmamkF32, 3, v(1), 1);
+    a.lit(0.25f32.to_bits());
+    store(&mut a, 9, 2, 0);
+    store(&mut a, 9, 3, 256);
+    a.finish()
+}
+
+fn fmaak_fmamk_golden() -> Vec<u32> {
+    let mut g = vec![0u32; 1024];
+    for l in 0..64usize {
+        let x = l as f32;
+        g[l] = x.mul_add(x, 0.5).to_bits();
+        g[64 + l] = x.mul_add(0.25, x).to_bits();
+    }
+    g
+}
+
+/// `s_barrier` inside a loop with a workgroup-uniform trip count (4), lifted under `Paired64` on the RTX.
+pub fn barrier_loop() -> Result<Vec<u32>, String> {
+    let mut a = Asm::default();
+    a.vop2(Vop2Op::VLshlrevB32, 9, ic(2), 0);
+    a.vop1(Vop1Op::VMovB32, 1, ic(0));
+    a.sop1(Sop1Op::SMovB32, 9, ic(0));
+    a.label("loop");
+    a.sopp(SoppOp::SBarrier, 0);
+    a.vop2(Vop2Op::VAddNcU32, 1, v(0), 1);
+    a.sop2(Sop2Op::SAddU32, 9, 9, ic(1));
+    a.sopc(SopcOp::SCmpLgU32, 9, ic(4));
+    a.br(SoppOp::SCbranchScc1, "loop");
+    store(&mut a, 9, 1, 0);
+    a.finish()
+}
+
+fn barrier_loop_golden() -> Vec<u32> {
+    let mut g = vec![0u32; 1024];
+    for (l, w) in g.iter_mut().take(64).enumerate() {
+        *w = 4 * l as u32;
+    }
+    g
+}
+
+/// LDS `ds_write2_b32` / `ds_read2_b32` (dword offsets 0 and 1) and `ds_swizzle_b32` (source in the ADDR field) in
+/// both modes [A]. Lane `l` writes `(l + 100, l ^ 0xABCD0000)` at byte `8 * l`, then (after `s_waitcnt` + `s_barrier`,
+/// so `Paired64` halves see each other's writes) reads the pair of lane `(l + 1) & 63`. Swizzles of `l + 100`:
+/// bit-mask `0x041F` (and 0x1F, or 0, xor 1: lane `l ^ 1` within its 32-lane group) and quad-permute `0x801B` (lane
+/// `(l & !3) | (3 - (l & 3))`). Both swizzles run again under a partial EXEC ([`SWIZZLE_EXEC`], half the lanes):
+/// an active lane reading an EXEC-inactive source lane gets 0 [A], and inactive lanes keep their prior value
+/// ([`SWIZZLE_KEEP`]).
+pub fn ds_read2_swizzle() -> Result<Vec<u32>, String> {
+    let mut a = Asm::default();
+    a.vop2(Vop2Op::VLshlrevB32, 9, ic(2), 0);
+    a.vop2(Vop2Op::VAddNcU32, 1, LIT, 0);
+    a.lit(100);
+    a.vop2(Vop2Op::VXorB32, 2, LIT, 0);
+    a.lit(0xABCD_0000);
+    a.vop2(Vop2Op::VLshlrevB32, 3, ic(3), 0);
+    a.ds2(DsOp::DsWrite2B32, 0, 3, [1, 2], [0, 1]);
+    a.sopp(SoppOp::SWaitcnt, 0);
+    a.sopp(SoppOp::SBarrier, 0);
+    a.vop2(Vop2Op::VAddNcU32, 4, ic(1), 0);
+    a.vop2(Vop2Op::VAndB32, 4, ic(63), 4);
+    a.vop2(Vop2Op::VLshlrevB32, 4, ic(3), 4);
+    a.ds2(DsOp::DsRead2B32, 5, 4, [0, 0], [0, 1]);
+    a.ds2(DsOp::DsSwizzleB32, 7, 1, [0, 0], [0x1F, 0x04]);
+    a.ds2(DsOp::DsSwizzleB32, 8, 1, [0, 0], [0x1B, 0x80]);
+    a.sopp(SoppOp::SWaitcnt, 0);
+    for d in [10, 11] {
+        a.vop1(Vop1Op::VMovB32, d, LIT);
+        a.lit(SWIZZLE_KEEP);
+    }
+    for s in [20, 21] {
+        a.sop1(Sop1Op::SMovB32, s, LIT);
+        a.lit(SWIZZLE_EXEC as u32);
+    }
+    a.sop1(Sop1Op::SAndSaveexecB64, 22, 20);
+    a.ds2(DsOp::DsSwizzleB32, 10, 1, [0, 0], [0x1F, 0x04]);
+    a.ds2(DsOp::DsSwizzleB32, 11, 1, [0, 0], [0x1B, 0x80]);
+    a.sopp(SoppOp::SWaitcnt, 0);
+    a.sop1(Sop1Op::SMovB64, EXEC, 22);
+    store(&mut a, 9, 5, 0);
+    store(&mut a, 9, 6, 256);
+    store(&mut a, 9, 7, 512);
+    store(&mut a, 9, 8, 768);
+    store(&mut a, 9, 10, 1024);
+    store(&mut a, 9, 11, 1280);
+    a.finish()
+}
+
+/// Partial EXEC of the second swizzle pass: lanes `l % 8` in {0, 1, 2, 5}, so some source lanes of both patterns are
+/// active and some are not.
+const SWIZZLE_EXEC: u64 = 0x2727_2727_2727_2727;
+
+/// Value an EXEC-inactive lane keeps in the second swizzle pass.
+const SWIZZLE_KEEP: u32 = 0x5EED_5EED;
+
+fn ds_read2_swizzle_golden() -> Vec<u32> {
+    let mut g = vec![0u32; 1024];
+    for l in 0..64u32 {
+        let n = (l + 1) & 63;
+        let i = l as usize;
+        g[i] = n + 100;
+        g[64 + i] = n ^ 0xABCD_0000;
+        g[128 + i] = (l ^ 1) + 100;
+        g[192 + i] = ((l & !3) | (3 - (l & 3))) + 100;
+        let active = |k: u32| (SWIZZLE_EXEC >> k) & 1 == 1;
+        let read = |src: u32| if active(src) { src + 100 } else { 0 };
+        let (x, q) = if active(l) { (read(l ^ 1), read((l & !3) | (3 - (l & 3)))) } else { (SWIZZLE_KEEP, SWIZZLE_KEEP) };
+        g[256 + i] = x;
+        g[320 + i] = q;
+    }
+    g
+}
+
+/// LDS bytes the `ds_read2_swizzle` kernel addresses (64 lanes, two dwords each).
+const DS_LDS_BYTES: u32 = 512;
+
 /// Every hand-encoded case.
 pub fn cases() -> Vec<Case> {
     let input: Vec<u32> = (0..IN_WORDS).map(|i| PATTERNS[i % 16]).collect();
     vec![
         case("isa_w64_cross_half", cross_half(), 0xF0, input.clone(), 1, cross_half_golden()),
         case("isa_irreducible_cfg", irreducible(), 0xF0, input.clone(), 2, irreducible_golden()),
-        case("isa_fp32_legacy_ftz", fp32_legacy_ftz(), 0xC0, input, 1, fp32_legacy_golden()),
+        case("isa_fp32_legacy_ftz", fp32_legacy_ftz(), 0xC0, input.clone(), 1, fp32_legacy_golden()),
+        case("isa_cvt_f32_nan", cvt_f32_nan(), 0xF0, input.clone(), 1, cvt_f32_nan_golden()),
+        case("isa_fmaak_fmamk", fmaak_fmamk(), 0xF0, input.clone(), 1, fmaak_fmamk_golden()),
+        case("isa_paired_barrier_loop", barrier_loop(), 0xF0, input.clone(), 1, barrier_loop_golden()),
+        with_lds(case("isa_ds_read2_swizzle", ds_read2_swizzle(), 0xF0, input, 1, ds_read2_swizzle_golden()), DS_LDS_BYTES),
     ]
+}
+
+fn with_lds(mut c: Case, bytes: u32) -> Case {
+    c.base.abi.lds_bytes = bytes;
+    c
 }
 
 #[cfg(test)]
@@ -337,6 +511,21 @@ mod tests {
             assert!(c.error.is_none(), "{}: {:?}", c.name, c.error);
             let r = biscuit_isa::decode_all(&d, &c.code);
             assert!(r.is_ok(), "{}: {:?}", c.name, r.err());
+        }
+    }
+
+    /// The Slice 4.5 kernels lift for both oracle targets (`Native64` iGPU, `Paired64` RTX).
+    #[test]
+    fn audit_kernels_lift() {
+        for (code, lds) in [(cvt_f32_nan(), 0), (fmaak_fmamk(), 0), (barrier_loop(), 0), (ds_read2_swizzle(), DS_LDS_BYTES)] {
+            let code = code.unwrap_or_default();
+            for strategy in [WaveStrategy::Native64, WaveStrategy::Paired64] {
+                let mut cfg = config(0xF0);
+                cfg.strategy = strategy;
+                cfg.abi.lds_bytes = lds;
+                let r = lift_program(&code, &cfg);
+                assert!(r.is_ok(), "{strategy:?}: {:?}", r.err());
+            }
         }
     }
 

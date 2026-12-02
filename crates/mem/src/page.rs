@@ -122,6 +122,9 @@ type Mid = Box<[Option<Box<Leaf>>]>;
 pub struct PageTable {
     top: Box<[Option<Mid>]>,
     leaves: usize,
+    /// Uses by submissions that may reach any page of the window without listing it (unrooted BDA): a use of every
+    /// page's current binding, so every `seal` adds it to the frozen old users (bind wait and slot release).
+    window: RetireAt,
 }
 
 impl Default for PageTable {
@@ -139,7 +142,7 @@ const fn split(p: GuestPage) -> (usize, usize, usize) {
 impl PageTable {
     /// An empty table (4 KiB for the top level; nothing else is allocated until used).
     pub fn new() -> Self {
-        Self { top: std::iter::repeat_with(|| None).take(TOP_LEN).collect(), leaves: 0 }
+        Self { top: std::iter::repeat_with(|| None).take(TOP_LEN).collect(), leaves: 0, window: RetireAt::NOW }
     }
 
     /// The record of `page`, or `None` if its 2 MiB leaf was never created.
@@ -164,6 +167,16 @@ impl PageTable {
             Box::new([PageRecord::default(); LEAF_LEN])
         });
         &mut leaf[l]
+    }
+
+    /// Records a submission at `point` that may read or write any page of the window (a use of every page).
+    pub fn window_used_at(&mut self, point: Point) {
+        self.window = self.window.after(point);
+    }
+
+    /// Every use recorded by [`PageTable::window_used_at`]: part of the users of every page's current binding.
+    pub fn window_users(&self) -> RetireAt {
+        self.window
     }
 
     /// Number of 2 MiB leaves allocated (memory cost ≈ leaves × 32 records).

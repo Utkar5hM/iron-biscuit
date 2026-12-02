@@ -11,7 +11,8 @@
 //! Every output must be bit-equal to the native golden. A mismatch on a module the lifter marked `host_divergent`
 //! (spec 10 §6: the host cannot express the guest denormal mode) is reported as `divergent`, not as a pass; one whose
 //! differing words are all NaN on both sides is `nan-payload` (Vulkan leaves NaN payloads open, spec 11 §4). The
-//! hand-encoded kernels of [`crate::isa_kernels`] have no native run; their golden is the closed-form expectation.
+//! hand-encoded kernels of [`crate::isa_kernels`] have no native run; their golden is the closed-form expectation (an
+//! LDS kernel such as `isa_ds_read2_swizzle` carries its `lds_bytes` in the case's base config, kept by [`lift`]).
 //! `--validate` reruns the whole command under `VK_LAYER_KHRONOS_validation` + synchronization validation (implicit
 //! layers disabled) and fails on any VUID or `SYNC-HAZARD` line.
 
@@ -124,6 +125,7 @@ fn base_config(m: &pal::CsMeta) -> Result<LiftConfig, String> {
         push: PushLayout::default(),
         abi: entry_abi(m)?,
         local_size: m.local_size,
+        ..LiftConfig::default()
     })
 }
 

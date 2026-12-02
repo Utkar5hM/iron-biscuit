@@ -12,6 +12,7 @@ use crate::ir::{Builtin, Function, IrOp, Terminator, Ty, Var, VarKind};
 use crate::lower::Lowerer;
 use biscuit_isa::{ControlFlow, Decoder, Gfx1030, Inst, MaskWidth, Opcode, SoppOp};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Guest register file as IR variables (created on first use).
 #[derive(Debug, Default)]
@@ -108,7 +109,7 @@ fn decode_reachable(code: &[u32], wave: MaskWidth) -> Result<(BTreeMap<u32, Inst
 pub fn lift(code: &[u32], cfg: &LiftConfig) -> Result<Function, LiftError> {
     let (insts, leaders) = decode_reachable(code, cfg.wave)?;
     let mut func = Function::new();
-    func.code = code.to_vec();
+    func.code = Arc::from(code);
     let mut block_of = BTreeMap::new();
     for &l in &leaders {
         block_of.insert(l, func.add_block());

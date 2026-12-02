@@ -145,7 +145,7 @@ fn vop_e32() {
     );
     // `src` stays in field order [src0, vsrc1, K]; only the printer reorders.
     let mk = dec(&W32, &[vop2(Vop2Op::VFmamkF32, 0, 2, V + 1), 0x4000_0000]);
-    assert_eq!(mk.map(|i| i.src), Ok(vec![SrcOperand::Reg(RegRange { reg: Reg::Vgpr(1), dwords: 1 }), SrcOperand::Reg(RegRange { reg: Reg::Vgpr(2), dwords: 1 }), SrcOperand::Literal32(0x4000_0000)]));
+    assert_eq!(mk.map(|i| i.src.to_vec()), Ok(vec![SrcOperand::Reg(RegRange { reg: Reg::Vgpr(1), dwords: 1 }), SrcOperand::Reg(RegRange { reg: Reg::Vgpr(2), dwords: 1 }), SrcOperand::Literal32(0x4000_0000)]));
     assert_eq!(dec(&W32, &[vop2(Vop2Op::VFmaakF32, 0, 2, V + 1), 1]).map(|i| i.dwords), Ok(2));
     assert_eq!(text(&W32, &[vop2(Vop2Op::VFmaakF32, 0, 2, V + 1)]), "ERR 0x0: truncated, needs 2 dwords");
     assert_eq!(text(&W32, &[vop2(Vop2Op::VFmaakF16, 0, 2, V + 1), 0x3C00]), "v_fmaak_f16_e32 v0, v1, v2, 0x3c00");

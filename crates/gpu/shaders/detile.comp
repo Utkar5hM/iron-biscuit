@@ -2,6 +2,11 @@
 // GFX10.3 64KB-block / linear detile (spec 12 §3 E1/E2/E4/E5, §5 ABI). Built by `cargo xtask shaders` into
 // `detile.comp.spv` (glslc, SDK 1.4.363), validated with spirv-val vulkan1.3 and vulkan1.4.
 // One invocation per destination element; no subgroup ops, LDS or barriers (wave-size independent).
+// Element sizes: bpe_log2 4/3/2 copy 16/8/4 B; 1/0 (2 B / 1 B) use 32-bit atomics on the destination dword
+// (Slice 4.5, audit P1-11); any other value writes nothing. A 1 B / 2 B dispatch reads whole source dwords and
+// atomically rewrites whole destination dwords, so its spans are the dword-padded footprints: the host checks them
+// (`DetilePipeline::record_dispatch_subdword`) and every other access to the padded destination range is ordered
+// against the dispatch by barriers (a plain write racing the atomics on a shared dword is lost).
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
@@ -57,7 +62,21 @@ void main() {
         E16(to).v = E16(from).v;
     } else if (bpe_log2 == 3u) {
         E8(to).v = E8(from).v;
-    } else {
+    } else if (bpe_log2 == 2u) {
         E4(to).v = E4(from).v;
+    } else if (bpe_log2 < 2u) {
+        // 1 B / 2 B elements, dword-granular so no 8/16-bit storage feature is needed: read the source dword holding
+        // the element, then replace only this element's bits of the destination dword with two atomics (neighbouring
+        // invocations own the other bits of that dword, so a plain read-modify-write would race). Elements are
+        // naturally aligned (the swizzle equation starts at bit bpe_log2), so none straddles a dword.
+        uint64_t dword = ~uint64_t(3);
+        uint shift_src = uint(from & uint64_t(3)) * 8u;
+        uint shift_dst = uint(to & uint64_t(3)) * 8u;
+        uint mask = (bpe_log2 == 0u) ? 0xFFu : 0xFFFFu;
+        uint v = (E4(from & dword).v >> shift_src) & mask;
+        E4 d = E4(to & dword);
+        atomicAnd(d.v, ~(mask << shift_dst));
+        atomicOr(d.v, v << shift_dst);
     }
+    // bpe_log2 > 4 is not an element size: nothing is written (fail closed).
 }

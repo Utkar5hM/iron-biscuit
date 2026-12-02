@@ -13,10 +13,13 @@
 //!   `F32` independently (`FConvert` F64 → F32 flushes its output, F32 → F64 its input).
 //! - `rcp`/`rsq`/`sqrt`/`exp`/`log` flush input and output regardless of mode; legacy multiplies use a zero-wins select.
 //! - `SignedZeroInfNanPreserve 32` is declared whenever the host supports it; `NoContraction` is applied by the emitter.
+//! - Redundant flushes are removed afterwards (already-flushed values, non-denormal constants) and each remaining
+//!   flushed value is flushed once; [`LiftConfig::fast_ftz`] skips the mode-driven flushes entirely.
 
 use crate::cfg;
 use crate::config::{FloatModes, LiftConfig, LiftError};
 use crate::ir::{FloatCmp, Function, Inst, IrOp, Ty, Value};
+use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Flush {
@@ -123,6 +126,12 @@ pub fn apply(func: &mut Function, cfg: &LiftConfig) -> Result<FloatModes, LiftEr
     modes.host_divergent = !(modes.denorm_preserve || modes.denorm_flush_to_zero || soft_ftz);
     let software = dynamic || d32 == 1 || d32 == 2 || soft_ftz;
     modes.software_flush = software || flush_for(d32).input;
+    // `fast_ftz`: no mode-driven flushes (the op-forced ones stay); the denormal results are then host-divergent.
+    let fast = cfg.fast_ftz && modes.software_flush;
+    if fast {
+        modes.software_flush = false;
+        modes.host_divergent = true;
+    }
     let entry = if dynamic { block_modes(func, d32)? } else { vec![Some(d32); func.blocks.len()] };
 
     for b in 0..func.blocks.len() {
@@ -146,7 +155,11 @@ pub fn apply(func: &mut Function, cfg: &LiftConfig) -> Result<FloatModes, LiftEr
                 continue;
             }
             // Inputs follow the guest mode always; outputs only when the host mode cannot express it.
-            let f = Flush { input: flush_for(mode).input, output: software && flush_for(mode).output };
+            let f = if fast {
+                Flush { input: false, output: false }
+            } else {
+                Flush { input: flush_for(mode).input, output: software && flush_for(mode).output }
+            };
             let force = forced(&inst.op);
             if (f.input && fin) || force {
                 for a in &mut inst.args {
@@ -194,5 +207,83 @@ pub fn apply(func: &mut Function, cfg: &LiftConfig) -> Result<FloatModes, LiftEr
         let out = e.out;
         func.blocks[b].insts = out;
     }
+    dedup(func);
     Ok(modes)
+}
+
+/// F32 constant bits that are not a denormal.
+const fn normal_f32(bits: u64) -> bool {
+    bits & 0x7F80_0000 != 0 || bits & 0x007F_FFFF == 0
+}
+
+/// Removes redundant flushes: a value is already denormal-free when it is a flush result, a non-denormal F32
+/// constant, or a phi / select / negation / absolute value of such values (greatest fixed point, so loop phis
+/// qualify). Flushes of those values are dropped; the remaining flushes of one value share a single flush placed right
+/// after its definition.
+fn dedup(func: &mut Function) {
+    let defs = func.defs();
+    let mut clean: Vec<bool> = vec![false; func.values.len()];
+    let candidate = |i: &Inst| match &i.op {
+        IrOp::DenormFlushF32 | IrOp::Phi(_) | IrOp::Select | IrOp::FNeg | IrOp::FAbs => true,
+        IrOp::Const(k) => normal_f32(*k),
+        _ => false,
+    };
+    for i in func.blocks.iter().flat_map(|b| &b.insts) {
+        if let Some(r) = i.result.filter(|r| func.ty(*r) == Ty::F32) {
+            clean[r.index()] = candidate(i);
+        }
+    }
+    loop {
+        let mut changed = false;
+        for i in func.blocks.iter().flat_map(|b| &b.insts) {
+            let Some(r) = i.result.filter(|r| clean[r.index()]) else { continue };
+            let ok = match i.op {
+                IrOp::Phi(_) | IrOp::FNeg | IrOp::FAbs => i.args.iter().all(|a| clean[a.index()]),
+                IrOp::Select => clean[i.args[1].index()] && clean[i.args[2].index()],
+                _ => true,
+            };
+            if !ok {
+                clean[r.index()] = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut alias: HashMap<Value, Value> = HashMap::new();
+    let mut shared: HashMap<Value, Value> = HashMap::new();
+    let mut hoist: Vec<(usize, usize, Inst)> = Vec::new();
+    for i in func.blocks.iter().flat_map(|b| &b.insts) {
+        let (IrOp::DenormFlushF32, Some(r)) = (&i.op, i.result) else { continue };
+        let x = i.args[0];
+        if clean[x.index()] {
+            alias.insert(r, x);
+            continue;
+        }
+        let Some((b, at)) = defs[x.index()] else { continue };
+        let fx = *shared.entry(x).or_insert_with(|| {
+            let v = Value((func.values.len() + hoist.len()) as u32);
+            let phis = func.blocks[b].insts.iter().take_while(|p| matches!(p.op, IrOp::Phi(_))).count();
+            let inst = Inst { result: Some(v), op: IrOp::DenormFlushF32, args: vec![x], offset: i.offset };
+            hoist.push((b, (at + 1).max(phis), inst));
+            v
+        });
+        alias.insert(r, fx);
+    }
+    if alias.is_empty() {
+        return;
+    }
+    func.values.extend(hoist.iter().map(|_| Ty::F32));
+    hoist.sort_by_key(|(b, at, _)| (*b, std::cmp::Reverse(*at)));
+    for (b, at, inst) in hoist {
+        func.blocks[b].insts.insert(at, inst);
+    }
+    func.map_all_uses(|mut v| {
+        while let Some(&n) = alias.get(&v) {
+            v = n;
+        }
+        v
+    });
+    func.dce();
 }

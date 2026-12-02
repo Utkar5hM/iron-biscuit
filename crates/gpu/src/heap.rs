@@ -8,7 +8,12 @@
 //!   created once per interned state.
 //!
 //! Host writes need no barrier: a queue submission makes earlier host writes to coherent memory visible. Slots in
-//! flight must never be rewritten (`SlotSpace::is_writable`). Every object here is destroyed on drop: drop it after the
+//! flight must never be rewritten (`SlotSpace::is_writable`).
+//!
+//! Threads (Slice 4.5, audit P1-12): [`DescriptorHeaps`] is `Send + Sync`. Its `write_*` methods take `&self` and
+//! write only the descriptor-sized range at the given offset (`vkWrite*DescriptorsEXT` writes host memory and needs no
+//! external synchronization of the device), so recording threads may write disjoint slots concurrently; writing the
+//! same slot from two threads at once is excluded by the `unsafe` contract of each `write_*` method. Every object here is destroyed on drop: drop it after the
 //! GPU has finished every submission that used it. Each holds the device's owner, so the `VkDevice` outlives it.
 
 use crate::caps::{HeapCaps, pick};
@@ -122,7 +127,7 @@ impl HeapBuffer {
     }
 }
 
-/// Resource and sampler descriptor heaps.
+/// Resource and sampler descriptor heaps. `Send + Sync`: see the module notes.
 pub struct DescriptorHeaps {
     _owner: Arc<DeviceOwner>,
     device: ash::Device,
@@ -132,6 +137,14 @@ pub struct DescriptorHeaps {
     sampler: HeapBuffer,
     embedded: Vec<vk::SamplerCreateInfo<'static>>,
 }
+
+// SAFETY: the raw pointers are the heaps' persistent mappings, valid for the object's lifetime and owned by it; the
+// stored embedded-sampler infos have a null `p_next` (`set_embedded`). Mutation of `self` is through `&mut self`.
+unsafe impl Send for DescriptorHeaps {}
+// SAFETY: `&self` methods write host memory only through `HeapBuffer::dst` ranges, whose disjointness between
+// concurrent callers is part of each `unsafe` method's contract; `bind` records into a caller-synchronized command
+// buffer; every other `&self` access is a read of immutable state.
+unsafe impl Sync for DescriptorHeaps {}
 
 impl DescriptorHeaps {
     /// A `resource_bytes` resource heap and a `sampler_bytes` sampler heap, each including its reserved range.
@@ -173,7 +186,8 @@ impl DescriptorHeaps {
     /// Writes an image descriptor (`ty` = `SAMPLED_IMAGE` or `STORAGE_IMAGE`) at resource-heap `offset`.
     ///
     /// # Safety
-    /// `view.image` is a live image of this device; `view.p_next` is valid; the slot is not in use by the GPU.
+    /// `view.image` is a live image of this device; `view.p_next` is valid; the slot is not in use by the GPU, and
+    /// no other thread writes the same slot concurrently.
     pub unsafe fn write_image(&self, offset: u64, ty: vk::DescriptorType, view: &vk::ImageViewCreateInfo<'_>, layout: vk::ImageLayout) -> Result<()> {
         let dst = self.resource.dst(offset, self.caps.image_size, self.caps.image_align)?;
         let image = ext::ImageDescriptorInfo { s_type: ext::STRUCTURE_TYPE_IMAGE_DESCRIPTOR_INFO, p_next: std::ptr::null(), p_view: std::ptr::from_ref(view).cast(), layout };
@@ -186,7 +200,8 @@ impl DescriptorHeaps {
     /// Writes a buffer descriptor (`UNIFORM_BUFFER` or `STORAGE_BUFFER`) for `range` at resource-heap `offset`.
     ///
     /// # Safety
-    /// `range` lies in a live buffer of this device with the matching usage; the slot is not in use by the GPU.
+    /// `range` lies in a live buffer of this device with the matching usage; the slot is not in use by the GPU, and
+    /// no other thread writes the same slot concurrently.
     pub unsafe fn write_buffer(&self, offset: u64, ty: vk::DescriptorType, range: ext::DeviceAddressRange) -> Result<()> {
         let dst = self.resource.dst(offset, self.caps.buffer_size, self.caps.buffer_align)?;
         let info = ext::ResourceDescriptorInfo { s_type: ext::STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO, p_next: std::ptr::null(), ty, data: ext::ResourceDescriptorData { p_address_range: &range } };
@@ -199,7 +214,7 @@ impl DescriptorHeaps {
     ///
     /// # Safety
     /// `info.p_next` is valid and has no YCbCr conversion (VUID-vkWriteSamplerDescriptorsEXT-pSamplers-11204); the
-    /// slot is not in use by the GPU.
+    /// slot is not in use by the GPU, and no other thread writes the same slot concurrently.
     pub unsafe fn write_sampler(&self, offset: u64, info: &vk::SamplerCreateInfo<'_>) -> Result<()> {
         let dst = self.sampler.dst(offset, self.caps.sampler_size, self.caps.sampler_align)?;
         // SAFETY: caller contract; `dst` covers `samplerDescriptorSize` bytes of the mapping.
@@ -208,9 +223,13 @@ impl DescriptorHeaps {
     }
 
     /// Records embedded sampler `index` (the next index `EmbeddedSamplers::intern` handed out), for pipeline mappings.
+    /// `info.p_next` must be null (extension structs are not stored).
     pub fn set_embedded(&mut self, index: u32, info: vk::SamplerCreateInfo<'static>) -> Result<()> {
         if index as usize != self.embedded.len() || index >= self.caps.max_embedded_samplers {
             return Err(Error::Invalid("embedded sampler index not the next one, or beyond maxDescriptorHeapEmbeddedSamplers"));
+        }
+        if !info.p_next.is_null() {
+            return Err(Error::Invalid("embedded sampler info with a p_next chain"));
         }
         self.embedded.push(info);
         Ok(())

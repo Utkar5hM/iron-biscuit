@@ -6,17 +6,18 @@
 
 use crate::bits::{self, dpp, ds, flat, mimg, mtbuf, mubuf, sdwa, smem, sop1, sop2, sopc, sopk, sopp, vop, vop3, Field};
 use crate::inst::{
-    BufOp, ControlFlow, DecodeError, DsOp, Encoding, FlatOp, ImgOp, Implicit, Inst, Modifiers, Opcode, SmemOp, Sop1Op,
-    Sop2Op, SopcOp, SopkOp, SoppOp, Vop1Op, Vop2Op, Vop3Op, VopcOp,
+    BufOp, ControlFlow, DecodeError, DstList, DsOp, Encoding, FlatOp, ImgOp, Implicit, Inst, Modifiers, Opcode, SmemOp, Sop1Op,
+    Sop2Op, SopcOp, SopkOp, SoppOp, SrcList, Vop1Op, Vop2Op, Vop3Op, VopcOp,
 };
 use crate::operand::{
-    decode_sdst, decode_src, BufferModifiers, DppModifiers, DsModifiers, DstOperand, FlatModifiers, FlatSegment, ImageModifiers,
+    decode_sdst, decode_src, BufferModifiers, DppModifiers, DsModifiers, FlatModifiers, FlatSegment, ImageModifiers,
     MaskWidth, Omod, Reg, RegRange, SdwaModifiers, SmemModifiers, SmemOffset, SrcOperand, VopModifiers,
 };
 use crate::shape::{
     Flow, Sig, BUF_ATOMIC, BUF_LOAD, BUF_NONE, BUF_STORE, F, IMG_ATOMIC, IMG_STORE, MASK, R, RG, SC, VG, W,
 };
 use crate::tables::is_vop3_interp;
+use crate::operand_vec::OperandVec;
 use crate::Decoder;
 
 type Res<T> = Result<T, DecodeError>;
@@ -216,7 +217,7 @@ impl<'a> Ctx<'a> {
 
     /// Walks an operand signature: decodes each slot, collects `dst`/`src`, reads the trailing literal if any.
     /// Returns the operands and the number of literal dwords (0 or 1).
-    fn operands(&self, sig: &Sig, f: &Fields, base: usize) -> Res<(Vec<DstOperand>, Vec<SrcOperand>, u8)> {
+    fn operands(&self, sig: &Sig, f: &Fields, base: usize) -> Res<(DstList, SrcList, u8)> {
         // Fields no slot uses must be zero.
         for slot in [F::Sdst, F::Ssrc0, F::Ssrc1, F::Vdst, F::Vsrc1, F::Src0, F::Src1, F::Src2, F::Sdst3] {
             let used =
@@ -231,8 +232,8 @@ impl<'a> Ctx<'a> {
                     && field_of(f, o.f) == Some(u32::from(crate::operand::LITERAL_CODE)))
         });
         let literal = if needs_literal { Some(self.word(base)?) } else { None };
-        let mut dst = Vec::new();
-        let mut src = Vec::new();
+        let mut dst = OperandVec::new();
+        let mut src = OperandVec::new();
         for o in sig.opds {
             let dwords = if o.dw & MASK != 0 { self.wave.dwords() } else { o.dw };
             let v = field_of(f, o.f).unwrap_or(0);
@@ -513,8 +514,8 @@ impl<'a> Ctx<'a> {
         }
         let op = self.opcode(smem::OP.get(w0), SmemOp::from_raw)?;
         let sh = op.shape();
-        let mut dst = Vec::new();
-        let mut src = Vec::new();
+        let mut dst = OperandVec::new();
+        let mut src = OperandVec::new();
         let mut offset = SmemOffset { imm: smem::OFFSET.get_signed(w1), sgpr: None };
         let soffset = smem::SOFFSET.get(w1);
         if sh.sdata > 0 {
@@ -561,22 +562,19 @@ impl<'a> Ctx<'a> {
         }
         let op = self.opcode(ds::OP.get(w0), DsOp::from_raw)?;
         let sh = op.shape();
-        let mut dst = Vec::new();
-        let mut src = Vec::new();
-        let slot = |field: Field, dwords: u8, out: &mut Vec<_>| -> Res<()> {
+        let mut dst = OperandVec::new();
+        let mut src = OperandVec::new();
+        let slot = |field: Field, dwords: u8| -> Res<Option<RegRange>> {
             if dwords > 0 {
-                out.push(self.vgpr(field.get(w1), dwords)?);
-                Ok(())
+                Ok(Some(self.vgpr(field.get(w1), dwords)?))
             } else {
-                self.zero(field.get(w1))
+                self.zero(field.get(w1)).map(|()| None)
             }
         };
-        slot(ds::VDST, sh.vdst, &mut dst)?;
-        let mut srcs = Vec::new();
-        slot(ds::ADDR, u8::from(sh.addr), &mut srcs)?;
-        slot(ds::DATA0, sh.data0, &mut srcs)?;
-        slot(ds::DATA1, sh.data1, &mut srcs)?;
-        src.extend(srcs.into_iter().map(SrcOperand::Reg));
+        dst.extend(slot(ds::VDST, sh.vdst)?);
+        src.extend(slot(ds::ADDR, u8::from(sh.addr))?.map(SrcOperand::Reg));
+        src.extend(slot(ds::DATA0, sh.data0)?.map(SrcOperand::Reg));
+        src.extend(slot(ds::DATA1, sh.data1)?.map(SrcOperand::Reg));
         Ok(Inst {
             offset: self.offset,
             dwords: 2,
@@ -619,7 +617,7 @@ impl<'a> Ctx<'a> {
             }
             _ => flat::OFFSET.get_signed(w0) as i16,
         };
-        let mut src = Vec::new();
+        let mut src = OperandVec::new();
         let addr = flat::ADDR.get(w1);
         match segment {
             FlatSegment::Flat => {
@@ -658,7 +656,7 @@ impl<'a> Ctx<'a> {
         } else {
             self.zero(flat::DATA.get(w1))?;
         }
-        let mut dst = Vec::new();
+        let mut dst = OperandVec::new();
         if sh.vdst > 0 && (!sh.atomic || glc) {
             dst.push(self.vgpr(flat::VDST.get(w1), sh.vdst)?);
         } else {
@@ -698,8 +696,8 @@ impl<'a> Ctx<'a> {
         let op = self.opcode(raw, BufOp::from_raw)?;
         let sh = op.shape();
         let (offen, idxen, glc, tfe) = (mubuf::OFFEN.flag(w0), mubuf::IDXEN.flag(w0), mubuf::GLC.flag(w0), mubuf::TFE.flag(w1));
-        let mut src = Vec::new();
-        let mut dst = Vec::new();
+        let mut src = OperandVec::new();
+        let mut dst = OperandVec::new();
         let mut implicit = Implicit::NONE;
         let nvaddr = u8::from(offen) + u8::from(idxen);
         let vaddr = mubuf::VADDR.get(w1);
@@ -816,7 +814,7 @@ impl<'a> Ctx<'a> {
         }
         let data_comps = if sh.gather { 4 } else { comps };
         let mut data_dw = if d16 { data_comps.div_ceil(2) } else { data_comps };
-        let mut src = Vec::new();
+        let mut src = OperandVec::new();
         let vaddr = mimg::VADDR.get(w1);
         if nsa == 0 {
             src.push(SrcOperand::Reg(self.vgpr(vaddr, n)?));
@@ -842,7 +840,7 @@ impl<'a> Ctx<'a> {
             self.zero(mimg::SSAMP.get(w1))?;
         }
         let vdata = mimg::VDATA.get(w1);
-        let mut dst = Vec::new();
+        let mut dst = OperandVec::new();
         match sh.kind {
             IMG_STORE => src.push(SrcOperand::Reg(self.vgpr(vdata, data_dw)?)),
             IMG_ATOMIC => {

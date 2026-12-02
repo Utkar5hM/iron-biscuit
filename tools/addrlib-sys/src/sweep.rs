@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const DIMS: [u32; 22] = [1, 2, 3, 4, 5, 7, 16, 17, 63, 64, 65, 127, 128, 129, 250, 256, 1000, 1023, 1024, 2047, 2048, 4096];
+const DIMS: [u32; 25] = [1, 2, 3, 4, 5, 7, 16, 17, 63, 64, 65, 127, 128, 129, 250, 256, 1000, 1023, 1024, 2047, 2048, 4096, 4097, 8191, 8192];
 const SLICES: [u32; 3] = [1, 2, 6];
 const PBX: [u32; 3] = [0, 0x5A, 0xFF];
 const MAX_EXAMPLES: usize = 4;

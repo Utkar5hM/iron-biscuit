@@ -100,6 +100,7 @@ pub fn lift(obj: &CodeObject, dev: &Device) -> Res<Lifted> {
         push: PushLayout::default(),
         abi: entry_abi(&obj.meta)?,
         local_size: obj.meta.local_size,
+        ..LiftConfig::default()
     };
     let mut lift_us = Series::default();
     let mut out = None;

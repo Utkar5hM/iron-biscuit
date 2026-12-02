@@ -1,12 +1,12 @@
-//! Slice 4 capability probes (spec 12 §11): queue families, BC / depth / sparse-image support of the texture formats,
-//! copy alignment, and image memory requirements. Every value comes from a Vulkan query on the device in hand (Gate 2
+//! Image and queue capability probes (spec 12 §11; the module was `slice4` before Slice 4.5): queue families, BC /
+//! depth / sparse-image support of the texture formats, copy alignment, and image memory requirements. Every value comes from a Vulkan query on the device in hand (Gate 2
 //! policy): no vendor or device name is consulted.
 //!
 //! [`probe`] works on any physical device, so `vkprobe` prints the same numbers [`crate::Device`] acts on.
 
 use ash::vk;
 
-/// Formats probed, in [`Slice4Caps::formats`] order.
+/// Formats probed, in [`ImageCaps::formats`] order.
 pub const FORMATS: [vk::Format; 6] = [
     vk::Format::R8G8B8A8_UNORM,
     vk::Format::BC1_RGBA_UNORM_BLOCK,
@@ -67,14 +67,14 @@ pub struct FormatCaps {
     pub depth_attachment: bool,
 }
 
-/// Slice 4 capabilities of a physical device.
+/// Image, format and queue-family capabilities of a physical device.
 #[derive(Clone, Copy, Debug)]
-pub struct Slice4Caps {
+pub struct ImageCaps {
     /// The main family ([`main_family`]).
     pub main: QueueRole,
-    /// First transfer-only family (no graphics or compute), when one exists. Probed for §11; no queue is created on it.
+    /// First transfer-only family (no graphics or compute), when one exists (`Device::dedicated_transfer` opens queue 0).
     pub transfer: Option<QueueRole>,
-    /// First compute family without graphics, when one exists. Probed for §11; no queue is created on it.
+    /// First compute family without graphics, when one exists (`Device::dedicated_compute` opens queue 0).
     pub compute: Option<QueueRole>,
     /// `textureCompressionBC`.
     pub texture_compression_bc: bool,
@@ -82,6 +82,10 @@ pub struct Slice4Caps {
     pub shader_int64: bool,
     /// `sparseResidencyImage2D`.
     pub sparse_residency_image2d: bool,
+    /// `imageCubeArray` (`CUBE_ARRAY` views); [`crate::Device`] enables it when supported.
+    pub image_cube_array: bool,
+    /// `shaderStorageImageMultisample` (multisampled storage images); [`crate::Device`] enables it when supported.
+    pub shader_storage_image_multisample: bool,
     /// `residencyStandard2DBlockShape`.
     pub sparse_standard_2d_block_shape: bool,
     /// `residencyAlignedMipSize`.
@@ -94,8 +98,8 @@ pub struct Slice4Caps {
     pub formats: [FormatCaps; 6],
 }
 
-/// Reads the Slice 4 capabilities of `pd`; `None` when it has no [`MAIN_FAMILY`] family.
-pub fn probe(inst: &ash::Instance, pd: vk::PhysicalDevice) -> Option<Slice4Caps> {
+/// Reads the image capabilities of `pd`; `None` when it has no [`MAIN_FAMILY`] family.
+pub fn probe(inst: &ash::Instance, pd: vk::PhysicalDevice) -> Option<ImageCaps> {
     // SAFETY: `pd` came from `inst`.
     let f = unsafe { inst.get_physical_device_features(pd) };
     // SAFETY: as above.
@@ -111,13 +115,15 @@ pub fn probe(inst: &ash::Instance, pd: vk::PhysicalDevice) -> Option<Slice4Caps>
     };
     let find = |want: vk::QueueFlags, avoid: vk::QueueFlags| (0..families.len()).find(|&i| families[i].queue_flags.contains(want) && !families[i].queue_flags.intersects(avoid)).map(role);
     let sparse_feature = f.sparse_residency_image2_d != 0;
-    Some(Slice4Caps {
+    Some(ImageCaps {
         main: role(main_family(&families)? as usize),
         transfer: find(vk::QueueFlags::TRANSFER, vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE),
         compute: find(vk::QueueFlags::COMPUTE, vk::QueueFlags::GRAPHICS),
         texture_compression_bc: f.texture_compression_bc != 0,
         shader_int64: f.shader_int64 != 0,
         sparse_residency_image2d: sparse_feature,
+        image_cube_array: f.image_cube_array != 0,
+        shader_storage_image_multisample: f.shader_storage_image_multisample != 0,
         sparse_standard_2d_block_shape: sparse.residency_standard2_d_block_shape != 0,
         sparse_aligned_mip_size: sparse.residency_aligned_mip_size != 0,
         optimal_buffer_copy_offset_alignment: limits.optimal_buffer_copy_offset_alignment,

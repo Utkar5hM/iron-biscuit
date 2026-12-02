@@ -490,15 +490,18 @@ pub fn lower(func: &mut Function, cfg: &LiftConfig) -> Result<(), LiftError> {
             }
         }
     }
-    if cfg.stage.is_graphics() {
-        let lds = func
-            .blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .find(|i| matches!(i.op, IrOp::LdsLoad | IrOp::LdsStore | IrOp::LdsAtomic(_) | IrOp::Barrier));
-        if let Some(i) = lds {
-            return Err(LiftError::UnsupportedOp { offset: i.offset, op: i.op.name() });
-        }
+    // LDS is `Workgroup` storage: compute, mesh and task stages only. `s_barrier` is also legal in tessellation control
+    // (a patch-wide barrier); TessControl LDS needs the patch-output mapping of stage I/O linkage (Slice 5).
+    let bad = func.blocks.iter().flat_map(|b| &b.insts).find(|i| match i.op {
+        IrOp::LdsLoad | IrOp::LdsStore | IrOp::LdsAtomic(_) => !cfg.stage.allows_lds(),
+        IrOp::Barrier => !cfg.stage.allows_barrier(),
+        _ => false,
+    });
+    if let Some(i) = bad {
+        return Err(LiftError::UnsupportedOp { offset: i.offset, op: i.op.name() });
+    }
+    if m == Mode::Single {
+        crate::scalarize::scalarize(func);
     }
     let uni = ssa::uniformity(func);
     let consts = fold_consts(func);

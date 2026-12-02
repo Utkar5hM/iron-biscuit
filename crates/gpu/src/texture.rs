@@ -1,20 +1,26 @@
-//! Texture slots (spec 12 §8): one 2D / 2D-array image of a spec 12 §2 format, copied into and then sampled.
+//! Texture slots (spec 12 §8): one 2D / 2D-array image of a spec 12 §2 format, copied into and then sampled, and
+//! (Slice 4.5, audit P1-7) general plain images described by a [`TextureSpec`]: render targets, depth/stencil,
+//! storage, cube, 3D, MSAA and mutable-format images of any format the device accepts.
 //!
 //! - **Sparse-resident** when asked and the device allows it: `sparseResidencyImage2D`, the standard 2D block shape,
-//!   the format's sparse support (`Slice4Caps::formats`), a 64 KiB sparse block and the slab type in the image's
+//!   the format's sparse support (`ImageCaps::formats`), a 64 KiB sparse block and the slab type in the image's
 //!   `memoryTypeBits`. Tiles are `PagePool` slots bound by [`crate::SparseBinder::bind_image`] on the bind timeline
 //!   (I2); the Vulkan mip tail is bound opaque, page by page. Sparse requirements come from the created image
 //!   (`vkGetImageSparseMemoryRequirements2`), never `vkGetDeviceImageSparseMemoryRequirements` (crashes the RDNA2
 //!   iGPU driver 25.10.30.02 [M]).
-//! - **Plain** otherwise (D32 on the iGPU, sparse not asked or not allowed): one dedicated device-local allocation.
+//! - **Plain** otherwise (D32 on the iGPU, sparse not asked or not allowed): one dedicated device-local allocation
+//!   ([`ResidentImage::new`]), or a range of a shared slab ([`ResidentImage::new_in`], [`crate::ImageAllocator`]) so
+//!   thousands of textures stay far below `maxMemoryAllocationCount`. Destroy a slab-backed image with
+//!   [`ResidentImage::destroy_in`].
 //!
 //! Both have the same view and lifecycle; `destroy` after the last sampling point retired. The Vulkan sparse mip tail
 //! (host image memory) is unrelated to the GFX10 tail of the guest layout (spec 12 §3 E4).
 
+use crate::alloc::{ImageAlloc, ImageAllocator};
 use crate::caps::pick;
 use crate::device::{Device, Error, Result};
+use crate::image_caps::{FORMATS, TEXTURE_USAGE};
 use crate::memory::WINDOW_PAGE;
-use crate::slice4::{FORMATS, TEXTURE_USAGE};
 use ash::vk;
 use biscuit_mem::page::Slot;
 
@@ -31,7 +37,7 @@ pub fn texel_block(format: vk::Format) -> Option<(u32, u32, u32)> {
 /// A texture slot's shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextureDesc {
-    /// One of [`FORMATS`].
+    /// One of [`FORMATS`] (any format through [`TextureSpec`]).
     pub format: vk::Format,
     /// Width of mip 0 in texels.
     pub width: u32,
@@ -43,6 +49,133 @@ pub struct TextureDesc {
     pub layers: u32,
     /// View as `2D_ARRAY` even with one layer (for `sampler2DArray` shaders); otherwise `2D` when `layers == 1`.
     pub array_view: bool,
+}
+
+/// A general image: a [`TextureDesc`] plus usage, sample count, dimensionality and create flags. Built with
+/// [`TextureSpec::from`] (the spec 12 texture defaults) and the builder methods.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextureSpec {
+    /// Format, extent of mip 0, mips, layers and the `array_view` choice.
+    pub desc: TextureDesc,
+    /// Image usage (default [`TEXTURE_USAGE`]).
+    pub usage: vk::ImageUsageFlags,
+    /// Sample count (default 1; above 1 needs one mip and a 2D image).
+    pub samples: vk::SampleCountFlags,
+    /// `TYPE_2D` (default) or `TYPE_3D`.
+    pub image_type: vk::ImageType,
+    /// Cube-compatible (2D, square, layers a multiple of 6); viewed as `CUBE` / `CUBE_ARRAY`.
+    pub cube: bool,
+    /// Depth of mip 0 (3D images; 1 otherwise).
+    pub depth: u32,
+    /// `MUTABLE_FORMAT`: views may reinterpret the format (same compatibility class).
+    pub mutable_format: bool,
+}
+
+impl From<TextureDesc> for TextureSpec {
+    fn from(desc: TextureDesc) -> Self {
+        Self { desc, usage: TEXTURE_USAGE, samples: vk::SampleCountFlags::TYPE_1, image_type: vk::ImageType::TYPE_2D, cube: false, depth: 1, mutable_format: false }
+    }
+}
+
+impl TextureSpec {
+    /// With `usage`.
+    pub fn usage(mut self, usage: vk::ImageUsageFlags) -> Self {
+        self.usage = usage;
+        self
+    }
+
+    /// With `samples`.
+    pub fn samples(mut self, samples: vk::SampleCountFlags) -> Self {
+        self.samples = samples;
+        self
+    }
+
+    /// A 3D image of `depth` slices (one layer).
+    pub fn volume(mut self, depth: u32) -> Self {
+        self.image_type = vk::ImageType::TYPE_3D;
+        self.depth = depth;
+        self
+    }
+
+    /// Cube-compatible.
+    pub fn cube(mut self, cube: bool) -> Self {
+        self.cube = cube;
+        self
+    }
+
+    /// `MUTABLE_FORMAT`.
+    pub fn mutable_format(mut self, mutable: bool) -> Self {
+        self.mutable_format = mutable;
+        self
+    }
+
+    fn flags(&self) -> vk::ImageCreateFlags {
+        let mut f = vk::ImageCreateFlags::empty();
+        if self.cube {
+            f |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
+        }
+        if self.mutable_format {
+            f |= vk::ImageCreateFlags::MUTABLE_FORMAT;
+        }
+        f
+    }
+
+    /// Shape rules of `VkImageCreateInfo`'s valid usage (Vulkan 1.4 §12.3 [A]), checked before any device query.
+    fn check_shape(&self) -> Result<()> {
+        let d = &self.desc;
+        let volume = self.image_type == vk::ImageType::TYPE_3D;
+        let single = self.samples == vk::SampleCountFlags::TYPE_1;
+        if self.image_type != vk::ImageType::TYPE_2D && !volume {
+            return Err(Error::Invalid("image type must be 2D or 3D"));
+        }
+        if d.width == 0 || d.height == 0 || self.depth == 0 || d.mips == 0 || d.layers == 0 || self.usage.is_empty() {
+            return Err(Error::Invalid("texture extent, mips, layers or usage empty"));
+        }
+        let samples = self.samples.as_raw();
+        if !samples.is_power_of_two() || samples > vk::SampleCountFlags::TYPE_64.as_raw() {
+            return Err(Error::Invalid("sample count must be exactly one of 1, 2, 4, 8, 16, 32 or 64"));
+        }
+        if (volume && (d.layers != 1 || self.cube || !single)) || (!volume && self.depth != 1) {
+            return Err(Error::Invalid("3D images have one layer, one sample and no cube; 2D images have depth 1"));
+        }
+        if self.cube && (d.width != d.height || d.layers % 6 != 0) {
+            return Err(Error::Invalid("cube images are square with a multiple of 6 layers"));
+        }
+        if !single && (d.mips != 1 || self.cube) {
+            return Err(Error::Invalid("multisampled images have one mip and are not cube-compatible"));
+        }
+        let largest = d.width.max(d.height).max(self.depth);
+        if d.mips > 32 - largest.leading_zeros() {
+            return Err(Error::Invalid("texture mips beyond the full chain"));
+        }
+        Ok(())
+    }
+
+    /// Logical-device features the shape needs (Vulkan 1.4 [A]), given what [`Device`] enabled
+    /// ([`crate::ImageCaps`]): the `CUBE_ARRAY` view of a cube with more than 6 layers needs `imageCubeArray`
+    /// (VUID-VkImageViewCreateInfo-viewType-01004); a multisampled storage image `shaderStorageImageMultisample`
+    /// (VUID-VkImageCreateInfo-usage-00968). Physical-device format queries do not check either.
+    fn check_features(&self, image_cube_array: bool, storage_multisample: bool) -> Result<()> {
+        if self.cube && self.desc.layers > 6 && !image_cube_array {
+            return Err(Error::Invalid("cube array views need the imageCubeArray feature"));
+        }
+        if self.samples != vk::SampleCountFlags::TYPE_1 && self.usage.contains(vk::ImageUsageFlags::STORAGE) && !storage_multisample {
+            return Err(Error::Invalid("multisampled storage images need the shaderStorageImageMultisample feature"));
+        }
+        Ok(())
+    }
+}
+
+/// Aspects of `format`: (every aspect, for barriers and copies; the aspect a sampled view reads).
+fn aspects(format: vk::Format) -> (vk::ImageAspectFlags, vk::ImageAspectFlags) {
+    type F = vk::Format;
+    type A = vk::ImageAspectFlags;
+    match format {
+        F::D16_UNORM | F::X8_D24_UNORM_PACK32 | F::D32_SFLOAT => (A::DEPTH, A::DEPTH),
+        F::S8_UINT => (A::STENCIL, A::STENCIL),
+        F::D16_UNORM_S8_UINT | F::D24_UNORM_S8_UINT | F::D32_SFLOAT_S8_UINT => (A::DEPTH | A::STENCIL, A::DEPTH),
+        _ => (A::COLOR, A::COLOR),
+    }
 }
 
 /// Sparse residency layout of an image (the first aspect's `VkSparseImageMemoryRequirements`).
@@ -96,8 +229,11 @@ pub struct ResidentImage {
     pub view: vk::ImageView,
     /// Its shape.
     pub desc: TextureDesc,
+    spec: TextureSpec,
     aspect: vk::ImageAspectFlags,
+    view_aspect: vk::ImageAspectFlags,
     memory: vk::DeviceMemory,
+    pooled: Option<ImageAlloc>,
     sparse: Option<SparseLayout>,
 }
 
@@ -105,11 +241,21 @@ const SPARSE: vk::ImageCreateFlags =
     vk::ImageCreateFlags::from_raw(vk::ImageCreateFlags::SPARSE_BINDING.as_raw() | vk::ImageCreateFlags::SPARSE_RESIDENCY.as_raw());
 
 impl ResidentImage {
-    /// Creates a slot; sparse-resident when `sparse` and the device allows it (see the module notes), else plain.
-    /// Sparse tiles start unbound: bind every mip and tail page before the first copy into it.
+    /// Creates a slot; sparse-resident when `sparse` and the device allows it (see the module notes), else plain
+    /// with a dedicated allocation. Sparse tiles start unbound: bind every mip and tail page before the first copy.
     pub fn new(dev: &Device, desc: TextureDesc, sparse: bool) -> Result<Self> {
+        Self::texture(dev, None, desc, sparse)
+    }
+
+    /// As [`ResidentImage::new`], but a plain image takes a range of one of `alloc`'s slabs instead of its own
+    /// allocation. Destroy it with [`ResidentImage::destroy_in`] on the same allocator.
+    pub fn new_in(dev: &Device, alloc: &mut ImageAllocator, desc: TextureDesc, sparse: bool) -> Result<Self> {
+        Self::texture(dev, Some(alloc), desc, sparse)
+    }
+
+    fn texture(dev: &Device, alloc: Option<&mut ImageAllocator>, desc: TextureDesc, sparse: bool) -> Result<Self> {
         let index = FORMATS.iter().position(|f| *f == desc.format).ok_or(Error::Invalid("texture format outside spec 12 §2"))?;
-        let caps = dev.slice4.formats[index];
+        let caps = dev.image_caps.formats[index];
         let (max_dim, max_mips, max_layers) = caps.texture.ok_or(Error::Invalid("format not usable as a sampled transfer-dst texture"))?;
         if desc.width == 0 || desc.height == 0 || desc.width.max(desc.height) > max_dim || desc.mips == 0 || desc.layers == 0 {
             return Err(Error::Invalid("texture extent"));
@@ -118,38 +264,66 @@ impl ResidentImage {
         if desc.mips > full_chain.min(max_mips) || desc.layers > max_layers {
             return Err(Error::Invalid("texture mips or layers"));
         }
-        let aspect = if desc.format == vk::Format::D32_SFLOAT { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
-        let s4 = &dev.slice4;
+        let spec = TextureSpec::from(desc);
+        let ic = &dev.image_caps;
         // Spec 12 §8: D32 is never sparse (one plain image per slot).
-        if sparse && desc.format != vk::Format::D32_SFLOAT && s4.sparse_residency_image2d && s4.sparse_standard_2d_block_shape && caps.sparse.is_some() {
-            if let Some(image) = Self::create(dev, desc, aspect, true)? {
+        if sparse && desc.format != vk::Format::D32_SFLOAT && ic.sparse_residency_image2d && ic.sparse_standard_2d_block_shape && caps.sparse.is_some() {
+            if let Some(image) = Self::create(dev, None, spec, true)? {
                 return Ok(image);
             }
         }
-        Self::create(dev, desc, aspect, false)?.ok_or(Error::Invalid("plain texture refused"))
+        Self::create(dev, alloc, spec, false)?.ok_or(Error::Invalid("plain texture refused"))
     }
 
-    /// Creates the image (and its memory when plain) and view; `Ok(None)` when a sparse image's requirements do not
-    /// fit the page pool (the caller falls back to plain).
-    fn create(dev: &Device, desc: TextureDesc, aspect: vk::ImageAspectFlags, sparse: bool) -> Result<Option<Self>> {
+    /// A plain image of any shape `spec` describes (render target, depth/stencil, storage, cube, 3D, MSAA, mutable
+    /// format), validated with `vkGetPhysicalDeviceImageFormatProperties2` for exactly that shape. Memory comes from
+    /// `alloc` when given (destroy with [`ResidentImage::destroy_in`]), else a dedicated allocation. Never sparse.
+    pub fn new_with_spec(dev: &Device, alloc: Option<&mut ImageAllocator>, spec: TextureSpec) -> Result<Self> {
+        spec.check_shape()?;
+        spec.check_features(dev.image_caps.image_cube_array, dev.image_caps.shader_storage_image_multisample)?;
+        let d = &spec.desc;
+        let info = vk::PhysicalDeviceImageFormatInfo2::default().format(d.format).ty(spec.image_type).tiling(vk::ImageTiling::OPTIMAL).usage(spec.usage).flags(spec.flags());
+        let mut out = vk::ImageFormatProperties2::default();
+        // SAFETY: `physical` came from `instance`; `info` and `out` outlive the call.
+        unsafe { dev.instance.get_physical_device_image_format_properties2(dev.physical, &info, &mut out) }.map_err(|_| Error::Invalid("image shape refused by the device"))?;
+        let p = out.image_format_properties;
+        let e = p.max_extent;
+        let over = d.width > e.width || d.height > e.height || spec.depth > e.depth || d.mips > p.max_mip_levels || d.layers > p.max_array_layers;
+        if over || !p.sample_counts.contains(spec.samples) {
+            return Err(Error::Invalid("image extent, mips, layers or samples above the device limits"));
+        }
+        Self::create(dev, alloc, spec, false)?.ok_or(Error::Invalid("plain image refused"))
+    }
+
+    /// Creates the image (and its memory when plain: from `alloc` when given) and view; `Ok(None)` when a sparse
+    /// image's requirements do not fit the page pool (the caller falls back to plain).
+    fn create(dev: &Device, alloc: Option<&mut ImageAllocator>, spec: TextureSpec, sparse: bool) -> Result<Option<Self>> {
         let d = &dev.device;
+        let desc = spec.desc;
         let info = vk::ImageCreateInfo::default()
-            .flags(if sparse { SPARSE } else { vk::ImageCreateFlags::empty() })
-            .image_type(vk::ImageType::TYPE_2D)
+            .flags(if sparse { SPARSE | spec.flags() } else { spec.flags() })
+            .image_type(spec.image_type)
             .format(desc.format)
-            .extent(vk::Extent3D { width: desc.width, height: desc.height, depth: 1 })
+            .extent(vk::Extent3D { width: desc.width, height: desc.height, depth: spec.depth })
             .mip_levels(desc.mips)
             .array_layers(desc.layers)
-            .samples(vk::SampleCountFlags::TYPE_1)
+            .samples(spec.samples)
             .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(TEXTURE_USAGE)
+            .usage(spec.usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED);
-        // SAFETY: valid create info (format, extent, mips, layers checked against the probed limits); destroyed below
-        // on failure or by `destroy`.
+        // SAFETY: valid create info (format, extent, mips, layers and samples checked against the probed limits);
+        // destroyed below on failure or by `destroy`.
         let image = unsafe { d.create_image(&info, None)? };
-        let mut this = Self { image, view: vk::ImageView::null(), desc, aspect, memory: vk::DeviceMemory::null(), sparse: None };
-        match this.back(dev, sparse) {
+        let (aspect, view_aspect) = aspects(desc.format);
+        let mut this = Self { image, view: vk::ImageView::null(), desc, spec, aspect, view_aspect, memory: vk::DeviceMemory::null(), pooled: None, sparse: None };
+        let mut alloc = alloc;
+        let backed = match alloc.as_deref_mut() {
+            // SAFETY: `image` was just created on `dev` and nothing is bound to it yet.
+            Some(a) if !sparse => unsafe { a.bind_image(dev, image) }.map(|p| this.pooled = Some(p)).map(|()| true),
+            _ => this.back(dev, sparse),
+        };
+        match backed {
             Ok(true) => {}
             Ok(false) => {
                 // SAFETY: nothing is bound or in use.
@@ -157,7 +331,7 @@ impl ResidentImage {
                 return Ok(None);
             }
             Err(e) => {
-                // SAFETY: as above.
+                // SAFETY: as above (a failed slab bind returned its own range).
                 unsafe { this.destroy(dev) };
                 return Err(e);
             }
@@ -167,8 +341,13 @@ impl ResidentImage {
         match unsafe { d.create_image_view(&view_info, None) } {
             Ok(v) => this.view = v,
             Err(e) => {
-                // SAFETY: as above.
-                unsafe { this.destroy(dev) };
+                // SAFETY: as above; a slab range goes back to the allocator that placed it.
+                unsafe {
+                    match alloc {
+                        Some(a) => this.destroy_in(dev, a),
+                        None => this.destroy(dev),
+                    }
+                }
                 return Err(e.into());
             }
         }
@@ -231,15 +410,35 @@ impl ResidentImage {
         Ok(true)
     }
 
-    /// The view create info (all mips and layers): the `pView` of a descriptor-heap image descriptor.
+    /// The view create info (all mips and layers): the `pView` of a descriptor-heap image descriptor. Depth/stencil
+    /// formats view the depth aspect.
     pub fn view_info(&self) -> vk::ImageViewCreateInfo<'static> {
-        let ty = if self.desc.layers > 1 || self.desc.array_view { vk::ImageViewType::TYPE_2D_ARRAY } else { vk::ImageViewType::TYPE_2D };
-        vk::ImageViewCreateInfo::default().image(self.image).view_type(ty).format(self.desc.format).subresource_range(self.subresource_range(0, self.desc.mips))
+        type T = vk::ImageViewType;
+        let array = self.desc.layers > 1 || self.desc.array_view;
+        let ty = match (self.spec.image_type, self.spec.cube) {
+            (vk::ImageType::TYPE_3D, _) => T::TYPE_3D,
+            (_, true) if self.desc.layers > 6 => T::CUBE_ARRAY,
+            (_, true) => T::CUBE,
+            _ if array => T::TYPE_2D_ARRAY,
+            _ => T::TYPE_2D,
+        };
+        let range = vk::ImageSubresourceRange { aspect_mask: self.view_aspect, ..self.subresource_range(0, self.desc.mips) };
+        vk::ImageViewCreateInfo::default().image(self.image).view_type(ty).format(self.desc.format).subresource_range(range)
     }
 
-    /// `DEPTH` for `D32_SFLOAT`, else `COLOR`.
+    /// Every aspect of the format: `DEPTH` (and `STENCIL`) for depth formats, else `COLOR`.
     pub fn aspect(&self) -> vk::ImageAspectFlags {
         self.aspect
+    }
+
+    /// The full shape (usage, samples, type, flags).
+    pub fn spec(&self) -> &TextureSpec {
+        &self.spec
+    }
+
+    /// The slab range of a slab-backed plain image.
+    pub fn pooled(&self) -> Option<&ImageAlloc> {
+        self.pooled.as_ref()
     }
 
     /// Mips `base .. base + count` of every layer.
@@ -310,16 +509,59 @@ impl ResidentImage {
         Some(s.tail_offset + layer + u64::from(page.page) * WINDOW_PAGE)
     }
 
-    /// Destroys the view and image and frees a plain image's memory. Sparse pages stay owned by the pool.
+    /// Destroys the view and image and frees a dedicated plain image's memory. Sparse pages stay owned by the pool.
+    /// A slab-backed image goes through [`ResidentImage::destroy_in`]; here its range stays reserved until the
+    /// allocator is destroyed (slab memory is never freed by an image).
     ///
     /// # Safety
     /// No pending GPU work or sparse bind may use the image; its pool slots are released by the caller.
     pub unsafe fn destroy(self, dev: &Device) {
-        // SAFETY: guaranteed by the caller; null handles are ignored.
+        // SAFETY: guaranteed by the caller; null handles are ignored; `memory` is null for slab-backed images.
         unsafe {
             dev.device.destroy_image_view(self.view, None);
             dev.device.destroy_image(self.image, None);
             dev.device.free_memory(self.memory, None);
         }
+    }
+
+    /// As [`ResidentImage::destroy`], returning a slab-backed image's range to `alloc`.
+    ///
+    /// # Safety
+    /// As [`ResidentImage::destroy`]; `alloc` is the allocator that placed the image (when slab-backed).
+    pub unsafe fn destroy_in(self, dev: &Device, alloc: &mut ImageAllocator) {
+        let pooled = self.pooled;
+        // SAFETY: caller contract.
+        unsafe { self.destroy(dev) };
+        if let Some(p) = pooled {
+            // SAFETY: the image occupying the range is destroyed and idle (caller contract); freed once.
+            unsafe { alloc.free(dev, p) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(layers: u32) -> TextureSpec {
+        TextureSpec::from(TextureDesc { format: vk::Format::R8G8B8A8_UNORM, width: 64, height: 64, mips: 1, layers, array_view: false })
+    }
+
+    /// A sample mask is exactly one supported count bit; a cube array view and a multisampled storage image need the
+    /// logical-device features `Device` enabled, whatever the physical-device format query says.
+    #[test]
+    fn sample_masks_and_enabled_features() {
+        type S = vk::SampleCountFlags;
+        for bad in [S::empty(), S::TYPE_1 | S::TYPE_4, S::from_raw(0x80)] {
+            assert!(spec(1).samples(bad).check_shape().is_err(), "{bad:?}");
+        }
+        assert!(spec(1).samples(S::TYPE_4).check_shape().is_ok());
+        let cube_array = spec(12).cube(true);
+        assert!(cube_array.check_shape().is_ok());
+        assert!(cube_array.check_features(false, true).is_err() && cube_array.check_features(true, false).is_ok());
+        assert!(spec(6).cube(true).check_features(false, false).is_ok(), "one cube is a CUBE view");
+        let ms_storage = spec(1).samples(S::TYPE_4).usage(vk::ImageUsageFlags::STORAGE);
+        assert!(ms_storage.check_features(true, false).is_err() && ms_storage.check_features(false, true).is_ok());
+        assert!(spec(1).usage(vk::ImageUsageFlags::STORAGE).check_features(false, false).is_ok(), "single-sample storage");
     }
 }

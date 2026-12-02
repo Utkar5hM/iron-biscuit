@@ -618,7 +618,9 @@ impl H<'_> {
     /// Polls the timelines and frees what completed. Never waits.
     fn poll(&mut self) -> Res<()> {
         self.done = self.submitter.completed()?;
-        self.pool.reclaim(&self.done);
+        // P0-5: a reclaimed slot starts a new life; its old owner's alias hazards must not follow it.
+        let writers = &mut self.writers;
+        self.pool.reclaim_with(&self.done, |s| writers.forget_slot(s));
         self.remap.prune(&self.done);
         self.writers.prune(&self.done);
         if let Images::Heap { res, smp, .. } = &mut self.images {
@@ -800,7 +802,9 @@ impl H<'_> {
                 }
             }
             let off = stage_base + u64::from(CONST_PAGES) * WINDOW_PAGE;
-            self.staging.write(off, &bytes)?;
+            // SAFETY: the staging region of slot `s` belongs to its previous submission alone, which retired
+            // (verified above); only this thread writes it.
+            unsafe { self.staging.write(off, &bytes)? };
             // SAFETY: recording outside a render pass; the staging region holds the texels.
             unsafe { self.gfx.upload(cb, self.staging.buffer, off, unified, sampled) };
             self.uploaded = true;
@@ -808,7 +812,8 @@ impl H<'_> {
         for (i, &(slot, tag)) in fills.iter().enumerate() {
             let data: Vec<u8> = (0..WINDOW_PAGE / 4).flat_map(|w| word(tag, w).to_ne_bytes()).collect();
             let off = stage_base + i as u64 * WINDOW_PAGE;
-            self.staging.write(off, &data)?;
+            // SAFETY: as above: slot `s`'s staging region, idle since its previous submission retired.
+            unsafe { self.staging.write(off, &data)? };
             let region = vk::BufferCopy::default().src_offset(off).dst_offset(slot.offset()).size(WINDOW_PAGE);
             // SAFETY: recording; the regions lie inside the staging buffer and the slab.
             unsafe { d.cmd_copy_buffer(cb, self.staging.buffer, self.slab_buf, &[region]) };

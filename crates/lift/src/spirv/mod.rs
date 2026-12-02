@@ -5,11 +5,14 @@
 //! conditional branch) so inactive lanes never touch memory; the IR block's own merge instruction stays on its last
 //! piece. Constant-bank, storage-buffer and LDS accesses address dwords; LDS uses relaxed `Workgroup`-scope atomics.
 
+mod image;
 pub mod module;
 
-use crate::config::{ConstantPath, FloatModes, ImageDim, ImageKind, LiftConfig, LiftError, Stage};
+use crate::config::{
+    ConstantPath, FloatModes, ImageDim, ImageKind, ImageSampledType, LiftConfig, LiftError, MeshTopology, Stage,
+};
 use crate::ir::{
-    AtomicOp, Builtin, FloatCmp, Function, ImgRes, Inst, IntCmp, IrOp, Merge, Scalar, Terminator, Ty, Value,
+    AtomicOp, Builtin, FloatCmp, Function, Inst, IntCmp, IrOp, Merge, Scalar, Terminator, Ty, Value,
 };
 use crate::passes::Resources;
 use crate::wave64::Launch;
@@ -19,6 +22,8 @@ use std::collections::HashMap;
 /// `AcquireRelease | UniformMemory | WorkgroupMemory`: a barrier orders LDS and the storage-buffer / device-address
 /// accesses (which carry `NonPrivatePointer`) under the Vulkan memory model.
 const SEM_BARRIER: u32 = 0x8 | 0x40 | 0x100;
+/// `AcquireRelease | UniformMemory | OutputMemory`: the tessellation-control barrier.
+const SEM_BARRIER_TCS: u32 = 0x8 | 0x40 | 0x1000;
 /// Memory operands `Aligned 4 | NonPrivatePointer` of device-address loads and stores.
 const MEM_BDA: u32 = 0x2 | 0x20;
 /// Memory operand `NonPrivatePointer` of storage-buffer loads and stores.
@@ -53,7 +58,7 @@ struct Emitter<'a> {
     body: Vec<u32>,
     cur_label: u32,
     defs: Vec<Option<(usize, usize)>>,
-    uint_images: Vec<bool>,
+    image_types: Vec<ImageSampledType>,
 }
 
 fn unsupported(i: &Inst) -> LiftError {
@@ -199,27 +204,37 @@ impl Emitter<'_> {
             self.g.buffers.push(var);
         }
         for (i, b) in res.images.iter().enumerate() {
-            let uint = self.uint_images[i] || b.kind == ImageKind::StorageAtomic;
-            let sampled_ty = if uint { self.m.uint(32) } else { self.m.float(32) };
-            let (dim, arrayed) = match b.dim {
-                ImageDim::D1 => (0, 0),
-                ImageDim::D2 => (1, 0),
-                ImageDim::D3 => (2, 0),
-                ImageDim::D2Array => (1, 1),
+            let sampled_ty = self.image_elem(self.image_types[i]);
+            // (Dim, Arrayed, MS) [A: SPIR-V OpTypeImage]: Dim 1D = 0, 2D = 1, 3D = 2, Cube = 3.
+            let (dim, arrayed, ms) = match b.dim {
+                ImageDim::D1 => (0, 0, 0),
+                ImageDim::D2 => (1, 0, 0),
+                ImageDim::D3 => (2, 0, 0),
+                ImageDim::Cube => (3, 0, 0),
+                ImageDim::D1Array => (0, 1, 0),
+                ImageDim::D2Array => (1, 1, 0),
+                ImageDim::D2Ms => (1, 0, 1),
+                ImageDim::D2MsArray => (1, 1, 1),
             };
             let (sampled, format) = match b.kind {
                 ImageKind::Sampled => (1, 0),
                 ImageKind::Storage => (2, 0),
                 ImageKind::StorageAtomic => (2, 33),
             };
-            if b.dim == ImageDim::D1 {
+            if dim == 0 {
                 self.m.caps.insert(if sampled == 1 { cap::SAMPLED_1D } else { cap::IMAGE_1D });
+            }
+            if ms == 1 && sampled == 2 {
+                self.m.caps.insert(cap::STORAGE_IMAGE_MULTISAMPLE);
+                if arrayed == 1 {
+                    self.m.caps.insert(cap::IMAGE_MS_ARRAY);
+                }
             }
             if b.kind == ImageKind::Storage {
                 self.m.caps.insert(cap::STORAGE_IMAGE_READ_WITHOUT_FORMAT);
                 self.m.caps.insert(cap::STORAGE_IMAGE_WRITE_WITHOUT_FORMAT);
             }
-            let ity = self.m.ty(op::TYPE_IMAGE, &[sampled_ty, dim, 0, arrayed, 0, sampled, format]);
+            let ity = self.m.ty(op::TYPE_IMAGE, &[sampled_ty, dim, 0, arrayed, ms, sampled, format]);
             let var = self.m.global(ity, class::UNIFORM_CONSTANT);
             self.m.decorate(var, deco::DESCRIPTOR_SET, &[0]);
             self.m.decorate(var, deco::BINDING, &[b.binding]);
@@ -345,7 +360,7 @@ impl Emitter<'_> {
             let off64 = self.emit(op::U_CONVERT, u64t, &[off]);
             let addr = self.emit(op::I_ADD, u64t, &[base, off64]);
             let p = self.psb_ptr(addr);
-            return Ok(self.emit(op::LOAD, u, &[p, 2, 4]));
+            return Ok(self.emit(op::LOAD, u, &[p, MEM_BDA, 4]));
         }
         let var = *self.g.banks.get(&bank).ok_or(LiftError::ResourceUnresolved { offset: 0 })?;
         let (four, two, three) = (self.m.const_u32(4), self.m.const_u32(2), self.m.const_u32(3));
@@ -709,12 +724,19 @@ impl Emitter<'_> {
                     Ok(Some(e.emit(op::SELECT, u, &[inside, r, zero])))
                 })?
             }
-            IrOp::ImageLoad(ir) | IrOp::ImageStore(ir) | IrOp::ImageSample(ir) | IrOp::ImageAtomic(ir, _) => {
+            IrOp::ImageLoad(ir)
+            | IrOp::ImageStore(ir)
+            | IrOp::ImageSample(ir)
+            | IrOp::ImageSampleOp(ir, _)
+            | IrOp::ImageQuery(ir)
+            | IrOp::ImageAtomic(ir, _) => {
                 self.image(i, *ir, &a, rty)?
             }
             IrOp::Barrier | IrOp::SubgroupBarrier => {
                 let s = if i.op == IrOp::Barrier { scope::WORKGROUP } else { scope::SUBGROUP };
-                let (sc, sem) = (self.m.const_u32(s), self.m.const_u32(SEM_BARRIER));
+                // Tessellation control has no LDS here: its barrier orders patch outputs (`OutputMemory`) instead.
+                let sem = if self.cfg.stage == Stage::TessControl { SEM_BARRIER_TCS } else { SEM_BARRIER };
+                let (sc, sem) = (self.m.const_u32(s), self.m.const_u32(sem));
                 inst(&mut self.body, op::CONTROL_BARRIER, &[sc, sc, sem]);
                 None
             }
@@ -734,47 +756,6 @@ impl Emitter<'_> {
             let id = self.ids[r.index()];
             self.emit_to(op::COPY_OBJECT, rty, id, &[v]);
         }
-    }
-
-    fn image(&mut self, i: &Inst, ir: ImgRes, a: &[u32], rty: u32) -> Result<Option<u32>, LiftError> {
-        let unresolved = LiftError::ResourceUnresolved { offset: i.offset };
-        let (var, ity) = *self.g.images.get(ir.image.0 as usize).ok_or(unresolved)?;
-        let pred = *i.args.last().ok_or_else(|| unsupported(i))?;
-        let op_kind = i.op.clone();
-        let sampler = if let IrOp::ImageSample(_) = i.op {
-            Some(*self.g.samplers.get(ir.sampler.0 as usize).ok_or(unresolved)?)
-        } else {
-            None
-        };
-        self.predicated(pred, i.result.map(|_| rty), |e| {
-            Ok(match op_kind {
-                IrOp::ImageLoad(_) => {
-                    let img = e.emit(op::LOAD, ity, &[var]);
-                    Some(e.emit(op::IMAGE_READ, rty, &[img, a[0]]))
-                }
-                IrOp::ImageStore(_) => {
-                    let img = e.emit(op::LOAD, ity, &[var]);
-                    inst(&mut e.body, op::IMAGE_WRITE, &[img, a[0], a[1]]);
-                    None
-                }
-                IrOp::ImageSample(_) => {
-                    let (svar, sty) = sampler.ok_or(unresolved)?;
-                    let img = e.emit(op::LOAD, ity, &[var]);
-                    let smp = e.emit(op::LOAD, sty, &[svar]);
-                    let sit = e.m.ty(op::TYPE_SAMPLED_IMAGE, &[ity]);
-                    let si = e.emit(op::SAMPLED_IMAGE, sit, &[img, smp]);
-                    Some(e.emit(op::IMAGE_SAMPLE_EXPLICIT_LOD, rty, &[si, a[0], 2, a[1]]))
-                }
-                IrOp::ImageAtomic(_, k) => {
-                    let u = e.m.uint(32);
-                    let pt = e.m.ptr(class::IMAGE, u);
-                    let zero = e.m.const_u32(0);
-                    let p = e.emit(op::IMAGE_TEXEL_POINTER, pt, &[var, a[0], zero]);
-                    Some(e.atomic(k, p, scope::QUEUE_FAMILY, &a[1..a.len() - 1]))
-                }
-                _ => None,
-            })
-        })
     }
 
     fn block(&mut self, b: usize) -> Result<(), LiftError> {
@@ -821,20 +802,17 @@ impl Emitter<'_> {
                 }
                 inst(&mut self.body, op::SWITCH, &ops);
             }
+            // A task (amplification) shader ends in `OpEmitMeshTasksEXT`; no task payload is modelled yet, so it
+            // launches no mesh workgroups (payload linkage is the mesh-pipeline slice).
+            Terminator::Return if self.cfg.stage == Stage::Amplification => {
+                let z = self.m.const_u32(0);
+                inst(&mut self.body, op::EMIT_MESH_TASKS_EXT, &[z, z, z]);
+            }
             Terminator::Return => inst(&mut self.body, op::RETURN, &[]),
             Terminator::Unreachable => inst(&mut self.body, op::UNREACHABLE, &[]),
         }
         Ok(())
     }
-}
-
-fn uses_uint_image(func: &Function, slot: u32) -> bool {
-    func.blocks.iter().flat_map(|b| &b.insts).any(|i| match &i.op {
-        IrOp::ImageLoad(r) if r.image.0 == slot => i.result.is_some_and(|v| func.ty(v).elem() != Ty::F32),
-        IrOp::ImageStore(r) if r.image.0 == slot => func.ty(i.args[1]).elem() != Ty::F32,
-        IrOp::ImageAtomic(r, _) => r.image.0 == slot,
-        _ => false,
-    })
 }
 
 /// Emits the SPIR-V 1.6 module for a structured, lowered SSA function.
@@ -874,7 +852,7 @@ pub fn emit(
         body: Vec::new(),
         cur_label: 0,
         defs: func.defs(),
-        uint_images: (0..res.images.len() as u32).map(|s| uses_uint_image(func, s)).collect(),
+        image_types: res.images.iter().zip(0u32..).map(|(b, s)| image::sampled_type(func, cfg, b, s)).collect(),
     };
     e.setup()?;
     for b in &func.blocks {
@@ -895,7 +873,7 @@ pub fn emit(
     e.exit = e.labels.clone();
     for (bi, b) in func.blocks.iter().enumerate() {
         for i in &b.insts {
-            if i.op.is_predicated() && i.args.last().is_some_and(|p| !e.is_true(*p)) {
+            if i.op.is_predicated() && !i.op.is_implicit_sample() && i.args.last().is_some_and(|p| !e.is_true(*p)) {
                 let (t, mm) = (e.m.id(), e.m.id());
                 e.pieces[bi].push((t, mm));
                 e.exit[bi] = mm;
@@ -942,8 +920,23 @@ pub fn emit(
         Stage::Mesh => {
             m.caps.insert(cap::MESH_SHADING_EXT);
             m.exts.insert("SPV_EXT_mesh_shader");
-            m.modes.extend([vec![17, x, y, z], vec![26, 1], vec![5270, 1], vec![27]]);
+            // OutputVertices = 26, OutputPrimitivesEXT = 5270; OutputPoints = 27, OutputLinesEXT = 5269,
+            // OutputTrianglesEXT = 5298 [A: SPV_EXT_mesh_shader].
+            let o = cfg.mesh;
+            let topology = match o.topology {
+                MeshTopology::Points => 27,
+                MeshTopology::Lines => 5269,
+                MeshTopology::Triangles => 5298,
+            };
+            let (v, p) = (o.max_vertices.max(1), o.max_primitives.max(1));
+            m.modes.extend([vec![17, x, y, z], vec![26, v], vec![5270, p], vec![topology]]);
             5365
+        }
+        Stage::Amplification => {
+            m.caps.insert(cap::MESH_SHADING_EXT);
+            m.exts.insert("SPV_EXT_mesh_shader");
+            m.modes.push(vec![17, x, y, z]);
+            5364
         }
     };
     if float.denorm_preserve {
@@ -964,7 +957,8 @@ pub fn emit(
         matches!(i.op, IrOp::SgBallot | IrOp::SgBroadcast | IrOp::SgBroadcastFirst | IrOp::SgShuffle)
     });
     let branches = n > 1 || split;
-    if cfg.stage == Stage::Compute && subgroup_ops && branches {
+    let workgroup_stage = matches!(cfg.stage, Stage::Compute | Stage::Mesh | Stage::Amplification);
+    if workgroup_stage && subgroup_ops && branches {
         if !cfg.host.subgroup_uniform_control_flow {
             return Err(LiftError::UnsupportedOp { offset: 0, op: "subgroup uniform control flow" });
         }

@@ -5,30 +5,54 @@
 //! - **I3:** the touched pages form one deduplicated set; [`Batch::wait`] merges `Remap::required_epoch` over it once,
 //!   giving the bind-timeline values the submission waits on (a GPU wait, never a CPU one: I9).
 //! - **I10:** pages resolve through the page table to their physical [`Slot`], so aliases of one slot are one
-//!   resource. Since the last barrier, per slot: a write through one alias then a write through another is rejected
-//!   ([`DrawError::AliasWriteHazard`], the command is skipped and counted) until [`Batch::barrier`] (the guest's
-//!   barrier) intervenes; a read after a write, or a write after a read, through another alias makes
-//!   [`Batch::draw`] ask for a memory barrier before the command. Within one command, a write and any other access
-//!   to a slot through two aliases is rejected (no barrier fits inside a command). Same-page ordering is the guest's.
+//!   resource. Since the last barrier, per slot: a write through one alias then a write through another is either
+//!   rejected ([`WawPolicy::Reject`], the legacy [`Batch::new`] policy: [`DrawError::AliasWriteHazard`], the command
+//!   is skipped and counted) or ordered by a barrier ([`WawPolicy::Barrier`], the policy of the recording path)
+//!   until [`Batch::barrier`] (the guest's barrier) intervenes; a read after a write, or a write after a read,
+//!   through another alias makes [`Batch::draw`] ask for a memory barrier before the command. Within one command, a
+//!   write and any other access to a slot through two aliases is always rejected (no barrier fits inside a command).
+//!   Same-page ordering is the guest's.
 //! - **I10 across submissions:** submissions are not ordered for memory, so [`SlotWriters`] keeps, per slot and
-//!   queue, the write no barrier or semaphore wait has synchronised yet and the reads not yet completed. A polled
-//!   completion proves execution only, not that a write is available and visible to another alias: such a write is
-//!   dropped only by a later barrier on its queue, or by a GPU wait on its point followed by a barrier. Completed
-//!   reads are dropped ([`SlotWriters::prune`]: write after read needs execution order only). [`Batch::new`] seeds its
-//!   queue's entries, so a cross-alias RAW / WAR asks for the barrier and a WAW is rejected, as within one submission.
-//!   A cross-alias hazard against **another queue's** entry becomes a GPU wait on that queue's timeline point, merged
-//!   into [`Batch::wait`] (a timeline wait orders execution and makes memory available and visible across queues).
+//!   queue, two views. **Own:** the write no barrier on that queue has synchronised yet and the reads not yet
+//!   completed; [`Batch::new`] seeds its queue's own entries, so a cross-alias RAW / WAR asks for the barrier and a
+//!   WAW is handled by the policy, as within one submission. **Exposed:** every write and pending read of the queue
+//!   that no other queue has waited for yet. A barrier on the producing queue clears its own entries only: it orders
+//!   that queue, never another one. A cross-alias hazard against **another queue's** exposed entry becomes a GPU wait
+//!   on that queue's timeline point, merged into [`Batch::wait`] (a timeline wait orders execution and makes memory
+//!   available and visible across queues). A polled completion proves execution only, not that a write is available
+//!   and visible to another alias or queue: completed reads are dropped ([`SlotWriters::prune`]: write after read
+//!   needs execution order only), writes never. A slot the pool reclaims starts a new life:
+//!   [`SlotWriters::forget_slot`] drops its entries (feed it from `PagePool::reclaim_with`), so a recycled slot never
+//!   inherits its old owner's hazards.
 //! - [`Batch::finish`] records the uses in the page table at slot granularity (a write through one alias marks
 //!   every touched alias written) and in [`SlotWriters`], which feeds `last_writer` to `Remap::seal` for alias sources.
+//! - **Window-wide commands** ([`Batch::draw_window`], a shader lifted with `allow_unrooted_bda`): the command may reach
+//!   any page through any alias. It is refused while a remap transaction is open, waits for every pending bind epoch,
+//!   is recorded as a user of every page (`PageTable::window_used_at`, merged into every later `Remap::seal`), and
+//!   counts as an access to every slot through an unknown alias for I10, on its queue and across queues, against
+//!   resolved pages and un-aliased runs alike (in both orders).
 //!
-//! A batch borrows its [`SlotWriters`] mutably until `finish` (or drop), so two batches never snapshot it at once.
-//! Single owner thread; no remap may be published between the first `draw` and `finish` of a batch.
+//! Two ways to fill a batch:
+//! - **Direct:** [`Batch::draw`] per command on the owner thread (borrows [`SlotWriters`] mutably until `finish`).
+//! - **Recorded:** recording threads build [`crate::record::RecordList`]s without touching shared state;
+//!   [`SlotWriters::merge_recorded`] merges a submission's lists at execute time (un-aliased runs never go through the
+//!   per-page slot maps, but are checked against window accesses) and returns the batch plus the commands that need a
+//!   barrier or were refused.
+//!
+//! Single owner thread for `SlotWriters`; no remap may be published between the first `draw` (or the merge) and
+//! `finish` of a batch.
 
 use crate::cbv::{CbvError, PageSpan};
+use crate::record::{self, AliasBitmap, Item, PageRun, RecordList};
 use biscuit_mem::page::{GuestPage, PageTable, Slot};
 use biscuit_mem::remap::Remap;
 use biscuit_mem::timeline::{Completed, MAX_QUEUES, Point, QueueId, RetireAt};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+
+/// Every queue id.
+fn queues() -> impl Iterator<Item = QueueId> {
+    (0..MAX_QUEUES as u8).filter_map(QueueId::new)
+}
 
 /// How a command accesses a range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,18 +154,84 @@ pub struct BatchStats {
     pub foreign_waits: u32,
 }
 
+/// What a sequential (inter-command) cross-alias write after write does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WawPolicy {
+    /// Refuse the command with [`DrawError::AliasWriteHazard`] until the guest's barrier (legacy [`Batch::new`]).
+    #[default]
+    Reject,
+    /// Accept it and ask for a barrier before it ([`DrawSync::barrier`]), like RAW / WAR.
+    Barrier,
+}
+
+/// Window-wide accesses ([`Batch::draw_window`]) on the batch's queue since the last barrier: an access to every slot
+/// through an unknown alias.
+#[derive(Clone, Copy, Default)]
+struct Window {
+    /// An unsynchronised window write (seeded from [`SlotWriters`] or made in this batch).
+    write: bool,
+    /// A pending window read (seeded or made in this batch).
+    read: bool,
+    /// Made in this batch since its last barrier: what [`Batch::finish`] hands to [`SlotWriters`] as own entries.
+    wrote_here: bool,
+    read_here: bool,
+}
+
+/// Accesses through un-aliased runs ([`SlotWriters::merge_recorded`]) on the batch's queue since the last barrier
+/// (seeded from [`SlotWriters`]'s own quiet entries): a later window access may reach their slots through another
+/// alias.
+#[derive(Clone, Copy, Default)]
+struct Plain {
+    write: bool,
+    read: bool,
+}
+
+/// One page a batch touched: its slot (if backed) and how.
+#[derive(Clone, Copy)]
+struct Touch {
+    slot: Option<Slot>,
+    wrote: bool,
+    read: bool,
+}
+
+/// The aliases one batch accessed a slot through (for its exposed entries).
+#[derive(Clone, Copy)]
+struct Seen {
+    page: Option<GuestPage>,
+    /// Through the hazard machine (a resolved page), not only an un-aliased run.
+    aliased: bool,
+}
+
+impl Seen {
+    fn add(map: &mut HashMap<Slot, Seen>, s: Slot, page: GuestPage, aliased: bool) {
+        let e = map.entry(s).or_insert(Seen { page: Some(page), aliased });
+        if e.page != Some(page) {
+            e.page = None;
+        }
+        e.aliased |= aliased;
+    }
+}
+
 /// The tracked state of one submission being recorded on one queue.
 pub struct Batch<'w> {
     queue: QueueId,
+    waw: WawPolicy,
     writers: &'w mut SlotWriters,
-    /// `writers` holds entries of other queues (otherwise the foreign check is skipped).
+    /// Un-aliased page runs of merged recordings (coalesced at the end of the merge): I3 and usage only.
+    runs: Vec<PageRun>,
+    /// `writers` holds exposed entries of other queues (otherwise the foreign check is skipped).
     foreign: bool,
-    pages: HashMap<GuestPage, (Option<Slot>, bool)>,
+    pages: HashMap<GuestPage, Touch>,
     hazards: HashMap<Slot, Hazard>,
     /// Other queues' timeline points this submission waits on for cross-alias hazards.
     waits: RetireAt,
     /// A barrier was recorded: every earlier access on this queue is synchronised with what follows it.
     synced: bool,
+    /// Some command may touch any page of the guest window ([`Batch::draw_window`]): written, read (whole batch).
+    window_wrote: bool,
+    window_read: bool,
+    win: Window,
+    plain: Plain,
     stats: BatchStats,
     /// Scratch of [`Batch::draw`], kept to reuse the allocations.
     resolved: Vec<Resolved>,
@@ -151,32 +241,43 @@ pub struct Batch<'w> {
 impl<'w> Batch<'w> {
     /// An empty batch for a submission on `queue`, seeded with that queue's unsynchronised writes and pending reads
     /// (prune `writers` with the latest completed values first). Borrows `writers` until [`Batch::finish`].
+    /// Sequential cross-alias WAW is rejected ([`WawPolicy::Reject`]); see [`Batch::with_policy`].
     pub fn new(queue: QueueId, writers: &'w mut SlotWriters) -> Self {
+        Self::with_policy(queue, writers, WawPolicy::Reject)
+    }
+
+    /// [`Batch::new`] with an explicit sequential cross-alias WAW policy.
+    pub fn with_policy(queue: QueueId, writers: &'w mut SlotWriters, waw: WawPolicy) -> Self {
+        let st = &writers.queues[queue.index()];
         let mut hazards: HashMap<Slot, Hazard> = HashMap::new();
-        for (&(s, q), &(w, value)) in &writers.live {
-            if q == queue {
-                let h = hazards.entry(s).or_default();
-                (h.writer, h.since) = (Some(w), Some(Point { queue, value }));
+        for (&s, &(w, value)) in &st.live {
+            let h = hazards.entry(s).or_default();
+            (h.writer, h.since) = (Some(w), Some(Point { queue, value }));
+        }
+        for (&s, &(r, _)) in &st.reads {
+            let h = hazards.entry(s).or_default();
+            match r {
+                Some(p) => h.reader = Some(p),
+                None => h.readers = true,
             }
         }
-        for (&(s, q), &(r, _)) in &writers.reads {
-            if q == queue {
-                let h = hazards.entry(s).or_default();
-                match r {
-                    Some(p) => h.reader = Some(p),
-                    None => h.readers = true,
-                }
-            }
-        }
-        let foreign = writers.live.keys().chain(writers.reads.keys()).any(|&(_, q)| q != queue);
+        let plain = Plain { write: !st.quiet.is_empty(), read: !st.quiet_reads.is_empty() };
+        let win = Window { write: st.window.write.is_some(), read: st.window.read.is_some(), ..Window::default() };
+        let foreign = queues().any(|q| q != queue && writers.queues[q.index()].exposed());
         Self {
             queue,
+            waw,
             writers,
+            runs: Vec::new(),
             foreign,
             pages: HashMap::new(),
             hazards,
             waits: RetireAt::NOW,
             synced: false,
+            window_wrote: false,
+            window_read: false,
+            win,
+            plain,
             stats: BatchStats::default(),
             resolved: Vec::new(),
             local: HashMap::new(),
@@ -190,16 +291,34 @@ impl<'w> Batch<'w> {
 
     /// Checks one command's `uses`; on success records them and says whether a barrier must precede it.
     pub fn draw(&mut self, uses: &[Use], table: &PageTable, remap: &Remap) -> Result<DrawSync, DrawError> {
+        self.draw_any(uses, None, table, remap)
+    }
+
+    /// [`Batch::draw`] for a command whose shader may also access (`window`) any page of the guest window without
+    /// listing it (`WindowRelative` / `DynamicBank` accesses lifted under `allow_unrooted_bda`). Refused with
+    /// [`DrawError::InFlight`] while any remap transaction is open (its pages are among those the command may touch).
+    /// The window access counts as an access to every slot through an unknown alias: it asks for a barrier after any
+    /// unsynchronised access on this queue, waits for every other queue's unsynchronised write (and, for a write, its
+    /// pending reads), and every later access to a resolved slot asks for a barrier until the next one. [`Batch::wait`]
+    /// then merges every pending bind epoch and [`Batch::finish`] records the submission as a user of every page
+    /// (`PageTable::window_used_at`), so no later unbind binds or frees a slot under it.
+    pub fn draw_window(&mut self, uses: &[Use], window: Access, table: &PageTable, remap: &Remap) -> Result<DrawSync, DrawError> {
+        if let Some(p) = remap.first_in_flight() {
+            return Err(DrawError::InFlight(p));
+        }
+        self.draw_any(uses, Some(window), table, remap)
+    }
+
+    fn draw_any(&mut self, uses: &[Use], window: Option<Access>, table: &PageTable, remap: &Remap) -> Result<DrawSync, DrawError> {
         // The scratch buffers are moved out for the call (the check borrows `self` mutably) and put back after it.
         let (mut resolved, mut local) = (std::mem::take(&mut self.resolved), std::mem::take(&mut self.local));
-        let result = self.draw_with(uses, table, remap, &mut resolved, &mut local);
+        let result = self.draw_with(uses, window, table, remap, &mut resolved, &mut local);
         (self.resolved, self.local) = (resolved, local);
         result
     }
 
-    fn draw_with(&mut self, uses: &[Use], table: &PageTable, remap: &Remap, resolved: &mut Vec<Resolved>, local: &mut HashMap<Slot, Local>) -> Result<DrawSync, DrawError> {
+    fn draw_with(&mut self, uses: &[Use], window: Option<Access>, table: &PageTable, remap: &Remap, resolved: &mut Vec<Resolved>, local: &mut HashMap<Slot, Local>) -> Result<DrawSync, DrawError> {
         resolved.clear();
-        local.clear();
         for u in uses {
             for page in PageSpan::of(u.addr, u.len).map_err(DrawError::Range)?.pages() {
                 if remap.is_in_flight(page) {
@@ -208,6 +327,13 @@ impl<'w> Batch<'w> {
                 resolved.push((page, table.get(page).and_then(|r| r.slot), u.access));
             }
         }
+        self.apply(resolved, local, window, Plain::default())
+    }
+
+    /// The I10 check and record of one command's resolved pages, its un-aliased runs (`plain`, checked against window
+    /// accesses only) and its window-wide access.
+    fn apply(&mut self, resolved: &[Resolved], local: &mut HashMap<Slot, Local>, window: Option<Access>, plain: Plain) -> Result<DrawSync, DrawError> {
+        local.clear();
         let (mut barrier, mut wait) = (false, RetireAt::NOW);
         for &(p, slot, a) in resolved.iter() {
             let Some(s) = slot else { continue };
@@ -223,14 +349,34 @@ impl<'w> Batch<'w> {
                 return Err(self.reject(s, first, other));
             }
             let h = self.hazards.get(&s).copied().unwrap_or_default();
-            match (h.writer, write) {
-                (Some(w), true) if w != p => return Err(self.reject(s, w, p)),
-                (Some(w), false) if w != p => barrier = true,
+            match (h.writer, write, self.waw) {
+                (Some(w), true, WawPolicy::Reject) if w != p => return Err(self.reject(s, w, p)),
+                (Some(w), _, _) if w != p => barrier = true,
                 _ => {}
             }
             barrier |= write && h.read_by_other(p);
+            // An earlier window access may have gone through another alias of this slot.
+            barrier |= self.win.write || (write && self.win.read);
             if self.foreign {
                 wait = wait.merge(self.writers.foreign_wait(s, self.queue, p, write));
+            }
+        }
+        // An un-aliased run may reach a slot an earlier window access went through another alias of.
+        if plain.write || plain.read {
+            barrier |= self.win.write || (plain.write && self.win.read);
+            if self.foreign {
+                wait = wait.merge(self.writers.foreign_window_only_wait(self.queue, plain.write));
+            }
+        }
+        if let Some(a) = window {
+            let write = a == Access::Write;
+            barrier |= self.win.write
+                || (write && self.win.read)
+                || self.plain.write
+                || (write && self.plain.read)
+                || self.hazards.values().any(|h| h.writer.is_some() || (write && (h.readers || h.reader.is_some())));
+            if self.foreign {
+                wait = wait.merge(self.writers.foreign_window_wait(self.queue, write));
             }
         }
         if barrier {
@@ -243,8 +389,9 @@ impl<'w> Batch<'w> {
             self.stats.foreign_waits += 1;
         }
         for &(p, slot, a) in resolved.iter() {
-            let e = self.pages.entry(p).or_insert((slot, false));
-            e.1 |= a == Access::Write;
+            let e = self.pages.entry(p).or_insert(Touch { slot, wrote: false, read: false });
+            e.wrote |= a == Access::Write;
+            e.read |= a == Access::Read;
             let Some(s) = slot else { continue };
             let h = self.hazards.entry(s).or_default();
             match a {
@@ -258,6 +405,15 @@ impl<'w> Batch<'w> {
                 }
             }
         }
+        self.plain.write |= plain.write;
+        self.plain.read |= plain.read;
+        if let Some(a) = window {
+            if a == Access::Write {
+                (self.win.write, self.win.wrote_here, self.window_wrote) = (true, true, true);
+            } else {
+                (self.win.read, self.win.read_here, self.window_read) = (true, true, true);
+            }
+        }
         self.stats.draws += 1;
         Ok(DrawSync { barrier })
     }
@@ -268,21 +424,29 @@ impl<'w> Batch<'w> {
     }
 
     /// The guest's barrier (emitted by the encoder as a memory barrier): every cross-alias hazard on this queue is
-    /// synchronised, including those of earlier submissions on it.
+    /// synchronised, including those of earlier submissions on it. Other queues are not: what this batch and earlier
+    /// ones accessed stays exposed to them.
     pub fn barrier(&mut self) {
         self.hazards.clear();
+        self.win = Window::default();
+        self.plain = Plain::default();
         self.synced = true;
     }
 
-    /// The submission's GPU wait: I3's merged `required_epoch` of every touched page, plus the other queues' points
-    /// of the cross-alias hazards [`Batch::draw`] found.
+    /// The submission's GPU wait: I3's merged `required_epoch` of every touched page (of every pending epoch after a
+    /// [`Batch::draw_window`]: [`Remap::max_pending_epoch`]), plus the other queues' points of the cross-alias hazards
+    /// [`Batch::draw`] found.
     pub fn wait(&self, remap: &Remap) -> RetireAt {
-        self.pages.keys().fold(self.waits, |w, &p| w.merge(remap.required_epoch(p)))
+        if self.window_wrote || self.window_read {
+            return self.waits.merge(remap.max_pending_epoch());
+        }
+        let w = self.pages.keys().fold(self.waits, |w, &p| w.merge(remap.required_epoch(p)));
+        self.runs.iter().fold(w, |w, r| w.merge(remap.required_epoch_span(r.span.first, r.span.count)))
     }
 
-    /// Distinct pages touched.
+    /// Distinct pages touched (pages of merged un-aliased runs counted once per access kind).
     pub fn pages(&self) -> usize {
-        self.pages.len()
+        self.pages.len() + self.runs.iter().map(|r| r.span.count as usize).sum::<usize>()
     }
 
     /// Counters.
@@ -292,48 +456,193 @@ impl<'w> Batch<'w> {
 
     /// Records the batch as submitted at `point` on its queue (call once the submit, waiting on [`Batch::wait`], was
     /// accepted): every touched page is used at `point`; every touched page whose slot was written through any alias
-    /// is written at `point`. After a barrier, the entries it covers leave [`SlotWriters`]: those of this queue, and
-    /// those of other queues at or below a point this submission waited on. No other queue's entry is touched.
+    /// or un-aliased run is written at `point`; after a [`Batch::draw_window`], every page is used at `point`
+    /// (`PageTable::window_used_at`). After a barrier, this queue's own entries leave [`SlotWriters`], and so do other
+    /// queues' exposed entries at or below a point this submission waited on; other queues' own entries are never
+    /// touched (this queue's wait does not order them). Every access of the batch, before or after its barriers,
+    /// becomes an exposed entry of this queue.
     pub fn finish(self, point: Point, table: &mut PageTable) -> BatchStats {
         debug_assert_eq!(point.queue, self.queue, "a batch finishes on its own queue");
-        let written: HashSet<Slot> = self.pages.values().filter(|(_, w)| *w).filter_map(|(s, _)| *s).collect();
-        for (&page, &(slot, wrote)) in &self.pages {
+        if self.window_wrote || self.window_read {
+            table.window_used_at(point);
+        }
+        // Per slot, every alias it was written / read through in this batch (resolved pages and un-aliased runs).
+        let (mut wrote, mut read) = (HashMap::<Slot, Seen>::new(), HashMap::<Slot, Seen>::new());
+        for (&page, t) in &self.pages {
+            if let Some(s) = t.slot {
+                if t.wrote {
+                    Seen::add(&mut wrote, s, page, true);
+                }
+                if t.read {
+                    Seen::add(&mut read, s, page, true);
+                }
+            }
+        }
+        // Un-aliased runs: their own entries are kept aside (`quiet`) and added after the barrier sweep below: where
+        // the barrier fell among them is unknown.
+        let (mut quiet, mut quiet_reads) = (Vec::new(), Vec::new());
+        for r in &self.runs {
+            for page in r.span.pages() {
+                let Some(s) = table.get(page).and_then(|x| x.slot) else { continue };
+                if r.write {
+                    Seen::add(&mut wrote, s, page, false);
+                    quiet.push((s, page));
+                } else {
+                    Seen::add(&mut read, s, page, false);
+                    quiet_reads.push((s, page));
+                }
+            }
+        }
+        // Usage at slot granularity: a write through one alias (or run) marks every touched alias written.
+        let slot_written = |slot: Option<Slot>| slot.is_some_and(|s| wrote.contains_key(&s));
+        for (&page, t) in &self.pages {
             let rec = table.entry(page);
-            if wrote || slot.is_some_and(|s| written.contains(&s)) {
+            if t.wrote || slot_written(t.slot) {
                 rec.written_at(point);
             } else {
                 rec.used_at(point);
             }
         }
+        for r in &self.runs {
+            for page in r.span.pages() {
+                let rec = table.entry(page);
+                if r.write || slot_written(rec.slot) {
+                    rec.written_at(point);
+                } else {
+                    rec.used_at(point);
+                }
+            }
+        }
         let (q, waits, w) = (self.queue, self.waits, self.writers);
-        for s in written {
+        for &s in wrote.keys() {
             w.last.insert(s, point);
         }
         if self.synced {
-            let covered = |&(_, eq): &(Slot, QueueId), v: u64| eq == q || v <= waits.value(eq);
-            w.live.retain(|k, e| !covered(k, e.1));
-            w.reads.retain(|k, e| !covered(k, e.1));
+            for (eq, st) in queues().zip(w.queues.iter_mut()) {
+                if eq == q {
+                    st.live.clear();
+                    st.reads.clear();
+                    st.quiet.clear();
+                    st.quiet_reads.clear();
+                    (st.window.write, st.window.read) = (None, None);
+                    continue;
+                }
+                let upto = waits.value(eq);
+                if upto != 0 {
+                    st.exposed_writes.retain(|_, e| e.value > upto);
+                    st.exposed_reads.retain(|_, e| e.value > upto);
+                    st.window.exposed_write = st.window.exposed_write.filter(|&v| v > upto);
+                    st.window.exposed_read = st.window.exposed_read.filter(|&v| v > upto);
+                }
+            }
+        }
+        let (st, v) = (&mut w.queues[q.index()], point.value);
+        if self.win.wrote_here {
+            st.window.write = Some(v);
+        }
+        if self.win.read_here {
+            st.window.read = Some(v);
+        }
+        if self.window_wrote {
+            st.window.exposed_write = Some(v);
+        }
+        if self.window_read {
+            st.window.exposed_read = Some(v);
+        }
+        for (s, page) in quiet {
+            st.quiet.insert(s, (page, v));
+        }
+        for (s, page) in quiet_reads {
+            let old = st.quiet_reads.get(&s).copied();
+            st.quiet_reads.insert(s, union(old, Some(page), v));
         }
         for (s, h) in self.hazards {
             if let (Some(p), None) = (h.writer, h.since) {
-                w.live.insert((s, q), (p, point.value));
+                st.live.insert(s, (p, v));
             }
             if h.read_here {
-                w.reads.insert((s, q), (if h.readers { None } else { h.reader }, point.value));
+                st.reads.insert(s, (if h.readers { None } else { h.reader }, v));
+            }
+        }
+        for (map, seen) in [(&mut st.exposed_writes, wrote), (&mut st.exposed_reads, read)] {
+            for (s, seen) in seen {
+                let aliased = seen.aliased || map.get(&s).is_some_and(|e| e.aliased);
+                map.insert(s, Exposed { page: seen.page, value: v, aliased });
             }
         }
         self.stats
     }
 }
 
-/// Per physical slot: the last submission that wrote it through any alias; and per slot and queue, the write (alias
-/// page, timeline value) no barrier or semaphore wait has synchronised yet and the reads (alias page, `None` for
-/// several, latest value) not yet completed.
+/// Merges an access through `page` at `value` into reads since a barrier: the alias, `None` once several.
+fn union(old: Option<(Option<GuestPage>, u64)>, page: Option<GuestPage>, value: u64) -> (Option<GuestPage>, u64) {
+    match old {
+        Some((p, v)) => (if p == page { page } else { None }, v.max(value)),
+        None => (page, value),
+    }
+}
+
+/// An access of one queue other queues have not waited for: the aliases of its latest submission (`None` = several).
+#[derive(Clone, Copy)]
+struct Exposed {
+    page: Option<GuestPage>,
+    value: u64,
+    /// Made through a resolved alias (or the slot gained one since): counts for [`SlotWriters::has_entries`].
+    aliased: bool,
+}
+
+/// Window-wide accesses of one queue: own (since its last barrier) and exposed (not yet waited for elsewhere).
+#[derive(Clone, Copy, Default)]
+struct WindowPending {
+    write: Option<u64>,
+    read: Option<u64>,
+    exposed_write: Option<u64>,
+    exposed_read: Option<u64>,
+}
+
+/// What one queue left behind, per slot (see [`SlotWriters`]).
+#[derive(Default)]
+struct QueueState {
+    /// Own, through the hazard machine: the unsynchronised write (alias, value) and the pending reads (alias, `None` =
+    /// several; latest value) since the queue's last barrier.
+    live: HashMap<Slot, (GuestPage, u64)>,
+    reads: HashMap<Slot, (Option<GuestPage>, u64)>,
+    /// Own, through un-aliased runs ([`SlotWriters::mark_aliased`] promotes them).
+    quiet: HashMap<Slot, (GuestPage, u64)>,
+    quiet_reads: HashMap<Slot, (Option<GuestPage>, u64)>,
+    /// Exposed to other queues; not cleared by the queue's own barriers.
+    exposed_writes: HashMap<Slot, Exposed>,
+    exposed_reads: HashMap<Slot, Exposed>,
+    window: WindowPending,
+}
+
+impl QueueState {
+    /// Something another queue must check.
+    fn exposed(&self) -> bool {
+        !self.exposed_writes.is_empty() || !self.exposed_reads.is_empty() || self.window.exposed_write.is_some() || self.window.exposed_read.is_some()
+    }
+}
+
+/// Per physical slot: the last submission that wrote it through any alias; and per slot and queue, two views:
+/// - **Own** (seeds the queue's next [`Batch`]): the write (alias page, timeline value) no barrier on the queue has
+///   synchronised yet and the reads (alias page, `None` for several, latest value) since its last barrier not yet
+///   completed. A barrier on the queue clears them; otherwise only completion does (reads only).
+/// - **Exposed** (checked by other queues): the latest write and pending reads no other queue has waited for. A
+///   barrier on the producing queue orders that queue only, so it leaves them; a later submission of another queue
+///   that waited for them (then recorded a barrier) clears them. Writes are never pruned by completion.
+///
+/// Accesses merged from un-aliased runs never enter the hazard machine: they are kept aside as `quiet` own entries
+/// until a barrier on their queue covers them (reads also until completion), and [`SlotWriters::mark_aliased`]
+/// promotes them when their slot gains a second alias, so the first access through the new alias still asks for the
+/// cross-alias barrier (RAW and WAR). They do not count for [`SlotWriters::has_entries`] until then.
+///
+/// Window-wide accesses ([`Batch::draw_window`]) are kept per queue under the same rules: an access to every slot
+/// through an unknown alias. Every access path checks them (resolved pages and un-aliased runs alike), so they do not
+/// count for [`SlotWriters::has_entries`] either.
 #[derive(Default)]
 pub struct SlotWriters {
     last: HashMap<Slot, Point>,
-    live: HashMap<(Slot, QueueId), (GuestPage, u64)>,
-    reads: HashMap<(Slot, QueueId), (Option<GuestPage>, u64)>,
+    queues: [QueueState; MAX_QUEUES],
 }
 
 impl SlotWriters {
@@ -347,12 +656,40 @@ impl SlotWriters {
         self.last.get(&slot).copied()
     }
 
-    /// Copies the slot-granular last writer into `page`'s record. Call before staging `AliasOf(page)`, so `seal` and
-    /// `publish` see writes made through other aliases of the slot.
-    pub fn refresh(&self, table: &mut PageTable, page: GuestPage) {
+    /// Copies the slot-granular last writer into `page`'s record and [`SlotWriters::mark_aliased`]s its slot. Call
+    /// before staging `AliasOf(page)`, so `seal` and `publish` see writes made through other aliases of the slot and
+    /// the next access through the new alias is checked against an un-aliased write no barrier covered yet.
+    pub fn refresh(&mut self, table: &mut PageTable, page: GuestPage) {
         if let Some(rec) = table.get_mut(page) {
             if let Some(w) = rec.slot.and_then(|s| self.last_writer(s)) {
                 rec.last_writer = Some(w);
+            }
+            if let Some(s) = rec.slot {
+                self.mark_aliased(s);
+            }
+        }
+    }
+
+    /// `slot` is about to be (or was just) bound at a second guest page: every access recorded through an un-aliased
+    /// run that no barrier on its queue has covered (and, for reads, not yet completed) becomes an own hazard entry,
+    /// unless that queue already holds a later write; exposed entries start counting for
+    /// [`SlotWriters::has_entries`]. Idempotent.
+    pub fn mark_aliased(&mut self, slot: Slot) {
+        for st in &mut self.queues {
+            if let Some(w) = st.quiet.remove(&slot) {
+                let e = st.live.entry(slot).or_insert(w);
+                if e.1 < w.1 {
+                    *e = w;
+                }
+            }
+            if let Some((p, v)) = st.quiet_reads.remove(&slot) {
+                let old = st.reads.get(&slot).copied();
+                st.reads.insert(slot, union(old, p, v));
+            }
+            for map in [&mut st.exposed_writes, &mut st.exposed_reads] {
+                if let Some(e) = map.get_mut(&slot) {
+                    e.aliased = true;
+                }
             }
         }
     }
@@ -360,277 +697,169 @@ impl SlotWriters {
     /// The unsynchronised write of `slot` on `queue` the next [`Batch`] starts from: the alias that wrote it and the
     /// submission.
     pub fn unsynced(&self, slot: Slot, queue: QueueId) -> Option<(GuestPage, Point)> {
-        self.live.get(&(slot, queue)).map(|&(p, value)| (p, Point { queue, value }))
+        self.queues[queue.index()].live.get(&slot).map(|&(p, value)| (p, Point { queue, value }))
     }
 
-    /// The not-yet-completed reads of `slot` on `queue`: the alias (`None` = several) and the latest submission.
+    /// The not-yet-completed reads of `slot` on `queue` since its last barrier: the alias (`None` = several) and the
+    /// latest submission.
     pub fn pending_reads(&self, slot: Slot, queue: QueueId) -> Option<(Option<GuestPage>, Point)> {
-        self.reads.get(&(slot, queue)).map(|&(p, value)| (p, Point { queue, value }))
+        self.queues[queue.index()].reads.get(&slot).map(|&(p, value)| (p, Point { queue, value }))
+    }
+
+    /// The latest write of `slot` on `queue` no other queue has waited for yet: its aliases (`None` = several) and the
+    /// submission.
+    pub fn exposed_write(&self, slot: Slot, queue: QueueId) -> Option<(Option<GuestPage>, Point)> {
+        self.queues[queue.index()].exposed_writes.get(&slot).map(|e| (e.page, Point { queue, value: e.value }))
+    }
+
+    /// The latest not-yet-completed reads of `slot` on `queue` no other queue has waited for yet.
+    pub fn exposed_reads(&self, slot: Slot, queue: QueueId) -> Option<(Option<GuestPage>, Point)> {
+        self.queues[queue.index()].exposed_reads.get(&slot).map(|e| (e.page, Point { queue, value: e.value }))
     }
 
     /// Other queues' points an access to `slot` through `page` on `queue` must wait for: a write through another alias
-    /// (RAW / WAW), and for a write, reads through another alias (WAR).
+    /// (RAW / WAW), and for a write, reads through another alias (WAR); their own barriers notwithstanding.
     fn foreign_wait(&self, slot: Slot, queue: QueueId, page: GuestPage, write: bool) -> RetireAt {
         let mut wait = RetireAt::NOW;
-        for q in (0..MAX_QUEUES as u8).filter_map(QueueId::new).filter(|&q| q != queue) {
-            if let Some(&(w, value)) = self.live.get(&(slot, q)) {
-                if w != page {
-                    wait = wait.after(Point { queue: q, value });
+        for q in queues().filter(|&q| q != queue) {
+            let st = &self.queues[q.index()];
+            let reads = if write { st.exposed_reads.get(&slot) } else { None };
+            for e in [st.exposed_writes.get(&slot), reads].into_iter().flatten() {
+                if e.page != Some(page) {
+                    wait = wait.after(Point { queue: q, value: e.value });
                 }
             }
-            if let (true, Some(&(r, value))) = (write, self.reads.get(&(slot, q))) {
-                if r != Some(page) {
-                    wait = wait.after(Point { queue: q, value });
-                }
+        }
+        // A window access on another queue may have gone through another alias of `slot`.
+        wait.merge(self.foreign_window_only_wait(queue, write))
+    }
+
+    /// Other queues' window-wide points an access on `queue` must wait for: their window writes, and for a write
+    /// their window reads.
+    fn foreign_window_only_wait(&self, queue: QueueId, write: bool) -> RetireAt {
+        let mut wait = RetireAt::NOW;
+        for q in queues().filter(|&q| q != queue) {
+            let w = &self.queues[q.index()].window;
+            for value in [w.exposed_write, w.exposed_read.filter(|_| write)].into_iter().flatten() {
+                wait = wait.after(Point { queue: q, value });
             }
         }
         wait
     }
 
+    /// Other queues' points a window access on `queue` must wait for: every exposed write (RAW / WAW through an unknown
+    /// alias), and for a write every exposed pending read (WAR), slot-granular (resolved or un-aliased) or window-wide.
+    fn foreign_window_wait(&self, queue: QueueId, write: bool) -> RetireAt {
+        let mut wait = self.foreign_window_only_wait(queue, write);
+        for q in queues().filter(|&q| q != queue) {
+            let st = &self.queues[q.index()];
+            let reads = st.exposed_reads.values().filter(|_| write);
+            let value = st.exposed_writes.values().chain(reads).map(|e| e.value).max().unwrap_or(0);
+            wait = wait.after(Point { queue: q, value });
+        }
+        wait
+    }
+
     /// Forgets what completion settles: last writers (a completed write needs no bind wait) and reads (write after read
-    /// needs execution order only). Unsynchronised writes stay: completion is not availability or visibility.
+    /// needs execution order only), own and exposed. Writes stay: completion is not availability or visibility.
     pub fn prune(&mut self, done: &Completed) {
         self.last.retain(|_, p| done.get(p.queue) < p.value);
-        self.reads.retain(|&(_, q), e| done.get(q) < e.1);
+        for (q, st) in queues().zip(self.queues.iter_mut()) {
+            let d = done.get(q);
+            st.reads.retain(|_, e| e.1 > d);
+            st.quiet_reads.retain(|_, e| e.1 > d);
+            st.exposed_reads.retain(|_, e| e.value > d);
+            st.window.read = st.window.read.filter(|&v| v > d);
+            st.window.exposed_read = st.window.exposed_read.filter(|&v| v > d);
+        }
     }
+
+    /// Forgets everything about `slot` (last writer, own and exposed entries on every queue). Call when the pool
+    /// reclaims it (`PagePool::reclaim_with`): its next owner starts with no stale alias hazard.
+    pub fn forget_slot(&mut self, slot: Slot) {
+        self.last.remove(&slot);
+        for st in &mut self.queues {
+            st.live.remove(&slot);
+            st.reads.remove(&slot);
+            st.quiet.remove(&slot);
+            st.quiet_reads.remove(&slot);
+            st.exposed_writes.remove(&slot);
+            st.exposed_reads.remove(&slot);
+        }
+    }
+
+    /// True while `slot` has an own unsynchronised write or pending read on some queue, or an exposed access made
+    /// through an alias: its pages must take the per-page path ([`crate::record::AliasBitmap::refresh`]). Window
+    /// accesses do not count: un-aliased runs check them too.
+    pub fn has_entries(&self, slot: Slot) -> bool {
+        self.queues.iter().any(|st| {
+            let aliased = |m: &HashMap<Slot, Exposed>| m.get(&slot).is_some_and(|e| e.aliased);
+            st.live.contains_key(&slot) || st.reads.contains_key(&slot) || aliased(&st.exposed_writes) || aliased(&st.exposed_reads)
+        })
+    }
+
+    /// Execute-time merge of one submission's recorded lists, in submission order, on `queue` (prune first, as for
+    /// [`Batch::new`]). Resolves I3 (the batch's [`Batch::wait`]) and I10 within and across the lists and against
+    /// earlier submissions, with [`WawPolicy::Barrier`]: a sequential cross-alias write after write asks for a
+    /// barrier; two aliases written within one command are refused. Returns the batch (finish it at the submission
+    /// point to update the page table and `self`) and, sparsely, every command that needs a barrier before it or was
+    /// refused (`InFlight`, `AliasWriteHazard`); every other command runs as recorded.
+    ///
+    /// Un-aliased runs are checked for in-flight pages in O(min(run, in-flight)) and against window accesses (this
+    /// queue's: a barrier; other queues': a wait), and kept as runs; only aliased runs resolve their pages to slots. A
+    /// run's recorded tag is re-checked against `aliases` (the owner's bitmap, as published now): an alias published
+    /// between `RecordList::record` and this merge sends the run down the slow path instead of being missed.
+    pub fn merge_recorded<'w>(&'w mut self, queue: QueueId, lists: &[&RecordList], table: &PageTable, remap: &Remap, aliases: &AliasBitmap) -> (Batch<'w>, Vec<CommandSync>) {
+        let mut b = Batch::with_policy(queue, self, WawPolicy::Barrier);
+        let (mut resolved, mut local, mut out, mut plain) = (Vec::new(), HashMap::new(), Vec::new(), Vec::new());
+        for (li, list) in lists.iter().enumerate() {
+            for (ci, item) in list.items.iter().enumerate() {
+                let &Item::Draw { start, end } = item else {
+                    b.barrier();
+                    continue;
+                };
+                let runs = list.runs.get(start as usize..end as usize).unwrap_or_default();
+                let report = |result| CommandSync { list: li as u32, command: ci as u32, result };
+                if let Some(p) = runs.iter().find_map(|r| remap.in_flight_in(r.span.first, r.span.count)) {
+                    out.push(report(Err(DrawError::InFlight(p))));
+                    continue;
+                }
+                resolved.clear();
+                plain.clear();
+                let mut access = Plain::default();
+                for r in runs {
+                    if r.aliased || aliases.any_in(r.span) {
+                        resolved.extend(r.span.pages().map(|p| (p, table.get(p).and_then(|x| x.slot), r.access())));
+                    } else {
+                        plain.push(*r);
+                        access.write |= r.write;
+                        access.read |= !r.write;
+                    }
+                }
+                let result = b.apply(&resolved, &mut local, None, access);
+                if result.is_ok() {
+                    b.runs.extend_from_slice(&plain);
+                }
+                if result != Ok(DrawSync { barrier: false }) {
+                    out.push(report(result));
+                }
+            }
+        }
+        record::coalesce(&mut b.runs);
+        (b, out)
+    }
+}
+
+/// A recorded command [`SlotWriters::merge_recorded`] did not accept as-is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommandSync {
+    /// Index of the list in the merged slice.
+    pub list: u32,
+    /// The command's item index in its list (as returned by `RecordList::record`).
+    pub command: u32,
+    /// `Ok` with `barrier: true` (emit a memory barrier before it), or why it is skipped.
+    pub result: Result<DrawSync, DrawError>,
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use biscuit_mem::pool::PagePool;
-    use biscuit_mem::remap::{BindBatch, BindError, BindQueue, RemapOp, Target};
-
-    const MAIN: QueueId = QueueId::MAIN;
-
-    struct Accept;
-    impl BindQueue for Accept {
-        fn enqueue(&mut self, _: &BindBatch, _: &RetireAt, _: Point) -> Result<(), BindError> {
-            Ok(())
-        }
-    }
-
-    fn page(n: u32) -> GuestPage {
-        GuestPage::new(n).unwrap_or_else(|| unreachable!())
-    }
-
-    fn at(value: u64) -> Point {
-        Point { queue: MAIN, value }
-    }
-
-    #[test]
-    fn i3_merge_over_constant_span() -> Result<(), Box<dyn std::error::Error>> {
-        let bind = QueueId::new(1).ok_or("queue")?;
-        let (mut pool, mut table, mut remap) = (PagePool::new(), PageTable::new(), Remap::new(bind));
-        pool.add_slab(16)?;
-        for (n, v) in [(1, 1), (2, 2), (3, 3)] {
-            let tx = remap.stage(&[RemapOp { page: page(n), to: Target::Alloc }], &mut pool, &table)?;
-            remap.seal(tx, &mut table)?;
-            remap.enqueue(tx, &mut Accept, Point { queue: bind, value: v })?;
-            remap.publish(tx, &mut table, &mut pool)?;
-        }
-        let mut writers = SlotWriters::new();
-        let mut b = Batch::new(MAIN, &mut writers);
-        // A 32 B constant buffer straddling pages 1 and 2, read twice, plus untouched-by-remap page 9.
-        let cbv = Use::read(0x1_FFF0, 32);
-        assert_eq!(b.draw(&[cbv, Use::read(0x9_0000, 16)], &table, &remap), Ok(DrawSync { barrier: false }));
-        assert_eq!(b.draw(&[cbv], &table, &remap), Ok(DrawSync { barrier: false }));
-        assert_eq!(b.pages(), 3);
-        assert_eq!(b.wait(&remap), RetireAt::NOW.after(Point { queue: bind, value: 2 }));
-        let mut done = Completed::default();
-        done.observe(bind, 2);
-        remap.prune(&done);
-        assert_eq!(b.wait(&remap), RetireAt::NOW);
-        Ok(())
-    }
-
-    /// Slot 3 behind pages 4 (A) and 5 (B).
-    fn aliased() -> (PageTable, Remap, Slot) {
-        let (mut table, slot) = (PageTable::new(), Slot::new(0, 3));
-        table.entry(page(4)).slot = Some(slot);
-        table.entry(page(5)).slot = Some(slot);
-        (table, Remap::new(MAIN), slot)
-    }
-
-    #[test]
-    fn i10_alias_guard() {
-        let (mut table, remap, slot) = aliased();
-        let (a, b) = (page(4), page(5));
-        let (wa, wb, rb) = (Use::write(a.addr(), 64), Use::write(b.addr() + 128, 64), Use::read(b.addr(), 16));
-        let hazard = |first, second| Err(DrawError::AliasWriteHazard { slot, first, second });
-        let mut writers = SlotWriters::new();
-        let mut t = Batch::new(MAIN, &mut writers);
-        assert_eq!(t.draw(&[wa], &table, &remap), Ok(DrawSync { barrier: false }));
-        assert_eq!(t.draw(&[wa], &table, &remap), Ok(DrawSync { barrier: false }));
-        assert_eq!(t.draw(&[wb], &table, &remap), hazard(a, b));
-        assert_eq!(t.draw(&[rb], &table, &remap), Ok(DrawSync { barrier: true }));
-        assert_eq!(t.draw(&[wa], &table, &remap), Ok(DrawSync { barrier: true }));
-        assert_eq!(t.draw(&[wb], &table, &remap), hazard(a, b));
-        t.barrier();
-        assert_eq!(t.draw(&[wb], &table, &remap), Ok(DrawSync { barrier: false }));
-        assert_eq!(t.draw(&[Use::read(a.addr(), 16), wb], &table, &remap), hazard(a, b));
-        assert_eq!(t.stats(), BatchStats { draws: 5, rejected: 3, barriers: 2, foreign_waits: 0 });
-        let p = at(7);
-        let _ = t.finish(p, &mut table);
-        assert_eq!((table.get(a).and_then(|r| r.last_writer), table.get(b).and_then(|r| r.last_writer)), (Some(p), Some(p)));
-        assert_eq!(writers.last_writer(slot), Some(p));
-        // The barrier before the last write through B orders it; that write itself stays unsynchronised.
-        assert_eq!(writers.unsynced(slot, MAIN), Some((b, p)));
-    }
-
-    #[test]
-    fn i10_single_command_two_aliases() {
-        let (table, remap, slot) = aliased();
-        let (a, b) = (page(4), page(5));
-        let (ra, rb, wa, wb) = (Use::read(a.addr(), 16), Use::read(b.addr(), 16), Use::write(a.addr() + 64, 16), Use::write(b.addr() + 64, 16));
-        let mut writers = SlotWriters::new();
-        let mut t = Batch::new(MAIN, &mut writers);
-        assert_eq!(t.draw(&[ra, rb, wa], &table, &remap), Err(DrawError::AliasWriteHazard { slot, first: a, second: b }));
-        assert_eq!(t.draw(&[ra, wb], &table, &remap), Err(DrawError::AliasWriteHazard { slot, first: a, second: b }));
-        assert_eq!(t.draw(&[wa, rb], &table, &remap), Err(DrawError::AliasWriteHazard { slot, first: a, second: b }));
-        assert_eq!((t.pages(), t.stats()), (0, BatchStats { draws: 0, rejected: 3, barriers: 0, foreign_waits: 0 }), "a refused command leaves nothing behind");
-        assert_eq!(t.draw(&[ra, rb], &table, &remap), Ok(DrawSync { barrier: false }), "two reads through two aliases are fine");
-    }
-
-    /// Slot 3 behind pages 4 (A) and 5 (B), written through A by submission 7 with no barrier after the write.
-    fn written_through_a() -> (PageTable, Remap, Slot, SlotWriters, Point) {
-        let (mut table, remap, slot) = aliased();
-        let (mut writers, p) = (SlotWriters::new(), at(7));
-        let mut t = Batch::new(MAIN, &mut writers);
-        assert_eq!(t.draw(&[Use::write(page(4).addr(), 64)], &table, &remap), Ok(DrawSync { barrier: false }));
-        let _ = t.finish(p, &mut table);
-        assert_eq!(writers.unsynced(slot, MAIN), Some((page(4), p)));
-        (table, remap, slot, writers, p)
-    }
-
-    #[test]
-    fn i10_cross_submission_raw() {
-        let (mut table, remap, slot, mut writers, _) = written_through_a();
-        let (a, b) = (page(4), page(5));
-        let mut n = Batch::new(MAIN, &mut writers);
-        // Through the same alias: the guest's ordering. Through another alias: the barrier, once.
-        assert_eq!(n.draw(&[Use::read(a.addr(), 16)], &table, &remap), Ok(DrawSync { barrier: false }));
-        assert_eq!(n.draw(&[Use::read(b.addr(), 16)], &table, &remap), Ok(DrawSync { barrier: true }));
-        assert_eq!(n.draw(&[Use::read(b.addr(), 16)], &table, &remap), Ok(DrawSync { barrier: false }));
-        let _ = n.finish(at(8), &mut table);
-        assert_eq!(writers.unsynced(slot, MAIN), None, "the barrier in 8 synchronised the write of 7");
-        assert_eq!(Batch::new(MAIN, &mut writers).draw(&[Use::read(b.addr(), 16)], &table, &remap), Ok(DrawSync { barrier: false }));
-    }
-
-    #[test]
-    fn i10_cross_submission_waw() {
-        let (mut table, remap, slot, mut writers, _) = written_through_a();
-        let (a, b) = (page(4), page(5));
-        let wb = Use::write(b.addr() + 128, 64);
-        let mut n = Batch::new(MAIN, &mut writers);
-        assert_eq!(n.draw(&[wb], &table, &remap), Err(DrawError::AliasWriteHazard { slot, first: a, second: b }));
-        n.barrier();
-        assert_eq!(n.draw(&[wb], &table, &remap), Ok(DrawSync { barrier: false }));
-        assert_eq!(n.stats(), BatchStats { draws: 1, rejected: 1, barriers: 0, foreign_waits: 0 });
-        let p8 = at(8);
-        let _ = n.finish(p8, &mut table);
-        assert_eq!((writers.unsynced(slot, MAIN), writers.last_writer(slot)), (Some((b, p8)), Some(p8)));
-        // Without a barrier the seed survives a batch that does not touch the slot.
-        let _ = Batch::new(MAIN, &mut writers).finish(at(9), &mut table);
-        assert_eq!(writers.unsynced(slot, MAIN), Some((b, p8)));
-        assert_eq!(Batch::new(MAIN, &mut writers).draw(&[Use::write(a.addr(), 64)], &table, &remap), Err(DrawError::AliasWriteHazard { slot, first: b, second: a }));
-    }
-
-    #[test]
-    fn i10_completed_write_still_needs_barrier() {
-        let (mut table, remap, slot, mut writers, p) = written_through_a();
-        let b = page(5);
-        let mut done = Completed::default();
-        done.observe(MAIN, p.value);
-        writers.prune(&done);
-        // Completion settles the bind wait (`last`) but not availability / visibility to another alias.
-        assert_eq!((writers.unsynced(slot, MAIN), writers.last_writer(slot)), (Some((page(4), p)), None));
-        assert_eq!(Batch::new(MAIN, &mut writers).draw(&[Use::write(b.addr(), 64)], &table, &remap), Err(DrawError::AliasWriteHazard { slot, first: page(4), second: b }));
-        let mut n = Batch::new(MAIN, &mut writers);
-        assert_eq!(n.draw(&[Use::read(b.addr(), 16)], &table, &remap), Ok(DrawSync { barrier: true }));
-        let _ = n.finish(at(8), &mut table);
-        assert_eq!(writers.unsynced(slot, MAIN), None, "only the barrier synchronised it");
-        assert_eq!(Batch::new(MAIN, &mut writers).draw(&[Use::write(b.addr(), 64)], &table, &remap), Ok(DrawSync { barrier: false }));
-    }
-
-    #[test]
-    fn i10_cross_submission_war() {
-        let (mut table, remap, slot) = aliased();
-        let (a, b) = (page(4), page(5));
-        let mut writers = SlotWriters::new();
-        let mut t = Batch::new(MAIN, &mut writers);
-        assert_eq!(t.draw(&[Use::read(a.addr(), 16)], &table, &remap), Ok(DrawSync { barrier: false }));
-        let _ = t.finish(at(7), &mut table);
-        assert_eq!(writers.pending_reads(slot, MAIN), Some((Some(a), at(7))));
-        // Submission 8: a write through B after 7's read through A asks for the barrier; through A it does not.
-        assert_eq!(Batch::new(MAIN, &mut writers).draw(&[Use::write(a.addr(), 16)], &table, &remap), Ok(DrawSync { barrier: false }));
-        let mut n = Batch::new(MAIN, &mut writers);
-        assert_eq!(n.draw(&[Use::write(b.addr(), 16)], &table, &remap), Ok(DrawSync { barrier: true }));
-        let _ = n.finish(at(8), &mut table);
-        assert_eq!(writers.pending_reads(slot, MAIN), None, "the barrier in 8 covered 7's read");
-        // A completed read needs nothing: execution order is all write-after-read asks for.
-        let mut t = Batch::new(MAIN, &mut writers);
-        assert_eq!(t.draw(&[Use::read(a.addr(), 16), Use::read(page(9).addr(), 16)], &table, &remap), Ok(DrawSync { barrier: true }));
-        let _ = t.finish(at(9), &mut table);
-        assert!(writers.pending_reads(slot, MAIN).is_some());
-        let mut done = Completed::default();
-        done.observe(MAIN, 9);
-        writers.prune(&done);
-        assert_eq!(writers.pending_reads(slot, MAIN), None);
-        assert_eq!(Batch::new(MAIN, &mut writers).draw(&[Use::write(b.addr(), 16)], &table, &remap), Ok(DrawSync { barrier: false }));
-    }
-
-    #[test]
-    fn i10_cross_queue() -> Result<(), Box<dyn std::error::Error>> {
-        let q1 = QueueId::new(1).ok_or("queue")?;
-        let (mut table, remap, s3) = aliased();
-        let (a, b, c, e, f) = (page(4), page(5), page(6), page(8), page(9));
-        let (s4, s5) = (Slot::new(0, 4), Slot::new(0, 5));
-        table.entry(c).slot = Some(s4);
-        table.entry(page(7)).slot = Some(s4);
-        table.entry(e).slot = Some(s5);
-        table.entry(f).slot = Some(s5);
-        let q1_at = |value| Point { queue: q1, value };
-        // Queue 1: write via A (slot 3) at 5, write via C (slot 4) at 9, read via E (slot 5) at 12; no barriers.
-        let mut writers = SlotWriters::new();
-        for (u, v) in [(Use::write(a.addr(), 16), 5), (Use::write(c.addr(), 16), 9), (Use::read(e.addr(), 16), 12)] {
-            let mut t = Batch::new(q1, &mut writers);
-            assert_eq!(t.draw(&[u], &table, &remap), Ok(DrawSync { barrier: false }));
-            let _ = t.finish(q1_at(v), &mut table);
-        }
-        // Main queue: same alias needs nothing; cross-alias RAW and WAW on slot 3 become a GPU wait on Q1:5, no
-        // rejection; cross-alias WAR on slot 5 a wait on Q1:12.
-        let mut m = Batch::new(MAIN, &mut writers);
-        assert_eq!(m.draw(&[Use::read(a.addr(), 16)], &table, &remap), Ok(DrawSync { barrier: false }));
-        assert_eq!(m.wait(&remap), RetireAt::NOW);
-        assert_eq!(m.draw(&[Use::read(b.addr(), 16)], &table, &remap), Ok(DrawSync { barrier: false }));
-        // (The barrier is main's own WAR: its read via A above.)
-        assert_eq!(m.draw(&[Use::write(b.addr(), 16)], &table, &remap), Ok(DrawSync { barrier: true }));
-        assert_eq!(m.wait(&remap), RetireAt::NOW.after(q1_at(5)));
-        assert_eq!(m.draw(&[Use::write(f.addr(), 16)], &table, &remap), Ok(DrawSync { barrier: false }));
-        assert_eq!(m.wait(&remap), RetireAt::NOW.after(q1_at(12)));
-        assert_eq!(m.stats(), BatchStats { draws: 4, rejected: 0, barriers: 1, foreign_waits: 2 });
-        m.barrier();
-        let _ = m.finish(at(1), &mut table);
-        // Waited up to Q1:12 then a barrier: Q1's entries at or below 12 are covered, Q1:9 on slot 4 too (the wait
-        // covers all of Q1 up to 12); the barrier also covered main's own earlier writes.
-        assert_eq!((writers.unsynced(s3, q1), writers.unsynced(s4, q1), writers.pending_reads(s5, q1)), (None, None, None));
-        assert_eq!((writers.unsynced(s3, MAIN), writers.unsynced(s5, MAIN)), (None, None));
-        // Without a barrier, or past the waited point, a foreign hazard is never cleared.
-        let mut t = Batch::new(q1, &mut writers);
-        assert_eq!(t.draw(&[Use::write(c.addr(), 16)], &table, &remap), Ok(DrawSync { barrier: false }));
-        assert_eq!(t.wait(&remap), RetireAt::NOW, "slot 4 has no main-queue entry");
-        let _ = t.finish(q1_at(20), &mut table);
-        let mut m = Batch::new(MAIN, &mut writers);
-        assert_eq!(m.draw(&[Use::read(b.addr(), 16)], &table, &remap), Ok(DrawSync { barrier: false }));
-        let _ = m.finish(at(2), &mut table);
-        assert_eq!(writers.unsynced(s4, q1), Some((c, q1_at(20))), "an unrelated foreign write survives a batch without a barrier");
-        let mut m = Batch::new(MAIN, &mut writers);
-        assert_eq!(m.draw(&[Use::read(page(7).addr(), 16)], &table, &remap), Ok(DrawSync { barrier: false }));
-        assert_eq!(m.wait(&remap), RetireAt::NOW.after(q1_at(20)));
-        m.barrier();
-        let _ = m.finish(at(3), &mut table);
-        assert_eq!(writers.unsynced(s4, q1), None);
-        Ok(())
-    }
-}
+mod tests;

@@ -224,25 +224,33 @@ fn paired_partial_wave_cross_lane_rejected() {
     assert!(ok.is_ok(), "{ok:?}");
 }
 
+/// A barrier loop under `Paired64`: a workgroup-uniform trip count lifts (P1-2), a wave-dependent one is refused.
 #[test]
-fn paired_barrier_rejected() -> R {
-    let mut x = Fx::new(true);
-    let i = x.sgpr(0);
-    let [h, out] = [x.f.add_block(), x.f.add_block()];
-    let mut b = x.f.at(Function::ENTRY);
-    let z = b.u32(0);
-    b.store(i, z);
-    b.term(Terminator::Branch(h));
-    let mut b = x.f.at(h);
-    b.void(IrOp::Barrier, &[]);
-    let (v, one, four) = (b.load(i), b.u32(1), b.u32(4));
-    let s = b.bin(IrOp::IAdd, v, one);
-    b.store(i, s);
-    let c = b.icmp(IntCmp::ULt, s, four);
-    b.term(Terminator::CondBranch { cond: c, t: h, f: out });
-    let e = compile_ir(&Module { func: x.f.clone() }, &cfg(true, WaveStrategy::Paired64, 64));
-    assert!(matches!(e, Err(LiftError::PairedBarrier { .. })), "{e:?}");
-    lift_ok("barrier_loop_native64", x.f, &cfg(true, WaveStrategy::Native64, 64))?;
+fn paired_barrier_loop() -> R {
+    for wave_dependent in [false, true] {
+        let mut x = Fx::new(true);
+        let i = x.sgpr(0);
+        let [h, out] = [x.f.add_block(), x.f.add_block()];
+        let mut b = x.f.at(Function::ENTRY);
+        let z = b.u32(0);
+        b.store(i, z);
+        b.term(Terminator::Branch(h));
+        let lim = if wave_dependent { x.builtin(h.index(), Builtin::GuestWaveId) } else { x.f.at(h).u32(4) };
+        let mut b = x.f.at(h);
+        b.void(IrOp::Barrier, &[]);
+        let (v, one) = (b.load(i), b.u32(1));
+        let s = b.bin(IrOp::IAdd, v, one);
+        b.store(i, s);
+        let c = b.icmp(IntCmp::ULt, s, lim);
+        b.term(Terminator::CondBranch { cond: c, t: h, f: out });
+        if wave_dependent {
+            let e = compile_ir(&Module { func: x.f }, &cfg(true, WaveStrategy::Paired64, 128));
+            assert!(matches!(e, Err(LiftError::PairedBarrier { .. })), "{e:?}");
+        } else {
+            lift_ok("barrier_loop_paired64", x.f.clone(), &cfg(true, WaveStrategy::Paired64, 64))?;
+            lift_ok("barrier_loop_native64", x.f, &cfg(true, WaveStrategy::Native64, 64))?;
+        }
+    }
     Ok(())
 }
 
@@ -552,7 +560,7 @@ fn code_table_word_limit() -> R {
         let off = b.bin(IrOp::IMul, lid, four);
         let v = b.op(IrOp::CodeLoad, &[off], Ty::U32);
         x.store_out(0, lid, v);
-        x.f.code = vec![0x5A5A_0000; words];
+        x.f.code = vec![0x5A5A_0000; words].into();
         if ok {
             lift_ok("code_table_max", x.f, &cfg(false, WaveStrategy::Native32, 32))?;
         } else {

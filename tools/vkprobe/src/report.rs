@@ -152,7 +152,7 @@ fn binding(h: &ext::DescriptorHeapProperties, push: &vk::PhysicalDevicePushDescr
 fn slice4(inst: &ash::Instance, pd: vk::PhysicalDevice, uuid: [u8; vk::UUID_SIZE], f13: &vk::PhysicalDeviceVulkan13Features, f: &vk::PhysicalDeviceFeatures,
     limits: &vk::PhysicalDeviceLimits) {
     println!("== Slice 4 (spec 12 section 11)");
-    let Some(c) = biscuit_gpu::slice4::probe(inst, pd) else {
+    let Some(c) = biscuit_gpu::image_caps::probe(inst, pd) else {
         println!("  no GRAPHICS|COMPUTE|SPARSE_BINDING family: device does not qualify");
         return;
     };
@@ -194,9 +194,9 @@ fn slice4(inst: &ash::Instance, pd: vk::PhysicalDevice, uuid: [u8; vk::UUID_SIZE
     let ring = m.ring.map_or(format!("none (direct={} uma={})", m.direct, m.uma), |r| format!("{:?} {} MiB type {}", r.kind, r.bytes >> 20, r.memory_type));
     println!("  Device: ring={ring} slab type={} ({} MiB) asyncQueue={}", m.window_type, m.slab_bytes >> 20, dev.async_queue.is_some());
     let slab = 1u32 << m.window_type;
-    for fc in dev.slice4.formats.iter().filter(|fc| [37, 133, 145, 126].contains(&fc.format.as_raw())) {
+    for fc in dev.image_caps.formats.iter().filter(|fc| [37, 133, 145, 126].contains(&fc.format.as_raw())) {
         for sparse in [false, true].into_iter().filter(|&s| !s || fc.sparse.is_some()) {
-            let r = match biscuit_gpu::slice4::image_memory(&dev.device, fc.format, (4096, 4096), 13, 6, sparse) {
+            let r = match biscuit_gpu::image_caps::image_memory(&dev.device, fc.format, (4096, 4096), 13, 6, sparse) {
                 Ok(r) => r,
                 Err(e) => return println!("  {:?} sparse={sparse}: {e}", fc.format),
             };

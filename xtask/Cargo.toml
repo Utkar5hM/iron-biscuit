@@ -1,6 +1,6 @@
 [package]
 name = "xtask"
-description = "Repository guardrails: file-size caps, binary-blob and quarantine checks."
+description = "Repository guardrails: file-size caps, binary-blob and quarantine checks, crate dependency DAG."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

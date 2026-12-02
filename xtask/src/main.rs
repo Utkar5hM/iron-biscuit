@@ -4,11 +4,14 @@
 //! - no binary content (NUL byte in the first 8 KiB) and no file over 1 MiB;
 //! - no prohibited extensions (executables, objects, archives, shader binaries, console containers);
 //! - no file whose name matches the quarantine list in `QUARANTINED_NAMES`;
-//! - line caps: source files 1,500 lines (decision D8), spec notes 200 lines (warning above 150, `CLAUDE.md`).
+//! - line caps: source files 1,500 lines (decision D8), spec notes 200 lines (warning above 150, `CLAUDE.md`);
+//! - the downward-only crate dependency DAG of `crates/*` (`dag`).
 //!
 //! The only binaries allowed are the internal pipelines' SPIR-V in `SHADERS` (spec 12 §1): `shaders` compiles each
 //! source with the Vulkan SDK's `glslc` and validates it with `spirv-val` (vulkan1.3 and vulkan1.4); `check` rebuilds
 //! them the same way and fails unless the committed words match byte for byte.
+
+mod dag;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -55,6 +58,7 @@ fn run_check() -> ExitCode {
     for file in &files {
         check_file(Path::new(file), &mut errors, &mut warnings);
     }
+    dag::check(&root(), &mut errors);
     check_shaders(&mut errors);
     for warning in &warnings {
         println!("warning: {warning}");

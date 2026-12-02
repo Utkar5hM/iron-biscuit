@@ -6,6 +6,12 @@
 //! staging memory is non-coherent). W-output reuse before a detile is decided by `frame::track` (`SlotWriters`).
 //! Every function records into `cb`, which must be a recording command buffer of `dev`, outside any render pass
 //! instance (dynamic rendering included), and is `unsafe` for that reason alone.
+//!
+//! Sampling consumers (audit P1-8): the default helpers synchronize against [`SAMPLE_STAGES`] (vertex, fragment and
+//! compute shaders), valid on every queue of the main family (graphics + compute) and on devices without mesh or
+//! tessellation. The `_for` variants take the consumer stages explicitly: a compute-only queue passes
+//! `COMPUTE_SHADER`, a mesh pipeline adds `MESH_SHADER_EXT`. Every stage passed must be a shader stage the queue
+//! supports (`SHADER_SAMPLED_READ` is only valid with shader stages).
 
 use crate::device::{Device, Error, Result};
 use crate::heap::{ImageUse, layout_for};
@@ -14,6 +20,14 @@ use ash::vk;
 
 type S = vk::PipelineStageFlags2;
 type A = vk::AccessFlags2;
+
+/// Default consumer stages of a sampled texture: `VERTEX_SHADER | FRAGMENT_SHADER | COMPUTE_SHADER`.
+pub const SAMPLE_STAGES: S = S::from_raw(S::VERTEX_SHADER.as_raw() | S::FRAGMENT_SHADER.as_raw() | S::COMPUTE_SHADER.as_raw());
+
+/// `(stages, SHADER_SAMPLED_READ)`, or `(NONE, NONE)` for empty stages.
+fn sampled(stages: S) -> (S, A) {
+    if stages.is_empty() { (S::NONE, A::NONE) } else { (stages, A::SHADER_SAMPLED_READ) }
+}
 
 /// Layout of a copy destination: `TRANSFER_DST_OPTIMAL`, or `GENERAL` with unified layouts.
 pub fn copy_dst_layout(unified: bool) -> vk::ImageLayout {
@@ -77,41 +91,68 @@ pub unsafe fn barrier_detile_to_copy(dev: &Device, cb: vk::CommandBuffer, buffer
 }
 
 /// Fresh texture slot: every mip and layer `UNDEFINED` → `SHADER_READ_ONLY_OPTIMAL` (or `GENERAL`), `NONE` →
-/// `FRAGMENT_SHADER / SHADER_SAMPLED_READ`. Record it before any draw can sample the slot's view (the view covers
-/// every mip, so a draw reads levels that are not streamed yet in the validation model, VUID-vkCmdDraw-None-09600);
-/// each streamed mip then goes through B2 (`after_sampling`) and B3.
+/// [`SAMPLE_STAGES`] `/ SHADER_SAMPLED_READ`. Record it before any draw or dispatch can sample the slot's view (the
+/// view covers every mip, so a draw reads levels that are not streamed yet in the validation model,
+/// VUID-vkCmdDraw-None-09600); each streamed mip then goes through B2 (`after_sampling`) and B3.
 ///
 /// # Safety
-/// See [`image_barrier`]; nothing has used `image` yet.
+/// See [`image_barrier`]; nothing has used `image` yet; `cb`'s queue supports [`SAMPLE_STAGES`].
 pub unsafe fn barrier_image_init(dev: &Device, cb: vk::CommandBuffer, image: &ResidentImage) {
+    // SAFETY: caller contract.
+    unsafe { barrier_image_init_for(dev, cb, image, SAMPLE_STAGES) };
+}
+
+/// [`barrier_image_init`] for consumers in `dst_stages` (shader stages `cb`'s queue supports).
+///
+/// # Safety
+/// As [`barrier_image_init`], with `dst_stages` in place of [`SAMPLE_STAGES`].
+pub unsafe fn barrier_image_init_for(dev: &Device, cb: vk::CommandBuffer, image: &ResidentImage, dst_stages: S) {
     let layouts = (vk::ImageLayout::UNDEFINED, layout_for(dev.binding.unified_layouts, ImageUse::Sampled));
     let range = image.subresource_range(0, image.desc.mips);
     // SAFETY: caller contract.
-    unsafe { image_barrier(dev, cb, image.image, range, layouts, (S::NONE, A::NONE), (S::FRAGMENT_SHADER, A::SHADER_SAMPLED_READ)) };
+    unsafe { image_barrier(dev, cb, image.image, range, layouts, (S::NONE, A::NONE), sampled(dst_stages)) };
 }
 
-/// **B2** image prep: `NONE` (fresh, `old = UNDEFINED`) or, when `after_sampling`, `FRAGMENT_SHADER /
+/// **B2** image prep: `NONE` (fresh, `old = UNDEFINED`) or, when `after_sampling`, [`SAMPLE_STAGES`] `/
 /// SHADER_SAMPLED_READ` (recycled slot) → `COPY / TRANSFER_WRITE`, `old` → [`copy_dst_layout`].
 ///
 /// # Safety
-/// See [`image_barrier`].
+/// See [`image_barrier`]; `cb`'s queue supports [`SAMPLE_STAGES`] when `after_sampling`.
 pub unsafe fn barrier_image_prep(dev: &Device, cb: vk::CommandBuffer, image: vk::Image, range: vk::ImageSubresourceRange, old: vk::ImageLayout, after_sampling: bool) {
-    let src = if after_sampling { (S::FRAGMENT_SHADER, A::SHADER_SAMPLED_READ) } else { (S::NONE, A::NONE) };
-    let layouts = (old, copy_dst_layout(dev.binding.unified_layouts));
+    let stages = if after_sampling { SAMPLE_STAGES } else { S::NONE };
     // SAFETY: caller contract.
-    unsafe { image_barrier(dev, cb, image, range, layouts, src, (S::COPY, A::TRANSFER_WRITE)) };
+    unsafe { barrier_image_prep_for(dev, cb, image, range, old, stages) };
 }
 
-/// **B3** copy → sample: `COPY / TRANSFER_WRITE` → `FRAGMENT_SHADER / SHADER_SAMPLED_READ`, [`copy_dst_layout`] →
+/// [`barrier_image_prep`] after sampling in `src_stages` (`NONE` for a fresh slot).
+///
+/// # Safety
+/// As [`barrier_image_prep`], with `src_stages` (shader stages `cb`'s queue supports, or `NONE`).
+pub unsafe fn barrier_image_prep_for(dev: &Device, cb: vk::CommandBuffer, image: vk::Image, range: vk::ImageSubresourceRange, old: vk::ImageLayout, src_stages: S) {
+    let layouts = (old, copy_dst_layout(dev.binding.unified_layouts));
+    // SAFETY: caller contract.
+    unsafe { image_barrier(dev, cb, image, range, layouts, sampled(src_stages), (S::COPY, A::TRANSFER_WRITE)) };
+}
+
+/// **B3** copy → sample: `COPY / TRANSFER_WRITE` → [`SAMPLE_STAGES`] `/ SHADER_SAMPLED_READ`, [`copy_dst_layout`] →
 /// `SHADER_READ_ONLY_OPTIMAL` (or `GENERAL`).
 ///
 /// # Safety
-/// See [`image_barrier`].
+/// See [`image_barrier`]; `cb`'s queue supports [`SAMPLE_STAGES`].
 pub unsafe fn barrier_copy_to_sample(dev: &Device, cb: vk::CommandBuffer, image: vk::Image, range: vk::ImageSubresourceRange) {
+    // SAFETY: caller contract.
+    unsafe { barrier_copy_to_sample_for(dev, cb, image, range, SAMPLE_STAGES) };
+}
+
+/// [`barrier_copy_to_sample`] for consumers in `dst_stages`.
+///
+/// # Safety
+/// As [`barrier_copy_to_sample`], with `dst_stages` (shader stages `cb`'s queue supports) in place of [`SAMPLE_STAGES`].
+pub unsafe fn barrier_copy_to_sample_for(dev: &Device, cb: vk::CommandBuffer, image: vk::Image, range: vk::ImageSubresourceRange, dst_stages: S) {
     let unified = dev.binding.unified_layouts;
     let layouts = (copy_dst_layout(unified), layout_for(unified, ImageUse::Sampled));
     // SAFETY: caller contract.
-    unsafe { image_barrier(dev, cb, image, range, layouts, (S::COPY, A::TRANSFER_WRITE), (S::FRAGMENT_SHADER, A::SHADER_SAMPLED_READ)) };
+    unsafe { image_barrier(dev, cb, image, range, layouts, (S::COPY, A::TRANSFER_WRITE), sampled(dst_stages)) };
 }
 
 /// **B4** instgen → draw: `COMPUTE_SHADER / SHADER_STORAGE_WRITE` → `VERTEX_ATTRIBUTE_INPUT | INDEX_INPUT |

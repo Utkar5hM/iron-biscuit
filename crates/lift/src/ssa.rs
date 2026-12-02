@@ -334,7 +334,12 @@ pub fn destruct(func: &mut Function) {
 
 /// Wave-uniformity of every value (true = the same for all lanes of a guest wave), to a fixed point over phis.
 pub fn uniformity(func: &Function) -> Vec<bool> {
-    let mut uni = vec![true; func.values.len()];
+    uniformity_forced(func, &[])
+}
+
+/// [`uniformity`] with the values marked in `forced` held lane-varying (sync / temporal divergence a caller found).
+pub fn uniformity_forced(func: &Function, forced: &[bool]) -> Vec<bool> {
+    let mut uni: Vec<bool> = (0..func.values.len()).map(|v| !forced.get(v).copied().unwrap_or(false)).collect();
     loop {
         let mut changed = false;
         for b in &func.blocks {

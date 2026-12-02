@@ -124,8 +124,14 @@ impl StagingRing {
         self.ring.retire(done)
     }
 
-    /// `--plant-staging-reuse` only (spec 12 §10): retires against a forged `Completed`, so spans still read by the
-    /// GPU become reusable. Production code calls [`StagingRing::retire`].
+    /// Bytes reserved since the last close (spans not yet given to a submission).
+    pub fn open_bytes(&self) -> u64 {
+        self.ring.open_bytes()
+    }
+
+    /// `--plant-staging-reuse` only (spec 12 §10; feature `fault-injection`): retires against a forged `Completed`,
+    /// so spans still read by the GPU become reusable. Production code calls [`StagingRing::retire`].
+    #[cfg(any(test, feature = "fault-injection"))]
     pub fn retire_forged(&mut self, forged: &Completed) -> u64 {
         self.ring.retire(forged)
     }
@@ -272,8 +278,10 @@ impl Streamer {
         Ok(span)
     }
 
-    /// Drops a request that never reached the GPU (`Decoded` or `Staged`). A staged span stays reserved and is
-    /// closed by the next [`Streamer::submit_detile`], like every span reserved before it.
+    /// Drops a request that never reached the GPU (`Decoded` or `Staged`). A staged span stays reserved while other
+    /// staged spans share the open region (the next [`Streamer::submit_detile`] closes them all); when the cancel
+    /// leaves nothing staged, the open region holds only cancelled spans and is closed at once with `RetireAt::NOW`
+    /// (no GPU work reads it), so the next poll frees it instead of trapping it until an unrelated submit.
     pub fn cancel(&mut self, id: RequestId) -> Result<(), StreamError> {
         match self.state(id) {
             Some(RequestState::Decoded) => {}
@@ -281,7 +289,28 @@ impl Streamer {
             _ => return Err(StreamError::BadState),
         }
         self.release(id);
+        if self.staged.is_empty() && self.ring.open_bytes() > 0 {
+            self.ring.close(RetireAt::NOW);
+        }
         Ok(())
+    }
+
+    /// One `Decoded` request per chunk length (e.g. the sizes of `Surface::region_chunks` for a region larger than
+    /// [`StagingRing::max_span`]); all or nothing.
+    pub fn decoded_chunks(&mut self, lens: impl IntoIterator<Item = u64>) -> Result<Vec<RequestId>, StreamError> {
+        let mut ids = Vec::new();
+        for len in lens {
+            match self.decoded(len) {
+                Ok(id) => ids.push(id),
+                Err(e) => {
+                    for &id in &ids {
+                        self.release(id);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(ids)
     }
 
     /// R1: the submission that detiles every currently staged span retires at `at`. Closes the ring's open region
@@ -367,8 +396,10 @@ impl Streamer {
         Polled { ring_bytes, w_outputs, slots }
     }
 
-    /// `--plant-staging-reuse` (spec 12 §10): retires staging spans against a forged `Completed`, letting a later
-    /// request overwrite a span its detile has not read yet. Must be detected as a readback mismatch.
+    /// `--plant-staging-reuse` (spec 12 §10; feature `fault-injection`): retires staging spans against a forged
+    /// `Completed`, letting a later request overwrite a span its detile has not read yet. Must be detected as a
+    /// readback mismatch.
+    #[cfg(any(test, feature = "fault-injection"))]
     pub fn plant_staging_reuse(&mut self, forged: &Completed) -> u64 {
         self.ring.retire_forged(forged)
     }
@@ -515,6 +546,50 @@ mod tests {
         s.stage(c)?;
         s.submit_detile(at(3001));
         assert_eq!(s.cancel(c), Err(StreamError::BadState));
+        Ok(())
+    }
+
+    /// P1-11: cancelling the last staged request closes its span at once, so it is never trapped in the open region.
+    #[test]
+    fn cancelled_staged_span_is_not_trapped() -> Result<(), StreamError> {
+        let mut s = Streamer::new(StagingRing::new(MIN_RING, 64)?);
+        let quarter = MIN_RING / 4;
+        let ids: Vec<RequestId> = (0..4).map(|_| s.decoded(quarter)).collect::<Result<_, _>>()?;
+        for &id in &ids {
+            s.stage(id)?;
+        }
+        // Another staged span shares the open region: nothing is closed yet (it still needs its detile point).
+        s.cancel(ids[0])?;
+        assert_eq!(s.ring().open_bytes(), MIN_RING);
+        for &id in &ids[1..] {
+            s.cancel(id)?;
+        }
+        assert_eq!((s.ring().open_bytes(), s.ring().used()), (0, MIN_RING));
+        assert_eq!(s.poll(&Completed::default()).ring_bytes, MIN_RING, "freed by the next poll, no submit needed");
+        let again = s.decoded(quarter)?;
+        assert_eq!(s.stage(again)?.len, quarter);
+        assert_eq!(s.submit_detile(at(1)), 1);
+        Ok(())
+    }
+
+    /// P1-11: a 64 MiB 4K RGBA8 mip 0 exceeds a 128 MiB ring's 32 MiB span limit; its region chunks stage one by one.
+    #[test]
+    fn large_mip_stages_in_chunks() -> Result<(), StreamError> {
+        use crate::tile::{ChipCfg, Format, Surface, SwizzleMode};
+        let ring = 128 << 20;
+        let mut s = Streamer::new(StagingRing::new(ring, 64)?);
+        let surf = Surface { mode: SwizzleMode::Sw64KbS, format: Format::R8G8B8A8Unorm, width_px: 4096, height_px: 4096, slices: 1, mips: 13, pbx: 0, chip: ChipCfg::NAVI21_0X444 };
+        let region = surf.region_span(0, 0).map_err(|_| StreamError::BadState)?;
+        assert_eq!((region.size, s.decoded(region.size)), (64 << 20, Err(StreamError::TooLarge)));
+        let chunks = surf.region_chunks(0, 0, s.ring().max_span()).map_err(|_| StreamError::BadState)?;
+        let ids = s.decoded_chunks(chunks.iter().map(|c| c.size))?;
+        assert_eq!(ids.len(), 2);
+        for &id in &ids {
+            s.stage(id)?;
+        }
+        assert_eq!((s.submit_detile(at(1)), s.ring().used()), (2, 64 << 20));
+        assert_eq!(s.decoded_chunks([256, ring]), Err(StreamError::TooLarge));
+        assert_eq!(s.live(), 2, "a refused chunk list leaves no request behind");
         Ok(())
     }
 

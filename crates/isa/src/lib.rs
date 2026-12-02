@@ -29,15 +29,17 @@ pub mod bits;
 pub mod decode;
 pub mod inst;
 pub mod operand;
+pub mod operand_vec;
 pub mod print;
 mod shape;
 mod tables;
 
 pub use decode::Gfx1030;
 pub use inst::{
-    BranchCond, BufOp, ControlFlow, DecodeError, DsOp, Encoding, FlatOp, ImgOp, Implicit, Inst, Modifiers, Opcode,
-    SmemOp, Sop1Op, Sop2Op, SopcOp, SopkOp, SoppOp, Vop1Op, Vop2Op, Vop3Op, VopcOp,
+    BranchCond, BufOp, ControlFlow, DecodeError, DstList, DsOp, Encoding, FlatOp, ImgOp, Implicit, Inst, Modifiers, Opcode,
+    SmemOp, Sop1Op, Sop2Op, SopcOp, SopkOp, SoppOp, SrcList, Vop1Op, Vop2Op, Vop3Op, VopcOp,
 };
+pub use operand_vec::OperandVec;
 pub use print::InstDisplay;
 pub use operand::{
     BufferModifiers, DppModifiers, DsModifiers, DstOperand, FlatModifiers, FlatSegment, ImageModifiers, InlineFloat,

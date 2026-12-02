@@ -658,7 +658,9 @@ fn exercise(dev: &Device, o: &Opts) -> Res<bool> {
                 let g = Instant::now();
                 let data = pattern(seed, f, k, len);
                 excl += g.elapsed().as_secs_f64() * 1e6;
-                mem.write(span.offset, &data)?;
+                // SAFETY: `span` was just reserved from the ring, which handed it out only after every earlier GPU
+                // use of those bytes retired (`ring.retire(&done)` above); only this thread writes the ring memory.
+                unsafe { mem.write(span.offset, &data)? };
                 copies.push(vk::BufferCopy::default().src_offset(span.offset).dst_offset(rb_off).size(len));
                 spans.push((f, k, len, rb_off));
                 rb_off = (rb_off + len).next_multiple_of(256);

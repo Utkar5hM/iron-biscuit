@@ -24,6 +24,8 @@ pub enum Mode {
     Render,
     /// Stage 4D tables.
     Bench,
+    /// Slab image allocator, image shapes and root layouts under validation (not part of `all`).
+    Alloc,
     /// All of the above.
     All,
 }
@@ -50,7 +52,7 @@ pub enum Cli {
 
 /// Usage text.
 pub const USAGE: &str = "usage: slice4-load [--frames N] [--device <uuid|index|rtx|amd>] [--validate] [--async-queue]
-                   [--mode <parity|render|bench|all>] [--plant-transfer-hazard] [--plant-staging-reuse] [--plant-bad-swizzle]
+                   [--mode <parity|render|bench|alloc|all>] [--plant-transfer-hazard] [--plant-staging-reuse] [--plant-bad-swizzle]
 defaults: --frames 2000 --mode all, all devices";
 
 fn parse_device(s: &str) -> Result<DeviceSel, String> {
@@ -73,8 +75,9 @@ fn parse_mode(s: &str) -> Result<Mode, String> {
         "parity" => Ok(Mode::Parity),
         "render" => Ok(Mode::Render),
         "bench" => Ok(Mode::Bench),
+        "alloc" => Ok(Mode::Alloc),
         "all" => Ok(Mode::All),
-        _ => Err(format!("bad --mode `{s}` (parity, render, bench or all)")),
+        _ => Err(format!("bad --mode `{s}` (parity, render, bench, alloc or all)")),
     }
 }
 

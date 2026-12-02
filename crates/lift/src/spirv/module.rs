@@ -41,13 +41,21 @@ pub mod op {
     pub const ACCESS_CHAIN: u16 = 65;
     pub const DECORATE: u16 = 71;
     pub const MEMBER_DECORATE: u16 = 72;
+    pub const VECTOR_SHUFFLE: u16 = 79;
     pub const COMPOSITE_CONSTRUCT: u16 = 80;
     pub const COPY_OBJECT: u16 = 83;
     pub const COMPOSITE_EXTRACT: u16 = 81;
     pub const SAMPLED_IMAGE: u16 = 86;
+    pub const IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
     pub const IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
+    pub const IMAGE_SAMPLE_DREF_IMPLICIT_LOD: u16 = 89;
+    pub const IMAGE_SAMPLE_DREF_EXPLICIT_LOD: u16 = 90;
+    pub const IMAGE_GATHER: u16 = 96;
+    pub const IMAGE_DREF_GATHER: u16 = 97;
     pub const IMAGE_READ: u16 = 98;
     pub const IMAGE_WRITE: u16 = 99;
+    pub const IMAGE_QUERY_SIZE_LOD: u16 = 103;
+    pub const IMAGE_QUERY_LEVELS: u16 = 106;
     pub const CONVERT_F_TO_U: u16 = 109;
     pub const CONVERT_F_TO_S: u16 = 110;
     pub const CONVERT_S_TO_F: u16 = 111;
@@ -137,6 +145,8 @@ pub mod op {
     pub const GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
     /// `SPV_KHR_fma` (SPIR-V grammar of SDK 1.4.363).
     pub const FMA_KHR: u16 = 4427;
+    /// `SPV_EXT_mesh_shader` task-shader terminator.
+    pub const EMIT_MESH_TASKS_EXT: u16 = 5294;
 }
 
 /// Capabilities used by the emitter.
@@ -147,8 +157,11 @@ pub mod cap {
     pub const TESSELLATION: u32 = 3;
     pub const FLOAT64: u32 = 10;
     pub const INT64: u32 = 11;
+    pub const STORAGE_IMAGE_MULTISAMPLE: u32 = 27;
+    pub const IMAGE_MS_ARRAY: u32 = 30;
     pub const SAMPLED_1D: u32 = 43;
     pub const IMAGE_1D: u32 = 44;
+    pub const IMAGE_QUERY: u32 = 50;
     pub const STORAGE_IMAGE_READ_WITHOUT_FORMAT: u32 = 55;
     pub const STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: u32 = 56;
     pub const GROUP_NON_UNIFORM: u32 = 61;
@@ -339,6 +352,11 @@ impl Module {
             self.caps.insert(cap::INT64);
         }
         self.ty(op::TYPE_INT, &[bits, 0])
+    }
+
+    /// Signed 32-bit integer (image sampled types only; IR integers are emitted unsigned).
+    pub fn sint32(&mut self) -> u32 {
+        self.ty(op::TYPE_INT, &[32, 1])
     }
 
     /// Float of `bits`.

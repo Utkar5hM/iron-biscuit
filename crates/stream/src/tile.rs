@@ -9,7 +9,9 @@
 //! - E5: linear, pitch aligned to 256 B, height unpadded, smallest level first, no tail.
 //!
 //! A *region* is the contiguous bytes of one (mip, slice): a non-tail level, a linear level, or the slice's 64 KiB
-//! tail block (shared by every tail level of the slice). One staging span carries one region (§6).
+//! tail block (shared by every tail level of the slice). One staging span carries one region (§6), or one row band
+//! of it ([`Surface::region_chunks`]) when the region exceeds the span limit. Dims reach 8192 px; formats of 4, 8 and
+//! 16 bytes per element share the probed tables (1 and 2 byte tables are not generated yet).
 
 mod eq_gfx1030;
 
@@ -18,7 +20,7 @@ use eq_gfx1030::{GFX1030_EQ, ModeEq, STRUCK};
 /// One 64 KiB swizzle block.
 const BLOCK: u64 = 1 << 16;
 /// Largest width or height in pixels (spec 12 §2).
-const MAX_DIM: u32 = 4096;
+const MAX_DIM: u32 = 8192;
 /// Slice XOR is probed for 8 slice bits; larger arrays are refused rather than guessed.
 const MAX_SLICES: u32 = 256;
 /// Surfaces of this size or more are refused.
@@ -35,7 +37,7 @@ pub enum TileError {
     UnsupportedChip,
     /// `pbx` above 0xFF, or non-zero on a mode without XOR.
     InvalidXor,
-    /// Dims above 4096 px, more than 256 slices, more mips than the full chain, a surface of 4 GiB or more; also an
+    /// Dims above 8192 px, more than 256 slices, more mips than the full chain, a surface of 4 GiB or more; also an
     /// out-of-range mip / slice / coordinate or a buffer too small for the region or the copy extent.
     TooLarge,
     /// Zero width, height, slices or mips.
@@ -73,39 +75,79 @@ pub enum Format {
     Bc5Unorm,
     /// `VK_FORMAT_BC7_UNORM_BLOCK` (145): 4×4 px, 16 B.
     Bc7Unorm,
+    /// `VK_FORMAT_B8G8R8A8_UNORM` (44): 1×1 px, 4 B.
+    B8G8R8A8Unorm,
+    /// `VK_FORMAT_R16G16_SFLOAT` (83): 1×1 px, 4 B.
+    R16G16Sfloat,
+    /// `VK_FORMAT_R16G16B16A16_SFLOAT` (97): 1×1 px, 8 B.
+    R16G16B16A16Sfloat,
+    /// `VK_FORMAT_R32G32B32A32_SFLOAT` (109): 1×1 px, 16 B.
+    R32G32B32A32Sfloat,
+    /// `VK_FORMAT_BC2_UNORM_BLOCK` (135): 4×4 px, 16 B.
+    Bc2Unorm,
+    /// `VK_FORMAT_BC4_UNORM_BLOCK` (139): 4×4 px, 8 B.
+    Bc4Unorm,
+    /// `VK_FORMAT_BC6H_UFLOAT_BLOCK` (143): 4×4 px, 16 B.
+    Bc6HUfloat,
 }
 
 impl Format {
-    /// Every matrix format.
-    pub const ALL: [Self; 6] = [Self::R8G8B8A8Unorm, Self::D32Sfloat, Self::Bc1RgbaUnorm, Self::Bc3Unorm, Self::Bc5Unorm, Self::Bc7Unorm];
+    /// Every supported format. The swizzle equations depend only on the element size, so every format of 4, 8 or
+    /// 16 bytes per element shares the probed tables; 1 and 2 byte formats need tables not generated yet.
+    pub const ALL: [Self; 13] = [
+        Self::R8G8B8A8Unorm,
+        Self::D32Sfloat,
+        Self::Bc1RgbaUnorm,
+        Self::Bc3Unorm,
+        Self::Bc5Unorm,
+        Self::Bc7Unorm,
+        Self::B8G8R8A8Unorm,
+        Self::R16G16Sfloat,
+        Self::R16G16B16A16Sfloat,
+        Self::R32G32B32A32Sfloat,
+        Self::Bc2Unorm,
+        Self::Bc4Unorm,
+        Self::Bc6HUfloat,
+    ];
 
     /// From a raw `VkFormat` value.
     pub fn from_vk(raw: u32) -> Result<Self, TileError> {
-        Ok(match raw {
-            37 => Self::R8G8B8A8Unorm,
-            126 => Self::D32Sfloat,
-            133 => Self::Bc1RgbaUnorm,
-            137 => Self::Bc3Unorm,
-            141 => Self::Bc5Unorm,
-            145 => Self::Bc7Unorm,
-            _ => return Err(TileError::UnsupportedFormat),
-        })
+        Self::ALL.into_iter().find(|f| f.vk() == raw).ok_or(TileError::UnsupportedFormat)
+    }
+
+    /// The raw `VkFormat` value.
+    pub const fn vk(self) -> u32 {
+        match self {
+            Self::R8G8B8A8Unorm => 37,
+            Self::D32Sfloat => 126,
+            Self::Bc1RgbaUnorm => 133,
+            Self::Bc3Unorm => 137,
+            Self::Bc5Unorm => 141,
+            Self::Bc7Unorm => 145,
+            Self::B8G8R8A8Unorm => 44,
+            Self::R16G16Sfloat => 83,
+            Self::R16G16B16A16Sfloat => 97,
+            Self::R32G32B32A32Sfloat => 109,
+            Self::Bc2Unorm => 135,
+            Self::Bc4Unorm => 139,
+            Self::Bc6HUfloat => 143,
+        }
     }
 
     /// Bytes per element.
     pub const fn bpe(self) -> u32 {
         match self {
-            Self::R8G8B8A8Unorm | Self::D32Sfloat => 4,
-            Self::Bc1RgbaUnorm => 8,
-            Self::Bc3Unorm | Self::Bc5Unorm | Self::Bc7Unorm => 16,
+            Self::R8G8B8A8Unorm | Self::D32Sfloat | Self::B8G8R8A8Unorm | Self::R16G16Sfloat => 4,
+            Self::Bc1RgbaUnorm | Self::Bc4Unorm | Self::R16G16B16A16Sfloat => 8,
+            Self::Bc3Unorm | Self::Bc5Unorm | Self::Bc7Unorm | Self::Bc2Unorm | Self::Bc6HUfloat | Self::R32G32B32A32Sfloat => 16,
         }
     }
 
     /// Element edge in pixels (1, or 4 for BCn).
     pub const fn block_px(self) -> u32 {
         match self {
-            Self::R8G8B8A8Unorm | Self::D32Sfloat => 1,
-            _ => 4,
+            Self::Bc1RgbaUnorm | Self::Bc2Unorm | Self::Bc3Unorm | Self::Bc4Unorm | Self::Bc5Unorm | Self::Bc6HUfloat | Self::Bc7Unorm => 4,
+            _ => 1,
         }
     }
 }
@@ -170,9 +212,9 @@ pub struct Surface {
     pub mode: SwizzleMode,
     /// Texel format.
     pub format: Format,
-    /// Width in pixels, 1..=4096.
+    /// Width in pixels, 1..=8192.
     pub width_px: u32,
-    /// Height in pixels, 1..=4096.
+    /// Height in pixels, 1..=8192.
     pub height_px: u32,
     /// Array slices, 1..=256.
     pub slices: u32,
@@ -234,6 +276,21 @@ pub struct RegionSpan {
     pub size: u64,
     /// Offset of the addressed data inside the region (push word `base`); 0 for every region of this layout.
     pub region_rel_base: u32,
+}
+
+/// A row band of one region, small enough for one staging span ([`Surface::region_chunks`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegionChunk {
+    /// Byte offset in the surface.
+    pub offset: u64,
+    /// Byte length (what one staging span carries).
+    pub size: u64,
+    /// Offset of the chunk inside its region.
+    pub rel: u64,
+    /// First element row of the copy extent the chunk covers.
+    pub y0: u32,
+    /// Element rows of the copy extent in the chunk.
+    pub rows: u32,
 }
 
 /// Validated per-surface geometry.
@@ -524,8 +581,79 @@ impl Surface {
         Ok(w)
     }
 
-    /// `--plant-bad-swizzle` (spec 12 §10): corrupts push words of this surface deterministically. `R_X`: `pbx ^ 1`
-    /// (`xor_mask ^= 1 << 8`); S/D: swaps the equation rows of x bit 0 and y bit 0. Linear has no swizzle: unchanged.
+    /// Splits the region of (`mip`, `slice`) into contiguous row bands of at most `max_bytes` each, so a region larger
+    /// than one staging span (`StagingRing::max_span`, a quarter of the ring) is staged and detiled band by band.
+    /// 64 KiB modes cut between rows of 64 KiB blocks, linear between element rows; a region that fits is one chunk.
+    /// A tail region (the slice's 64 KiB tail block) is never cut: it is one chunk, or `TooLarge` when it exceeds
+    /// `max_bytes`. Bands holding no row of the copy extent are skipped. `TooLarge` when one block row (or one linear
+    /// row) exceeds `max_bytes`.
+    pub fn region_chunks(&self, mip: u32, slice: u32, max_bytes: u64) -> Result<Vec<RegionChunk>, TileError> {
+        let c = self.ctx()?;
+        let m = c.mip(mip, slice)?;
+        let span = c.span(m, slice);
+        let (_, ey) = self.copy_extent(mip);
+        if m.tail.is_some() && span.size > max_bytes {
+            return Err(TileError::TooLarge);
+        }
+        if m.tail.is_some() || span.size <= max_bytes {
+            return Ok(vec![RegionChunk { offset: span.offset, size: span.size, rel: 0, y0: 0, rows: ey }]);
+        }
+        // Bytes and element rows per unit (one block row, or one linear row).
+        let (unit, unit_rows) = if c.g.linear() {
+            (u64::from(m.pitch) << c.g.bpe_log2, 1u32)
+        } else {
+            (u64::from(m.pitch >> c.g.bw_log2) * BLOCK, 1u32 << c.g.bh_log2)
+        };
+        let per = max_bytes / unit;
+        if per == 0 {
+            return Err(TileError::TooLarge);
+        }
+        let units = span.size / unit;
+        let mut out = Vec::new();
+        let mut u = 0;
+        while u < units {
+            let n = per.min(units - u);
+            let y0 = u32::try_from(u).map_err(|_| TileError::TooLarge)? * unit_rows;
+            let y1 = (y0 + n as u32 * unit_rows).min(ey);
+            if y1 > y0 {
+                out.push(RegionChunk { offset: span.offset + u * unit, size: n * unit, rel: u * unit, y0, rows: y1 - y0 });
+            }
+            u += n;
+        }
+        Ok(out)
+    }
+
+    /// Push words detiling one [`RegionChunk`]: `src_bda` is the staging span holding the chunk's bytes, `dst_bda`
+    /// the W output of the **whole** level (the chunk's rows land at `y0 * dst_row_pitch`). Uses the §5 ABI as is:
+    /// the extent is the chunk's rows; in 64 KiB modes the `tail` word carries `y0` (the shader adds it to the source
+    /// coordinate only) and `src` is rebased by `-rel`, so every address stays inside the chunk; linear chunks start
+    /// at their own first row. A tail level is only ever one whole-tail chunk (`rel` 0, `y0` 0, every row): its
+    /// `tail` word keeps the packed tail coordinates; any other chunk of a tail level is `TooLarge`.
+    pub fn chunk_push_words(&self, mip: u32, slice: u32, chunk: &RegionChunk, src_bda: u64, dst_bda: u64, dst_row_pitch: u32) -> Result<[u32; 32], TileError> {
+        let linear = self.mode == SwizzleMode::Linear;
+        let tail = self.ctx()?.mip(mip, slice)?.tail.is_some();
+        let src = if linear { src_bda } else { src_bda.wrapping_sub(chunk.rel) };
+        let dst = dst_bda.checked_add(u64::from(chunk.y0) * u64::from(dst_row_pitch)).ok_or(TileError::TooLarge)?;
+        let mut w = self.push_words(mip, slice, src, dst, dst_row_pitch)?;
+        let ey = w[6] >> 16;
+        if chunk.rows == 0 || chunk.y0 + chunk.rows > ey || chunk.y0 > 0xFFFF {
+            return Err(TileError::TooLarge);
+        }
+        if tail {
+            // The whole tail block: the push words are the level's own, tail coordinates included.
+            return if chunk.rel == 0 && chunk.y0 == 0 && chunk.rows == ey { Ok(w) } else { Err(TileError::TooLarge) };
+        }
+        w[6] = (w[6] & 0xFFFF) | chunk.rows << 16;
+        if !linear {
+            w[7] = chunk.y0 << 16;
+        }
+        Ok(w)
+    }
+
+    /// `--plant-bad-swizzle` (spec 12 §10; feature `fault-injection`): corrupts push words of this surface
+    /// deterministically. `R_X`: `pbx ^ 1` (`xor_mask ^= 1 << 8`); S/D: swaps the equation rows of x bit 0 and y bit 0.
+    /// Linear has no swizzle: unchanged.
+    #[cfg(any(test, feature = "fault-injection"))]
     pub fn corrupt_push_words_for_plant(&self, words: &mut [u32; 32]) {
         match self.mode {
             SwizzleMode::Linear => {}
@@ -615,7 +743,8 @@ mod tests {
         assert_eq!(bad(|s| s.height_px = 0), Some(TileError::ZeroExtent));
         assert_eq!(bad(|s| s.slices = 0), Some(TileError::ZeroExtent));
         assert_eq!(bad(|s| s.mips = 0), Some(TileError::ZeroExtent));
-        assert_eq!(bad(|s| s.width_px = 4097), Some(TileError::TooLarge));
+        assert_eq!(bad(|s| s.width_px = 8193), Some(TileError::TooLarge));
+        assert_eq!(bad(|s| s.height_px = 8193), Some(TileError::TooLarge));
         assert_eq!(bad(|s| s.mips = 8), Some(TileError::TooLarge));
         assert_eq!(bad(|s| s.slices = 257), Some(TileError::TooLarge));
         assert_eq!(bad(|s| s.pbx = 1), Some(TileError::InvalidXor));
@@ -626,14 +755,13 @@ mod tests {
         assert_eq!(bad(|s| (s.width_px, s.height_px, s.slices, s.mips) = (4096, 4096, 256, 13)), Some(TileError::TooLarge));
         assert_eq!(Format::from_vk(38), Err(TileError::UnsupportedFormat));
         assert_eq!(SwizzleMode::from_addr(26), Err(TileError::UnsupportedMode));
-        assert!(Format::ALL.iter().all(|&f| Format::from_vk(match f {
-            Format::R8G8B8A8Unorm => 37,
-            Format::D32Sfloat => 126,
-            Format::Bc1RgbaUnorm => 133,
-            Format::Bc3Unorm => 137,
-            Format::Bc5Unorm => 141,
-            Format::Bc7Unorm => 145,
-        }) == Ok(f)));
+        assert!(Format::ALL.iter().all(|&f| Format::from_vk(f.vk()) == Ok(f)));
+        let vk: Vec<u32> = Format::ALL.iter().map(|f| f.vk()).collect();
+        assert_eq!(vk, [37, 126, 133, 137, 141, 145, 44, 83, 97, 109, 135, 139, 143]);
+        // 1 and 2 byte formats (R8, R16, R8G8) have no generated equations yet.
+        for raw in [9, 70, 16] {
+            assert_eq!(Format::from_vk(raw), Err(TileError::UnsupportedFormat));
+        }
         assert!(SwizzleMode::ALL.iter().all(|&m| SwizzleMode::from_addr(m.addr()) == Ok(m)));
         assert_eq!(ok.address(64 * 2, 0, 0, 0), Err(TileError::TooLarge));
         assert_eq!(ok.region_span(1, 0), Err(TileError::TooLarge));
@@ -845,6 +973,81 @@ mod tests {
         assert_eq!(s.push_words(0, 0, 0, 4, 4096), Err(TileError::TooLarge));
         assert_eq!(s.push_words(0, 0, 0, 0, 4096 + 8), Err(TileError::TooLarge));
         assert!(s.push_words(0, 0, 16, 32, 4096 + 16).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn layout_8192_and_wider_formats() -> Result<(), TileError> {
+        // 8K RGBA8 full chain (14 levels): mip 0 is 256 MiB; mip 7 (64²) is the first tail level.
+        let l = surf(SwizzleMode::Sw64KbRX, Format::B8G8R8A8Unorm, 8192, 8192, 1, 14, 0x5A).layout()?;
+        assert_eq!((l.first_mip_in_tail, l.mips[0].pitch, l.mips[0].height), (7, 8192, 8192));
+        assert_eq!(l.slice_size - l.mips[0].base, 256 << 20);
+        for (f, bpe) in [(Format::R16G16Sfloat, 4), (Format::R16G16B16A16Sfloat, 8), (Format::R32G32B32A32Sfloat, 16), (Format::Bc4Unorm, 8), (Format::Bc2Unorm, 16), (Format::Bc6HUfloat, 16)] {
+            assert_eq!(f.bpe(), bpe);
+            let s = surf(SwizzleMode::Sw64KbD, f, 8192, 4096, 2, 14, 0);
+            assert_eq!(s.copy_extent(0).0, 8192 / f.block_px());
+            assert!(s.layout().is_ok(), "{f:?}");
+        }
+        Ok(())
+    }
+
+    /// A region larger than a staging span splits into block-row (or row) bands whose push words address exactly
+    /// the chunk's bytes and write the level's rows `y0..y0 + rows`.
+    #[test]
+    fn region_chunks_cover_large_mips() -> Result<(), TileError> {
+        // 4096² RGBA8 S mip 0 is 64 MiB; a 128 MiB ring takes spans of at most 32 MiB.
+        let s = surf(SwizzleMode::Sw64KbS, Format::R8G8B8A8Unorm, 4096, 4096, 1, 13, 0);
+        let max = 32 << 20;
+        let chunks = s.region_chunks(0, 0, max)?;
+        assert_eq!(chunks.len(), 2);
+        assert_eq!((chunks[1].rel, chunks[1].y0, chunks[1].rows, chunks[1].size), (32 << 20, 2048, 2048, 32 << 20));
+        assert_eq!(s.region_chunks(0, 0, 1 << 20), Err(TileError::TooLarge), "one block row is 2 MiB");
+        assert_eq!(s.region_chunks(6, 0, 65536)?, [RegionChunk { offset: 0, size: 65536, rel: 0, y0: 0, rows: 64 }]);
+        let cases = [
+            (surf(SwizzleMode::Sw64KbS, Format::R8G8B8A8Unorm, 4096, 4096, 1, 13, 0), max),
+            (surf(SwizzleMode::Sw64KbRX, Format::Bc7Unorm, 1000, 1000, 3, 1, 0xFF), 4 * 65536),
+            (surf(SwizzleMode::Linear, Format::R16G16B16A16Sfloat, 300, 200, 1, 1, 0), 10_000),
+        ];
+        for (s, max) in cases {
+            let slice = s.slices - 1;
+            let c = s.ctx()?;
+            let span = s.region_span(0, slice)?;
+            let (ex, ey) = s.copy_extent(0);
+            let chunks = s.region_chunks(0, slice, max)?;
+            assert!(chunks.len() > 1 && chunks.iter().all(|k| k.size <= max));
+            assert_eq!(chunks.iter().map(|k| k.rows).sum::<u32>(), ey);
+            let pitch = ex * s.format.bpe();
+            for k in &chunks {
+                let (src, dst) = (1 << 40, 1 << 41);
+                let w = s.chunk_push_words(0, slice, k, src, dst, pitch)?;
+                assert_eq!((w[6] >> 16, u64::from(w[2]) | u64::from(w[3]) << 32), (k.rows, dst + u64::from(k.y0 * pitch)));
+                let from = u64::from(w[0]) | u64::from(w[1]) << 32;
+                for y in (0..k.rows).step_by(7).chain([k.rows - 1]) {
+                    for x in (0..ex).step_by(13).chain([ex - 1]) {
+                        let at = from.wrapping_add(shader_rel(&w, x, y));
+                        let want = addr(&c, x, k.y0 + y, slice, 0)? - span.offset - k.rel;
+                        assert!(at - src == want && want < k.size, "{:?} chunk {k:?} ({x},{y})", s.mode);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A mip tail is one whole 64 KiB chunk: never cut below `max_bytes`, and its push words keep the packed tail
+    /// coordinates (mip 6 sits at x 64 in the tail block).
+    #[test]
+    fn tail_chunks_keep_tail_coordinates() -> Result<(), TileError> {
+        let s = surf(SwizzleMode::Sw64KbS, Format::R8G8B8A8Unorm, 4096, 4096, 1, 13, 0);
+        assert_eq!(s.region_chunks(6, 0, 65535), Err(TileError::TooLarge), "a tail block larger than a span");
+        let chunks = s.region_chunks(6, 0, 1 << 20)?;
+        let pitch = s.copy_extent(6).0 * s.format.bpe();
+        let (src, dst) = (1 << 40, 1 << 41);
+        let whole = s.push_words(6, 0, src, dst, pitch)?;
+        assert_eq!(whole[7], 64, "tail_x 64, tail_y 0");
+        assert_eq!(s.chunk_push_words(6, 0, &chunks[0], src, dst, pitch)?, whole);
+        let band = RegionChunk { rows: chunks[0].rows - 1, ..chunks[0] };
+        assert_eq!(s.chunk_push_words(6, 0, &band, src, dst, pitch), Err(TileError::TooLarge), "a partial tail chunk");
         Ok(())
     }
 

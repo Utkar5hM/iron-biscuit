@@ -4,7 +4,8 @@
 //! 2. Irreducible flow: each multi-entry SCC (innermost first, recursive Tarjan) becomes one loop whose header holds an
 //!    `OpSwitch` on a uniform `u32 next`; entries in ascending offset order are the case ordinals (entry 0 = default)
 //!    and every edge into an entry stores its ordinal and branches to the dispatcher. No node splitting. Budget: ≤ 32
-//!    entries per SCC, total blocks ≤ 2 × input, no `s_barrier` in a dispatched SCC under `Paired64`.
+//!    entries per SCC, total blocks ≤ 2 × input, no `s_barrier` in a dispatched SCC under `Paired64`. Barriers may sit
+//!    in workgroup-uniform ifs and loops in every wave strategy ([`check_barriers`]).
 //! 3. Reducible recovery from the dominator tree in reverse postorder (Ramsey, "Beyond Relooper", ICFP 2022): loop
 //!    headers become loops, nodes with several forward in-edges become join points after their immediate dominator's
 //!    code (the if/else merge), other nodes are inlined at their single forward edge.
@@ -12,10 +13,11 @@
 //!    `u32` exit selector `brk` (Erosa–Hendren goto elimination): `continue`/`break` when the innermost loop is the
 //!    target, else `brk = label` + `break`, then `if brk == label` tests after each loop and `if brk == 0` guards.
 //! 5. Rebuild: fresh empty loop headers (`OpLoopMerge`), single continue blocks, fresh merge blocks per selection.
-//!    The output is then checked by [`crate::check::check`] (R1–R7) — never skipped.
+//!    The output is then checked by [`crate::check::check`] (R1–R7), never skipped.
 
 use crate::cfg::{self, DomTree};
 use crate::config::LiftError;
+use crate::ssa;
 use crate::ir::{BlockId, Builtin, Function, IntCmp, IrOp, Merge, Terminator, Ty, Value, Var, VarKind};
 use std::collections::{BTreeSet, HashMap};
 
@@ -29,11 +31,7 @@ pub fn structurize(func: &mut Function, paired: bool) -> Result<(), LiftError> {
     check_exits(func)?;
     let input = func.blocks.len();
     make_reducible(func, paired, input)?;
-    if paired {
-        check_paired_barriers(func)?;
-    } else {
-        check_uniform_barriers(func)?;
-    }
+    check_barriers(func, paired)?;
     let tree = Ramsey::new(func)?.tree();
     let mut tr = Translate { frames: Vec::new(), ids: HashMap::new(), used: false };
     let (stmts, _) = tr.seq(tree)?;
@@ -69,52 +67,106 @@ fn barrier_at(func: &Function, b: usize) -> Option<u32> {
     func.blocks[b].insts.iter().find(|i| i.op == IrOp::Barrier).map(|i| i.offset)
 }
 
-fn check_paired_barriers(func: &Function) -> Result<(), LiftError> {
+/// Implicit-derivative samples (`image_sample`, `_b` and their `_c` forms) need quad-uniform control flow: Vulkan
+/// leaves screen-space derivatives undefined when a quad's invocations diverge at the sample. The EXEC predicate is
+/// already hoisted off such a sample (spirv/image.rs); this refuses ([`LiftError::UnsupportedOp`]) any that still sits
+/// in a block a lane-varying branch controls (final SSA IR, after wave lowering). Divergence propagates to a fixed point:
+/// phis at the join of a divergent region and, for a region that loops back to its branch (temporal divergence), every
+/// value defined in it become lane-varying, and branches on them split further regions.
+pub fn check_derivatives(func: &Function) -> Result<(), LiftError> {
+    let sample = |b: usize| func.blocks[b].insts.iter().find(|i| i.op.is_implicit_sample());
+    let n = func.blocks.len();
+    if !(0..n).any(|b| sample(b).is_some()) {
+        return Ok(());
+    }
     let (succs, preds) = (func.succs(), func.preds());
-    let all: Vec<usize> = (0..func.blocks.len()).collect();
     let pdom = cfg::post_dominators(&succs, &preds, &exits(func));
-    let cyclic: BTreeSet<usize> = cfg::cyclic_sccs(&succs, &all, None).into_iter().flatten().collect();
-    for b in all {
-        if let Some(offset) = barrier_at(func, b) {
-            if cyclic.contains(&b) || !pdom.dominates(b, 0) {
-                return Err(LiftError::PairedBarrier { offset });
+    let mut forced = vec![false; func.values.len()];
+    let mut divergent = vec![false; n];
+    let mut split = vec![false; n];
+    loop {
+        let uni = ssa::uniformity_forced(func, &forced);
+        let mut changed = false;
+        for x in 0..n {
+            if split[x] || func.blocks[x].term.uses().is_none_or(|c| uni[c.index()]) {
+                continue;
+            }
+            (split[x], changed) = (true, true);
+            let mut region = vec![false; n];
+            mark_region(&succs, &pdom, x, &mut region);
+            for y in 0..n {
+                let join = !region[y] && preds[y].iter().any(|&p| p == x || region[p]);
+                for i in &func.blocks[y].insts {
+                    if (region[y] && region[x]) || (join && matches!(i.op, IrOp::Phi(_))) {
+                        if let Some(r) = i.result {
+                            forced[r.index()] = true;
+                        }
+                    }
+                }
+                divergent[y] |= region[y];
             }
         }
+        if !changed {
+            break;
+        }
     }
-    Ok(())
+    match (0..n).filter(|&b| divergent[b]).find_map(sample) {
+        Some(i) => Err(LiftError::UnsupportedOp { offset: i.offset, op: "implicit-LOD sample under divergent control flow" }),
+        None => Ok(()),
+    }
 }
 
 /// Workgroup-uniform values of register-form IR: derived only from constants, push and bank data and the workgroup id,
 /// never from a lane, the wave index, EXEC or a cross-lane result (to a fixed point over variables).
+///
+/// Wave-uniform branches (`s_cbranch_vccz`, `_execz`, `scc` from `v_readfirstlane`) may still split the waves of one
+/// workgroup, so a variable is also non-uniform when it is stored inside the region a non-uniform branch controls
+/// (between the branch and its immediate post-dominator, around back edges): a flag set on one side of such a branch
+/// or a loop counter bumped under it or in a loop it exits differs per wave even when every stored value is uniform.
 fn workgroup_uniform(func: &Function) -> Vec<bool> {
+    let (succs, preds) = (func.succs(), func.preds());
+    let pdom = cfg::post_dominators(&succs, &preds, &exits(func));
     let mut val = vec![true; func.values.len()];
     let mut var: Vec<bool> = func.vars.iter().map(|v| v.uniform).collect();
+    let mut divergent = vec![false; func.blocks.len()];
+    let mut split = vec![false; func.blocks.len()];
     loop {
         let mut changed = false;
-        for inst in func.blocks.iter().flat_map(|b| &b.insts) {
-            let args = inst.args.iter().all(|a| val[a.index()]);
-            let u = match &inst.op {
-                IrOp::StoreVar(v) => {
-                    if !args && var[v.index()] {
-                        var[v.index()] = false;
-                        changed = true;
+        for (x, block) in func.blocks.iter().enumerate() {
+            let cond = block.term.uses().is_some_and(|c| !val[c.index()]);
+            if cond && !split[x] {
+                split[x] = true;
+                mark_region(&succs, &pdom, x, &mut divergent);
+            }
+        }
+        for (b, block) in func.blocks.iter().enumerate() {
+            for inst in &block.insts {
+                let args = inst.args.iter().all(|a| val[a.index()]);
+                let u = match &inst.op {
+                    IrOp::StoreVar(v) => {
+                        if (!args || divergent[b]) && var[v.index()] {
+                            var[v.index()] = false;
+                            changed = true;
+                        }
+                        continue;
                     }
-                    continue;
+                    IrOp::LoadVar(v) => var[v.index()],
+                    IrOp::Builtin(b) => matches!(b, Builtin::WorkgroupId(_)),
+                    // A join merges whichever side each wave took (register form has none; refuse to guess).
+                    IrOp::Phi(_)
+                    | IrOp::Undef
+                    | IrOp::LaneActive
+                    | IrOp::SgBallot
+                    | IrOp::SgBroadcast
+                    | IrOp::SgBroadcastFirst
+                    | IrOp::SgShuffle => false,
+                    op if op.is_cross_lane() || op.is_predicated() => false,
+                    _ => args,
+                };
+                if let Some(r) = inst.result.filter(|r| val[r.index()] && !u) {
+                    val[r.index()] = false;
+                    changed = true;
                 }
-                IrOp::LoadVar(v) => var[v.index()],
-                IrOp::Builtin(b) => matches!(b, Builtin::WorkgroupId(_)),
-                IrOp::Undef
-                | IrOp::LaneActive
-                | IrOp::SgBallot
-                | IrOp::SgBroadcast
-                | IrOp::SgBroadcastFirst
-                | IrOp::SgShuffle => false,
-                op if op.is_cross_lane() || op.is_predicated() => false,
-                _ => args,
-            };
-            if let Some(r) = inst.result.filter(|r| val[r.index()] && !u) {
-                val[r.index()] = false;
-                changed = true;
             }
         }
         if !changed {
@@ -123,30 +175,89 @@ fn workgroup_uniform(func: &Function) -> Vec<bool> {
     }
 }
 
-/// `Native32`/`Native64`: every wave of a workgroup must reach each `s_barrier` equally often. A barrier must
-/// post-dominate the entry; inside a loop it must also post-dominate the loop header within the loop, and every branch
-/// in the loop that decides between another iteration and leaving (no reconvergence inside the loop) must be on a
-/// workgroup-uniform condition, recursively for nested loops.
-fn check_uniform_barriers(func: &Function) -> Result<(), LiftError> {
+/// Marks every block a branch at `x` controls: reachable from `x` before its immediate post-dominator (the first
+/// strict post-dominator on every path), including `x` itself when a back edge leads to it again.
+fn mark_region(succs: &[Vec<usize>], pdom: &DomTree, x: usize, divergent: &mut [bool]) {
+    let mut seen = vec![false; succs.len()];
+    let mut work: Vec<usize> = succs[x].clone();
+    while let Some(y) = work.pop() {
+        if seen[y] || (y != x && pdom.dominates(y, x)) {
+            continue;
+        }
+        seen[y] = true;
+        divergent[y] = true;
+        work.extend(succs[y].iter().copied());
+    }
+}
+
+/// Every wave of a workgroup must reach each `s_barrier` equally often (`Native32` / `Native64` and `Paired64`, whose
+/// twinned halves share one host invocation). A barrier may sit under a branch only if the branch is on a
+/// workgroup-uniform condition: every branch that reaches the barrier along forward edges and is not post-dominated by
+/// it must be uniform. Inside a loop the same holds within the loop body, and every exit decision without
+/// reconvergence inside the loop must be uniform, recursively for nested loops. `Paired64` failures are
+/// [`LiftError::PairedBarrier`] (it also keeps barriers out of dispatched irreducible regions).
+fn check_barriers(func: &Function, paired: bool) -> Result<(), LiftError> {
     let n = func.blocks.len();
     let (succs, preds) = (func.succs(), func.preds());
     let all: Vec<usize> = (0..n).collect();
     let pdom = cfg::post_dominators(&succs, &preds, &exits(func));
+    let dom = cfg::dominators(&succs, &preds);
     let wgu = workgroup_uniform(func);
     for b in 0..n {
         let Some(offset) = barrier_at(func, b) else { continue };
-        if !pdom.dominates(b, 0) || !uniform_trips(func, &succs, &wgu, &all, None, b) {
-            return Err(LiftError::DivergentBarrier { offset });
+        let reach = uniform_reach(func, &succs, &dom, &wgu, &all, None, b, |x| pdom.dominates(b, x));
+        if !reach || !uniform_trips(func, &succs, &dom, &wgu, &all, None, b) {
+            return Err(if paired { LiftError::PairedBarrier { offset } } else { LiftError::DivergentBarrier { offset } });
         }
     }
     Ok(())
 }
 
-/// True when every cyclic SCC of `nodes` (edges into `cut` ignored) containing `b` runs `b` once per iteration and
-/// iterates a workgroup-uniform number of times.
+/// True when every branch in `nodes` that reaches `b` along forward edges (not into `cut`, not to a dominator) is
+/// post-dominated by `b` (`pd`) or decided by a workgroup-uniform condition.
+#[allow(clippy::too_many_arguments)]
+fn uniform_reach(
+    func: &Function,
+    succs: &[Vec<usize>],
+    dom: &DomTree,
+    wgu: &[bool],
+    nodes: &[usize],
+    cut: Option<usize>,
+    b: usize,
+    pd: impl Fn(usize) -> bool,
+) -> bool {
+    let inside: BTreeSet<usize> = nodes.iter().copied().collect();
+    let mut rpred: HashMap<usize, Vec<usize>> = HashMap::new();
+    for &x in nodes {
+        for &s in &succs[x] {
+            if inside.contains(&s) && Some(s) != cut && !dom.dominates(s, x) {
+                rpred.entry(s).or_default().push(x);
+            }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut work = vec![b];
+    while let Some(y) = work.pop() {
+        for &x in rpred.get(&y).map_or(&[][..], |v| &v[..]) {
+            if seen.insert(x) {
+                work.push(x);
+            }
+        }
+    }
+    seen.into_iter().filter(|&x| x != b).all(|x| {
+        let mut targets = succs[x].clone();
+        targets.sort_unstable();
+        targets.dedup();
+        targets.len() < 2 || pd(x) || func.blocks[x].term.uses().is_some_and(|c| wgu[c.index()])
+    })
+}
+
+/// True when every cyclic SCC of `nodes` (edges into `cut` ignored) containing `b` runs `b` a workgroup-uniform number
+/// of times per iteration and iterates a workgroup-uniform number of times.
 fn uniform_trips(
     func: &Function,
     succs: &[Vec<usize>],
+    dom: &DomTree,
     wgu: &[bool],
     nodes: &[usize],
     cut: Option<usize>,
@@ -172,7 +283,7 @@ fn uniform_trips(
             }
         }
         let lpdom = cfg::post_dominators(&ls, &lp, &[sink]);
-        if !lpdom.dominates(b, h) {
+        if !uniform_reach(func, &ls, dom, wgu, &scc, Some(h), b, |x| lpdom.dominates(b, x)) {
             return false;
         }
         for &x in &scc {
@@ -184,7 +295,7 @@ fn uniform_trips(
                 return false;
             }
         }
-        if !uniform_trips(func, succs, wgu, &scc, Some(h), b) {
+        if !uniform_trips(func, succs, dom, wgu, &scc, Some(h), b) {
             return false;
         }
     }

@@ -19,7 +19,7 @@ pub enum PcSym {
 }
 
 impl Lowerer<'_> {
-    fn lane_id(&mut self) -> Value {
+    pub(super) fn lane_id(&mut self) -> Value {
         self.op(IrOp::Builtin(Builtin::GuestLaneId), &[], Ty::U32)
     }
 

@@ -5,11 +5,14 @@
 //! - `--mode render`: the P0–P5 frame loop (`render.rs`): lifted instgen, streamed sparse textures, detile → copy →
 //!   sample, RT_A == RT_B every frame; `--async-queue` moves detile + colour copies to the async queue.
 //! - `--mode bench`: detile GB/s (GPU, CPU) and the frame-loop statistics without validation (`bench.rs`).
+//! - `--mode alloc`: >4,096 slab-suballocated images, 2D / 3D / cube / MSAA specs and root push layouts under
+//!   validation (`alloc.rs`); not part of `all`.
 //!
 //! `--validate` re-runs the command under the Khronos validation layer with synchronization validation (implicit
 //! layers off) and counts `VUID-` / `SYNC-HAZARD` reports. Devices run strictly one after another.
 
 mod abi;
+mod alloc;
 mod bench;
 mod cli;
 mod ctx;
@@ -120,6 +123,9 @@ fn run_device(a: &Args, c: &Candidate, amd: Option<&Candidate>) -> Res<bool> {
             if r.pass() { "PASS" } else { "FAIL" }
         );
         ok &= r.pass() && (!a.plant_bad_swizzle || r.planted > 0);
+    }
+    if a.mode == Mode::Alloc {
+        ok &= alloc::run(&mut ctx)?;
     }
     if let (Some(obj), true) = (&obj, matches!(a.mode, Mode::Render | Mode::All)) {
         ok &= render::run(&mut ctx, a, obj, None)?;

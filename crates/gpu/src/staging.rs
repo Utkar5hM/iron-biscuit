@@ -22,8 +22,6 @@ const MIN_SPAN_ALIGN: u64 = 256;
 /// The mapped staging buffer.
 pub struct StagingBuffer {
     buf: BoundBuffer,
-    coherent: bool,
-    atom: u64,
 }
 
 impl StagingBuffer {
@@ -48,8 +46,7 @@ impl StagingBuffer {
             unsafe { buf.destroy(dev) };
             return Err(Error::Invalid("staging memory type is not host-visible"));
         }
-        let coherent = dev.memory.memory_types[ty as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT);
-        Ok(Self { buf, coherent, atom })
+        Ok(Self { buf })
     }
 
     /// The buffer (for `vkCmdCopyBufferToImage2` or barriers).
@@ -69,38 +66,40 @@ impl StagingBuffer {
 
     /// The memory is host-coherent (flushes are no-ops).
     pub fn coherent(&self) -> bool {
-        self.coherent
+        self.buf.coherent
     }
 
     /// `nonCoherentAtomSize`.
     pub fn non_coherent_atom_size(&self) -> u64 {
-        self.atom
+        self.buf.atom
     }
 
     /// Span offset alignment: max(256, `nonCoherentAtomSize`) (spec 12 §6).
     pub fn span_align(&self) -> u64 {
-        MIN_SPAN_ALIGN.max(self.atom)
+        MIN_SPAN_ALIGN.max(self.buf.atom)
     }
 
-    /// Copies `data` into the mapping at `offset`. The span must be reserved from the ring and not in flight (R1).
-    pub fn write_span(&self, offset: u64, data: &[u8]) -> Result<()> {
-        self.buf.write(offset, data)
+    /// Copies `data` into the mapping at `offset`.
+    ///
+    /// # Safety
+    /// The span is reserved from the ring and not in flight (R1): no pending GPU work reads it, and no other host
+    /// thread writes it during the call ([`BoundBuffer::write`]). The caller owns the span widened to
+    /// `nonCoherentAtomSize`: spans start at a multiple of [`StagingBuffer::span_align`], so the widened range of a
+    /// span never reaches into a neighbour.
+    pub unsafe fn write_span(&self, offset: u64, data: &[u8]) -> Result<()> {
+        // SAFETY: caller contract.
+        unsafe { self.buf.write(offset, data) }
     }
 
     /// Makes host writes to `[offset, offset + len)` available to the device: `vkFlushMappedMemoryRanges` over the
     /// range widened to `nonCoherentAtomSize`, or nothing on coherent memory.
-    pub fn flush_span(&self, dev: &Device, offset: u64, len: u64) -> Result<()> {
-        let end = offset.checked_add(len).filter(|e| *e <= self.buf.bytes).ok_or(Error::Invalid("flush outside the staging buffer"))?;
-        if self.coherent || len == 0 {
-            return Ok(());
-        }
-        // The size is a multiple of the atom (`new`), so the widened end stays inside the allocation.
-        let start = offset - offset % self.atom;
-        let end = end.next_multiple_of(self.atom).min(self.buf.bytes);
-        let range = [vk::MappedMemoryRange::default().memory(self.buf.memory).offset(start).size(end - start)];
-        // SAFETY: the memory is mapped for the buffer's lifetime; the range is atom-aligned and inside the allocation.
-        unsafe { dev.device.flush_mapped_memory_ranges(&range)? };
-        Ok(())
+    ///
+    /// # Safety
+    /// As [`BoundBuffer::flush`]: the caller owns the widened range (no pending GPU work writes any of it; a span at a
+    /// multiple of [`StagingBuffer::span_align`], reserved and written as in [`StagingBuffer::write_span`], does).
+    pub unsafe fn flush_span(&self, dev: &Device, offset: u64, len: u64) -> Result<()> {
+        // SAFETY: caller contract.
+        unsafe { self.buf.flush(dev, offset, len) }
     }
 
     /// Destroys the buffer and frees its memory.

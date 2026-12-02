@@ -6,10 +6,15 @@
 //! specific device (the iGPU shader oracle) pass its UUID.
 //!
 //! Validation layers are enabled from the environment (`VK_INSTANCE_LAYERS`), never by this code.
+//!
+//! Queues: up to three on the main family (work, binds, async stream), plus queue 0 of the first compute-only and
+//! the first transfer-only family when the device has them (`dedicated_compute`, `dedicated_transfer`, Slice 4.5).
+//! Those are for future D3D12 compute / copy queues; nothing in the runtime submits on them yet, and work on a
+//! different family needs queue-family ownership transfers for exclusive resources.
 
 use crate::caps::{BindFacts, BindingCaps, Facts, HeapCaps, MemCaps, ShaderCaps};
 use crate::ext;
-use crate::slice4::{self, Slice4Caps};
+use crate::image_caps::{self, ImageCaps};
 use ash::vk;
 use std::ffi::{CStr, c_char};
 use std::sync::Arc;
@@ -112,10 +117,14 @@ pub struct Device {
     pub binding: BindingCaps,
     /// Subgroup and fp32 float-control capabilities (Slice 3).
     pub shader: ShaderCaps,
-    /// Slice 4 capabilities: queue families, texture formats, sparse images, copy alignment.
-    pub slice4: Slice4Caps,
+    /// Image capabilities: queue families, texture formats, sparse images, copy alignment.
+    pub image_caps: ImageCaps,
     /// Queue 2 of `family`, free for async detile + copies (spec 12 §7), when the family has three or more queues.
     pub async_queue: Option<vk::Queue>,
+    /// (family, queue 0) of the first compute family without graphics, when the device has one.
+    pub dedicated_compute: Option<(u32, vk::Queue)>,
+    /// (family, queue 0) of the first transfer family without graphics or compute, when the device has one.
+    pub dedicated_transfer: Option<(u32, vk::Queue)>,
     /// `VK_EXT_external_memory_host` functions, when enabled.
     pub host_import: Option<ash::ext::external_memory_host::Device>,
     /// `VK_KHR_push_descriptor` functions, when enabled (`binding.max_push_descriptors` is `Some`).
@@ -143,7 +152,7 @@ fn qualify(inst: &ash::Instance, pd: vk::PhysicalDevice) -> Option<(u32, (u8, u6
         return None;
     }
     // SAFETY: as above.
-    let family = slice4::main_family(&unsafe { inst.get_physical_device_queue_family_properties(pd) })?;
+    let family = image_caps::main_family(&unsafe { inst.get_physical_device_queue_family_properties(pd) })?;
     // SAFETY: as above.
     let mem = unsafe { inst.get_physical_device_memory_properties(pd) };
     let vram = mem.memory_heaps_as_slice().iter().filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).map(|h| h.size).max().unwrap_or(0);
@@ -215,7 +224,7 @@ impl Device {
     }
 
     #[allow(clippy::type_complexity)]
-    fn open(inst: &ash::Instance, choice: Choice, api: u32) -> Result<(vk::PhysicalDevice, u32, ash::Device, vk::PhysicalDeviceProperties, MemCaps, BindingCaps, ShaderCaps, bool, u32, Slice4Caps)> {
+    fn open(inst: &ash::Instance, choice: Choice, api: u32) -> Result<(vk::PhysicalDevice, u32, ash::Device, vk::PhysicalDeviceProperties, MemCaps, BindingCaps, ShaderCaps, bool, u32, ImageCaps)> {
         // SAFETY: the instance is valid.
         let devices = unsafe { inst.enumerate_physical_devices()? };
         let mut best: Option<(vk::PhysicalDevice, u32, (u8, u64))> = None;
@@ -303,13 +312,15 @@ impl Device {
             enabled.push(ext::SHADER_FMA.as_ptr());
         }
         // Same `main_family` predicate as `qualify`, so `s4.main.family == family`.
-        let s4 = slice4::probe(inst, pd).ok_or(Error::NoDevice)?;
+        let s4 = image_caps::probe(inst, pd).ok_or(Error::NoDevice)?;
         // Sparse-resident texture images need `sparseResidencyImage2D` enabled (VUID-VkImageCreateInfo-flags-00987).
         let core = vk::PhysicalDeviceFeatures::default()
             .sparse_binding(true)
             .sparse_residency_buffer(true)
             .sparse_residency_aliased(aliased)
             .sparse_residency_image2_d(s4.sparse_residency_image2d)
+            .image_cube_array(s4.image_cube_array)
+            .shader_storage_image_multisample(s4.shader_storage_image_multisample)
             .shader_int64(int64)
             .texture_compression_bc(s4.texture_compression_bc);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
@@ -343,11 +354,18 @@ impl Device {
         if fma {
             feats = feats.push_next(&mut on_fma);
         }
-        // Queues of the main family only: 0 = work, 1 = binds, 2 = async stream (`slice4::main_queue_count`).
-        let count = slice4::main_queue_count(s4.main.count);
+        // Main family: 0 = work, 1 = binds, 2 = async stream (`image_caps::main_queue_count`). Dedicated compute and
+        // transfer families (never the main family: it has graphics): queue 0 each.
+        let count = image_caps::main_queue_count(s4.main.count);
         let prio = [1.0f32; 3];
-        let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio[..count as usize])];
-        let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&enabled).push_next(&mut feats);
+        let mut queues = [vk::DeviceQueueCreateInfo::default(); 3];
+        queues[0] = vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio[..count as usize]);
+        let mut nq = 1;
+        for role in [s4.compute, s4.transfer].into_iter().flatten().filter(|r| r.count > 0 && r.family != family) {
+            queues[nq] = vk::DeviceQueueCreateInfo::default().queue_family_index(role.family).queue_priorities(&prio[..1]);
+            nq += 1;
+        }
+        let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues[..nq]).enabled_extension_names(&enabled).push_next(&mut feats);
         // SAFETY: every create-info struct outlives the call; the device is destroyed in `Drop`.
         let device = unsafe { inst.create_device(pd, &info, None)? };
         match Self::caps(inst, pd, &device, &props, budget, import, aliased) {
@@ -471,14 +489,17 @@ impl Device {
         MemCaps::select(&facts).ok_or(Error::NoWindowType)
     }
 
-    fn assemble(entry: ash::Entry, instance: ash::Instance, parts: (vk::PhysicalDevice, u32, ash::Device, vk::PhysicalDeviceProperties, MemCaps, BindingCaps, ShaderCaps, bool, u32, Slice4Caps)) -> Self {
-        let (physical, family, device, props, caps, binding, shader, import, queue_count, slice4) = parts;
+    fn assemble(entry: ash::Entry, instance: ash::Instance, parts: (vk::PhysicalDevice, u32, ash::Device, vk::PhysicalDeviceProperties, MemCaps, BindingCaps, ShaderCaps, bool, u32, ImageCaps)) -> Self {
+        let (physical, family, device, props, caps, binding, shader, import, queue_count, image_caps) = parts;
         // SAFETY: queue 0 of `family` was requested at device creation.
         let queue = unsafe { device.get_device_queue(family, 0) };
         // SAFETY: queue 1 of `family` was requested when `queue_count` ≥ 2.
         let bind_queue = if queue_count > 1 { unsafe { device.get_device_queue(family, 1) } } else { queue };
         // SAFETY: queue 2 of `family` was requested when `queue_count` is 3.
         let async_queue = (queue_count > 2).then(|| unsafe { device.get_device_queue(family, 2) });
+        // SAFETY: queue 0 of each dedicated family was requested at device creation (same filter as `open`).
+        let dedicated = |r: Option<image_caps::QueueRole>| r.filter(|r| r.count > 0 && r.family != family).map(|r| (r.family, unsafe { device.get_device_queue(r.family, 0) }));
+        let (dedicated_compute, dedicated_transfer) = (dedicated(image_caps.compute), dedicated(image_caps.transfer));
         // SAFETY: `physical` came from `instance`.
         let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
         let mut driver_props = vk::PhysicalDeviceDriverProperties::default();
@@ -493,6 +514,28 @@ impl Device {
         // SAFETY: `device` was created from `instance`.
         let heap_fns = if binding.heap.is_some() { unsafe { ext::DescriptorHeapFns::load(&instance, &device) } } else { None };
         let owner = Arc::new(DeviceOwner { _entry: entry, instance: instance.clone(), device: device.clone() });
-        Self { owner, instance, physical, device, queue, bind_queue, separate_bind_queue: queue_count > 1, family, name, driver, memory, caps, binding, shader, slice4, async_queue, host_import, push_descriptor, heap_fns }
+        Self {
+            owner,
+            instance,
+            physical,
+            device,
+            queue,
+            bind_queue,
+            separate_bind_queue: queue_count > 1,
+            family,
+            name,
+            driver,
+            memory,
+            caps,
+            binding,
+            shader,
+            image_caps,
+            async_queue,
+            dedicated_compute,
+            dedicated_transfer,
+            host_import,
+            push_descriptor,
+            heap_fns,
+        }
     }
 }

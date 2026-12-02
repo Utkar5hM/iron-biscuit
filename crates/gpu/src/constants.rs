@@ -13,6 +13,11 @@
 //! - `PushUbo`: push-descriptor UBO at binding `b` of the push set; the 16 B-aligned base is already a legal offset.
 //! - `Bda`: 8 B device address in push constants at `CONSTANT_PUSH_OFFSET + b * BDA_PUSH_STRIDE`, read as
 //!   `PhysicalStorageBuffer`.
+//!
+//! Root layouts (Slice 4.5, audit P1-12): a D3D12 root signature carries several table offsets, root CBVs and up to
+//! 64 DWORDs of root constants, more than the 16 B image/sampler prefix. [`ConstantBinder::set_bank_base`] moves the
+//! banks above a larger root region (`CONSTANT_PUSH_OFFSET` stays the default), and [`ConstantBinder::push_raw`]
+//! writes arbitrary root words below the banks on the binder's push mechanism (push data or push constants).
 
 use crate::caps::{BindingCaps, ConstantPath, HEAP_PUSH_BYTES};
 use crate::device::{Device, DeviceOwner, Error, Result};
@@ -34,9 +39,9 @@ pub const HEAP_PUSH_STRIDE: u32 = 16;
 pub const BDA_PUSH_STRIDE: u32 = 8;
 const _: () = assert!(IMAGE_PUSH_OFFSET + IMAGE_PUSH_BYTES <= CONSTANT_PUSH_OFFSET && CONSTANT_PUSH_OFFSET % 8 == 0);
 
-/// Banks of `stride` bytes that fit `budget` bytes of push space above the image/sampler region.
-fn push_banks(budget: u64, stride: u32) -> u32 {
-    u32::try_from(budget.saturating_sub(u64::from(CONSTANT_PUSH_OFFSET)) / u64::from(stride)).unwrap_or(u32::MAX)
+/// Banks of `stride` bytes that fit `budget` bytes of push space above `base`.
+fn push_banks(budget: u64, base: u32, stride: u32) -> u32 {
+    u32::try_from(budget.saturating_sub(u64::from(base)) / u64::from(stride)).unwrap_or(u32::MAX)
 }
 
 /// Where a constant buffer lives: `offset` bytes into `buffer` (normally the sparse window, created with
@@ -76,6 +81,8 @@ pub struct ConstantBinder {
     min_ubo_align: u64,
     max_ubo_range: u64,
     banks: u32,
+    bank_base: u32,
+    push_budget: u64,
     heap: Option<ext::DescriptorHeapFns>,
     push: Option<ash::khr::push_descriptor::Device>,
 }
@@ -84,9 +91,9 @@ impl ConstantBinder {
     /// True when `path` can run on a device with `caps` (the locked order picks the first supported one).
     pub fn supports(caps: &BindingCaps, path: ConstantPath) -> bool {
         match path {
-            ConstantPath::HeapPushAddress => caps.heap.is_some_and(|h| push_banks(h.max_push_data, HEAP_PUSH_STRIDE) > 0),
+            ConstantPath::HeapPushAddress => caps.heap.is_some_and(|h| push_banks(h.max_push_data, CONSTANT_PUSH_OFFSET, HEAP_PUSH_STRIDE) > 0),
             ConstantPath::PushUbo => caps.max_push_descriptors.is_some_and(|n| n > 0) && caps.min_ubo_align <= CBV_ALIGN,
-            ConstantPath::Bda => push_banks(u64::from(caps.max_push_constants), BDA_PUSH_STRIDE) > 0,
+            ConstantPath::Bda => push_banks(u64::from(caps.max_push_constants), CONSTANT_PUSH_OFFSET, BDA_PUSH_STRIDE) > 0,
         }
     }
 
@@ -102,13 +109,103 @@ impl ConstantBinder {
             ConstantPath::PushUbo => (None, Some(dev.push_descriptor.clone().ok_or(Error::Invalid("push descriptors not enabled"))?)),
             ConstantPath::Bda => (None, None),
         };
-        let banks = match path {
-            ConstantPath::HeapPushAddress => caps.heap.map_or(0, |h| push_banks(h.max_push_data, HEAP_PUSH_STRIDE)),
-            ConstantPath::PushUbo => caps.max_push_descriptors.unwrap_or(0),
-            ConstantPath::Bda => push_banks(u64::from(caps.max_push_constants), BDA_PUSH_STRIDE),
+        let push_budget = match path {
+            ConstantPath::HeapPushAddress => caps.heap.map_or(0, |h| h.max_push_data),
+            _ => u64::from(caps.max_push_constants),
         };
         let max_ubo_range = u64::from(caps.max_ubo_range);
-        Ok(Self { _owner: dev.owner.clone(), path, device: dev.device.clone(), min_ubo_align: caps.min_ubo_align, max_ubo_range, banks, heap, push })
+        let mut this = Self {
+            _owner: dev.owner.clone(),
+            path,
+            device: dev.device.clone(),
+            min_ubo_align: caps.min_ubo_align,
+            max_ubo_range,
+            banks: 0,
+            bank_base: CONSTANT_PUSH_OFFSET,
+            push_budget,
+            heap,
+            push,
+        };
+        this.banks = this.banks_at(CONSTANT_PUSH_OFFSET, caps);
+        Ok(this)
+    }
+
+    /// Banks addressable with the banks starting at push byte `base`.
+    fn banks_at(&self, base: u32, caps: &BindingCaps) -> u32 {
+        match self.path {
+            ConstantPath::HeapPushAddress => push_banks(self.push_budget, base, HEAP_PUSH_STRIDE),
+            ConstantPath::PushUbo => caps.max_push_descriptors.unwrap_or(0),
+            ConstantPath::Bda => push_banks(self.push_budget, base, BDA_PUSH_STRIDE),
+        }
+    }
+
+    /// Moves the constant banks to start at push byte `base` (a multiple of 8, at least [`CONSTANT_PUSH_OFFSET`]), so
+    /// `[0, base)` is free for root words written with [`ConstantBinder::push_raw`]. `Invalid` when no bank would fit.
+    /// The push-UBO path keeps its banks in the push set (only the root region grows). The translator must use the
+    /// same base.
+    pub fn set_bank_base(&mut self, dev: &Device, base: u32) -> Result<()> {
+        if base < CONSTANT_PUSH_OFFSET || base % 8 != 0 {
+            return Err(Error::Invalid("bank base below the image/sampler region or not 8-byte aligned"));
+        }
+        if u64::from(base) > self.push_budget {
+            return Err(Error::Invalid("bank base beyond the push budget"));
+        }
+        let banks = self.banks_at(base, &dev.binding);
+        if banks == 0 {
+            return Err(Error::Invalid("no constant bank fits above the bank base"));
+        }
+        (self.bank_base, self.banks) = (base, banks);
+        Ok(())
+    }
+
+    /// Push byte where bank 0 starts (heap and BDA paths).
+    pub fn bank_base(&self) -> u32 {
+        self.bank_base
+    }
+
+    /// Push bytes available on this path (`maxPushDataSize` or `maxPushConstantsSize`).
+    pub fn push_budget(&self) -> u64 {
+        self.push_budget
+    }
+
+    /// Writes `data` (root constants, table offsets, root descriptor addresses, ...) at push byte `offset`, on the
+    /// path's push mechanism: `vkCmdPushDataEXT` (heap) or `vkCmdPushConstants` (push-UBO, BDA). `offset` and the
+    /// length are multiples of 4, the range is non-empty, inside the push budget and never overlaps the banks.
+    ///
+    /// # Safety
+    /// `cb` is recording; on the push-constant paths `target.layout` matches the bound pipeline and its push range
+    /// for `target.stages` covers `[offset, offset + data.len())`.
+    pub unsafe fn push_raw(&self, cb: vk::CommandBuffer, offset: u32, data: &[u8], target: &PushTarget) -> Result<()> {
+        let len = u32::try_from(data.len()).map_err(|_| Error::Invalid("push range too long"))?;
+        let end = offset.checked_add(len).ok_or(Error::Invalid("push range overflows"))?;
+        if len == 0 || offset % 4 != 0 || len % 4 != 0 || u64::from(end) > self.push_budget {
+            return Err(Error::Invalid("push range empty, not 4-byte aligned, or beyond the push budget"));
+        }
+        let bank_end = match self.path {
+            ConstantPath::HeapPushAddress => self.bank_base.saturating_add(self.banks.saturating_mul(HEAP_PUSH_STRIDE)),
+            ConstantPath::Bda => self.bank_base.saturating_add(self.banks.saturating_mul(BDA_PUSH_STRIDE)),
+            // Push-UBO banks live in the push set: the whole push range is free for root words.
+            ConstantPath::PushUbo => 0,
+        };
+        if bank_end > 0 && offset < bank_end && end > self.bank_base {
+            return Err(Error::Invalid("push range overlaps the constant banks"));
+        }
+        match self.heap {
+            Some(fns) => {
+                let info = ext::PushDataInfo {
+                    s_type: ext::STRUCTURE_TYPE_PUSH_DATA_INFO,
+                    p_next: std::ptr::null(),
+                    offset,
+                    data: ext::HostAddressRangeConst { address: data.as_ptr().cast::<c_void>(), size: data.len() },
+                };
+                // SAFETY: recording command buffer (caller); `info` and `data` outlive the call; offset and size are
+                // multiples of 4 inside maxPushDataSize (checked above).
+                unsafe { (fns.cmd_push_data)(cb, &info) };
+            }
+            // SAFETY: caller contract; the range is 4-aligned inside maxPushConstantsSize (checked above).
+            None => unsafe { self.device.cmd_push_constants(cb, target.layout, target.stages, offset, data) },
+        }
+        Ok(())
     }
 
     /// The path in use.
@@ -153,7 +250,7 @@ impl ConstantBinder {
                 let info = ext::PushDataInfo {
                     s_type: ext::STRUCTURE_TYPE_PUSH_DATA_INFO,
                     p_next: std::ptr::null(),
-                    offset: CONSTANT_PUSH_OFFSET + bank * HEAP_PUSH_STRIDE,
+                    offset: self.bank_base + bank * HEAP_PUSH_STRIDE,
                     data: ext::HostAddressRangeConst { address: data.as_ptr().cast::<c_void>(), size: HEAP_PUSH_BYTES as usize },
                 };
                 // SAFETY: recording command buffer (caller); `info` and `data` outlive the call; offset + 12 is within
@@ -168,7 +265,7 @@ impl ConstantBinder {
                 unsafe { push.cmd_push_descriptor_set(cb, target.bind_point, target.layout, target.set, &write) };
             }
             (ConstantPath::Bda, _, _) => {
-                let offset = CONSTANT_PUSH_OFFSET + bank * BDA_PUSH_STRIDE;
+                let offset = self.bank_base + bank * BDA_PUSH_STRIDE;
                 // SAFETY: caller contract; offset + 8 <= maxPushConstantsSize (bank < banks), above the image region.
                 unsafe { self.device.cmd_push_constants(cb, target.layout, target.stages, offset, &addr.to_ne_bytes()) };
             }

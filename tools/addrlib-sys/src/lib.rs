@@ -15,10 +15,16 @@ pub const ADDRLIB_COMMIT: &str = match option_env!("BISCUIT_ADDRLIB_COMMIT") {
 
 /// `ADDR_FMT_BC1`..`ADDR_FMT_BC7` (addrtypes.h).
 pub const ADDR_FMT_BC1: u32 = 0x31;
+/// `ADDR_FMT_BC2`.
+pub const ADDR_FMT_BC2: u32 = 0x32;
 /// `ADDR_FMT_BC3`.
 pub const ADDR_FMT_BC3: u32 = 0x33;
+/// `ADDR_FMT_BC4`.
+pub const ADDR_FMT_BC4: u32 = 0x34;
 /// `ADDR_FMT_BC5`.
 pub const ADDR_FMT_BC5: u32 = 0x35;
+/// `ADDR_FMT_BC6`.
+pub const ADDR_FMT_BC6: u32 = 0x36;
 /// `ADDR_FMT_BC7`.
 pub const ADDR_FMT_BC7: u32 = 0x37;
 

@@ -12,3 +12,8 @@ biscuit-mem = { path = "../mem" }
 
 [lints]
 workspace = true
+
+[features]
+# Planted-fault hooks for gate harnesses (spec 12 section 10): `StagingRing::retire_forged`,
+# `Streamer::plant_staging_reuse`, `Surface::corrupt_push_words_for_plant`. Never enabled by the runtime.
+fault-injection = []
