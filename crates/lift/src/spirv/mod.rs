@@ -5,6 +5,7 @@
 //! conditional branch) so inactive lanes never touch memory; the IR block's own merge instruction stays on its last
 //! piece. Constant-bank, storage-buffer and LDS accesses address dwords; LDS uses relaxed `Workgroup`-scope atomics.
 
+mod gfx;
 mod image;
 pub mod module;
 
@@ -36,11 +37,14 @@ struct Globals {
     push: Option<(u32, Vec<(u32, u32)>)>,
     banks: HashMap<u32, u32>,
     buffers: Vec<u32>,
-    images: Vec<(u32, u32)>,
-    samplers: Vec<(u32, u32)>,
+    /// Variable, image type and whether the binding is a bindless array.
+    images: Vec<(u32, u32, bool)>,
+    /// Variable, sampler type and whether the binding is a bindless array.
+    samplers: Vec<(u32, u32, bool)>,
     lds: Option<u32>,
     code: Option<u32>,
     builtins: HashMap<u32, (u32, u32)>,
+    io: gfx::StageVars,
 }
 
 struct Emitter<'a> {
@@ -73,6 +77,7 @@ impl Emitter<'_> {
             Ty::U64 | Ty::I64 | Ty::Mask64 => self.m.uint(64),
             Ty::F32 => self.m.float(32),
             Ty::F64 => self.m.float(64),
+            Ty::F16 => self.m.float(16),
             Ty::Vec2(s) | Ty::Vec3(s) | Ty::Vec4(s) => {
                 let e = self.ty(s.ty());
                 self.m.vec(e, t.components())
@@ -123,20 +128,27 @@ impl Emitter<'_> {
     }
 
     fn builtin(&mut self, b: u32, t: Ty) -> u32 {
-        if let Some(&(var, ty)) = self.g.builtins.get(&b) {
-            return self.emit(op::LOAD, ty, &[var]);
+        let (var, ty) = self.builtin_var(b, t);
+        self.emit(op::LOAD, ty, &[var])
+    }
+
+    /// The input variable decorated `BuiltIn b` and its type, declared on first use.
+    fn builtin_var(&mut self, b: u32, t: Ty) -> (u32, u32) {
+        if let Some(&v) = self.g.builtins.get(&b) {
+            return v;
         }
         let ty = self.ty(t);
         let var = self.m.global(ty, class::INPUT);
         self.m.decorate(var, deco::BUILTIN, &[b]);
-        if self.cfg.stage == Stage::Fragment {
+        // Integer fragment inputs must be `Flat`; float and boolean builtins take no interpolation decoration.
+        if self.cfg.stage == Stage::Fragment && matches!(t, Ty::U32 | Ty::I32) {
             self.m.decorate(var, deco::FLAT, &[]);
         }
         if matches!(b, 40 | 41) {
             self.m.caps.insert(cap::GROUP_NON_UNIFORM);
         }
         self.g.builtins.insert(b, (var, ty));
-        self.emit(op::LOAD, ty, &[var])
+        (var, ty)
     }
 
     fn push_member(&mut self, offset: u32) -> Result<(u32, u32), LiftError> {
@@ -211,6 +223,7 @@ impl Emitter<'_> {
                 ImageDim::D2 => (1, 0, 0),
                 ImageDim::D3 => (2, 0, 0),
                 ImageDim::Cube => (3, 0, 0),
+                ImageDim::CubeArray => (3, 1, 0),
                 ImageDim::D1Array => (0, 1, 0),
                 ImageDim::D2Array => (1, 1, 0),
                 ImageDim::D2Ms => (1, 0, 1),
@@ -234,26 +247,34 @@ impl Emitter<'_> {
                 self.m.caps.insert(cap::STORAGE_IMAGE_READ_WITHOUT_FORMAT);
                 self.m.caps.insert(cap::STORAGE_IMAGE_WRITE_WITHOUT_FORMAT);
             }
+            if b.dim == ImageDim::CubeArray {
+                self.m.caps.insert(cap::SAMPLED_CUBE_ARRAY);
+            }
             let ity = self.m.ty(op::TYPE_IMAGE, &[sampled_ty, dim, 0, arrayed, ms, sampled, format]);
-            let var = self.m.global(ity, class::UNIFORM_CONSTANT);
+            let table = b.stride != 0;
+            let var = self.table_var(ity, table, b.count, sampled == 2);
             self.m.decorate(var, deco::DESCRIPTOR_SET, &[0]);
             self.m.decorate(var, deco::BINDING, &[b.binding]);
-            self.g.images.push((var, ity));
+            self.g.images.push((var, ity, table));
         }
         for s in &res.samplers {
             let sty = self.m.ty(op::TYPE_SAMPLER, &[]);
-            let var = self.m.global(sty, class::UNIFORM_CONSTANT);
+            let table = s.stride != 0;
+            let var = self.table_var(sty, table, s.count, false);
             self.m.decorate(var, deco::DESCRIPTOR_SET, &[0]);
             self.m.decorate(var, deco::BINDING, &[s.binding]);
-            self.g.samplers.push((var, sty));
+            self.g.samplers.push((var, sty, table));
         }
+        self.setup_io()?;
         let uses_lds = self
             .func
             .blocks
             .iter()
             .flat_map(|b| &b.insts)
             .any(|i| matches!(i.op, IrOp::LdsLoad | IrOp::LdsStore | IrOp::LdsAtomic(_)));
-        if uses_lds {
+        if uses_lds && self.cfg.stage == Stage::TessControl {
+            self.g.lds = Some(self.patch_lds_var());
+        } else if uses_lds {
             let u = self.m.uint(32);
             // One spare dword absorbs out-of-range accesses (RDNA2 ISA section 3.6.1: writes dropped, reads return 0).
             let len = self.m.const_u32(self.lds_dwords() + 1);
@@ -283,12 +304,22 @@ impl Emitter<'_> {
         if self.is_true(pred) {
             return f(self);
         }
+        let p = self.id(pred);
+        self.branch_on(p, rty, f)
+    }
+
+    /// [`Self::predicated`] on an emitted condition id: one local selection, using the block's next reserved piece.
+    fn branch_on(
+        &mut self,
+        p: u32,
+        rty: Option<u32>,
+        f: impl FnOnce(&mut Self) -> Result<Option<u32>, LiftError>,
+    ) -> Result<Option<u32>, LiftError> {
         let (t, m) = match self.pieces[self.current].get(self.piece_cursor) {
             Some(&p) => p,
             None => (self.m.id(), self.m.id()),
         };
         self.piece_cursor += 1;
-        let p = self.id(pred);
         let from = self.cur_label;
         inst(&mut self.body, op::SELECTION_MERGE, &[m, 0]);
         inst(&mut self.body, op::BRANCH_CONDITIONAL, &[p, t, m]);
@@ -576,7 +607,8 @@ impl Emitter<'_> {
             }
             IrOp::Saturate => {
                 let t = rty_ir.unwrap_or(Ty::F32);
-                let (z, o) = (self.cnst(t, 0), self.cnst(t, u64::from(1.0f32.to_bits())));
+                let one = if t == Ty::F16 { 0x3C00 } else { u64::from(1.0f32.to_bits()) };
+                let (z, o) = (self.cnst(t, 0), self.cnst(t, one));
                 Some(self.ext(rty, glsl::N_CLAMP, &[a[0], z, o]))
             }
             IrOp::DenormFlushF32 => Some(self.flush(a[0])),
@@ -606,7 +638,13 @@ impl Emitter<'_> {
                     Builtin::SubgroupInvocationId => (41, None),
                     Builtin::SubgroupId => (40, None),
                     Builtin::WorkgroupId(axis) => (26, Some(u32::from(*axis))),
-                    _ => return Err(unsupported(i)),
+                    other => {
+                        let v = self.entry_builtin(i, *other, rty)?;
+                        if let Some(r) = i.result {
+                            self.bind(r, v, rty);
+                        }
+                        return Ok(());
+                    }
                 };
                 if let Some(c) = comp {
                     let v = self.builtin(code, Ty::Vec3(Scalar::U32));
@@ -697,6 +735,26 @@ impl Emitter<'_> {
                     })
                 })?
             }
+            IrOp::LdsLoad | IrOp::LdsStore if self.cfg.stage == Stage::TessControl => {
+                let var = self.g.lds.ok_or(LiftError::ResourceUnresolved { offset: i.offset })?;
+                let pred = *i.args.last().ok_or_else(|| unsupported(i))?;
+                let store = i.op == IrOp::LdsStore;
+                self.predicated(pred, i.result.map(|_| rty), |e| {
+                    let p = e.patch_lds_ptr(var, a[0]);
+                    if store {
+                        inst(&mut e.body, op::STORE, &[p, a[1]]);
+                        return Ok(None);
+                    }
+                    let u = e.m.uint(32);
+                    Ok(Some(e.emit(op::LOAD, u, &[p])))
+                })?
+            }
+            IrOp::Export(x) => {
+                self.export(i, *x, &a)?;
+                None
+            }
+            IrOp::Attr { attr, chan, .. } => Some(self.attr(i, *attr, *chan)?),
+            IrOp::Deriv(k) => Some(self.deriv(*k, rty, a[0])),
             IrOp::LdsLoad | IrOp::LdsStore | IrOp::LdsAtomic(_) => {
                 let var = self.g.lds.ok_or(LiftError::ResourceUnresolved { offset: i.offset })?;
                 let pred = *i.args.last().ok_or_else(|| unsupported(i))?;
@@ -842,6 +900,7 @@ pub fn emit(
             lds: None,
             code: None,
             builtins: HashMap::new(),
+            io: gfx::StageVars::default(),
         },
         ids: vec![0; func.values.len()],
         labels: Vec::new(),
@@ -873,7 +932,9 @@ pub fn emit(
     e.exit = e.labels.clone();
     for (bi, b) in func.blocks.iter().enumerate() {
         for i in &b.insts {
-            if i.op.is_predicated() && !i.op.is_implicit_sample() && i.args.last().is_some_and(|p| !e.is_true(*p)) {
+            // An export branches only to demote (valid mask); its stores are not predicated.
+            let branches = !matches!(i.op, IrOp::Export(x) if !x.vm) && !i.op.is_implicit_sample();
+            if i.op.is_predicated() && branches && i.args.last().is_some_and(|p| !e.is_true(*p)) {
                 let (t, mm) = (e.m.id(), e.m.id());
                 e.pieces[bi].push((t, mm));
                 e.exit[bi] = mm;
@@ -950,6 +1011,14 @@ pub fn emit(
     if float.signed_zero_inf_nan_preserve {
         m.caps.insert(cap::SIGNED_ZERO_INF_NAN_PRESERVE);
         m.modes.push(vec![4461, 32]);
+    }
+    if float.denorm_preserve16 {
+        m.caps.insert(cap::DENORM_PRESERVE);
+        m.modes.push(vec![module::mode::DENORM_PRESERVE, 16]);
+    }
+    if float.signed_zero_inf_nan_preserve16 {
+        m.caps.insert(cap::SIGNED_ZERO_INF_NAN_PRESERVE);
+        m.modes.push(vec![module::mode::SIGNED_ZERO_INF_NAN_PRESERVE, 16]);
     }
     // Subgroup ops after control flow (structured branches or EXEC-predicated memory splits) are only defined to see
     // the whole subgroup when the module declares subgroup-uniform control flow (SPV_KHR_subgroup_uniform_control_flow).

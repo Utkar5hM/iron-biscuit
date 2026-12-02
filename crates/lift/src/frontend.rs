@@ -7,7 +7,7 @@
 //! [`IrOp::LaneActive`]. Semantics are keyed by the llvm-mc mnemonic of the typed opcode, so the lowering does not
 //! depend on table order; an opcode without a lowering is [`LiftError::UnsupportedOp`].
 
-use crate::config::{LiftConfig, LiftError, SgprSource};
+use crate::config::{LiftConfig, LiftError, SgprSource, Stage, VgprSource};
 use crate::ir::{Builtin, Function, IrOp, Terminator, Ty, Var, VarKind};
 use crate::lower::Lowerer;
 use biscuit_isa::{ControlFlow, Decoder, Gfx1030, Inst, MaskWidth, Opcode, SoppOp};
@@ -211,7 +211,43 @@ fn init_state(func: &mut Function, regs: &mut Regs, cfg: &LiftConfig, mask: Ty) 
             func.at(Function::ENTRY).store(var, v);
         }
     }
+    for b in &cfg.abi.vgprs {
+        let v = entry_vgpr(func, cfg, b.source)?;
+        let var = regs.vgpr(func, b.vgpr);
+        func.at(Function::ENTRY).store(var, v);
+    }
     Ok(())
+}
+
+/// Initial value of a declared graphics entry VGPR (spec 15 §3); a source outside its stage is refused.
+fn entry_vgpr(func: &mut Function, cfg: &LiftConfig, source: VgprSource) -> Result<crate::ir::Value, LiftError> {
+    let bad = LiftError::UnsupportedOp { offset: 0, op: "entry VGPR source outside its stage" };
+    let pixel = cfg.stage == Stage::Fragment;
+    let mut b = func.at(Function::ENTRY);
+    let (builtin, ok) = match source {
+        VgprSource::Const(c) => return Ok(b.u32(c)),
+        VgprSource::VertexIndex => (Builtin::VertexIndex, cfg.stage == Stage::Vertex),
+        VgprSource::InstanceIndex => (Builtin::InstanceIndex, cfg.stage == Stage::Vertex),
+        VgprSource::InvocationId => (Builtin::InvocationId, cfg.stage == Stage::TessControl),
+        VgprSource::PrimitiveId => (Builtin::PrimitiveId, pixel),
+        VgprSource::SampleId => {
+            if pixel && !cfg.target.sample_rate_shading {
+                return Err(LiftError::MissingCap { offset: 0, cap: "sampleRateShading" });
+            }
+            (Builtin::SampleId, pixel)
+        }
+        VgprSource::FrontFace => (Builtin::FrontFace, pixel),
+        VgprSource::FragCoord { axis } => (Builtin::FragCoord(axis), pixel && axis < 4),
+        VgprSource::Bary { mode, axis } => (Builtin::Bary(mode, axis), pixel && axis < 2),
+    };
+    if !ok {
+        return Err(bad);
+    }
+    if let Builtin::FragCoord(_) = builtin {
+        let f = b.op(IrOp::Builtin(builtin), &[], Ty::F32);
+        return Ok(b.op(IrOp::Bitcast, &[f], Ty::U32));
+    }
+    Ok(b.op(IrOp::Builtin(builtin), &[], Ty::U32))
 }
 
 /// Lowers one non-branch instruction.
@@ -238,5 +274,8 @@ fn lower_inst(lw: &mut Lowerer<'_>, inst: &Inst) -> Result<(), LiftError> {
         Opcode::Buf(_) => lw.buffer(inst, m).ok_or(unsupported)?,
         Opcode::Img(_) => lw.image(inst, m).ok_or(unsupported)?,
         Opcode::Ds(_) => lw.ds(inst, m).ok_or(unsupported)?,
+        Opcode::Vop3p(_) => lw.vop3p(inst, m).ok_or(unsupported)?,
+        Opcode::Vintrp(_) => lw.vintrp(inst),
+        Opcode::Exp => lw.export(inst),
     }
 }

@@ -2,6 +2,8 @@
 
 #![allow(dead_code)]
 
+pub mod asm;
+
 use biscuit_isa::MaskWidth;
 use biscuit_lift::ir::{Builtin, Function, IntCmp, IrOp, Ty, Value, Var, VarKind};
 use biscuit_lift::{EntryAbi, LiftConfig, LiftOutput, Module, Stage, WaveStrategy, compile_ir};
@@ -123,6 +125,21 @@ pub fn count(words: &[u32], opcode: u16) -> usize {
 /// True when `OpExecutionMode %main <mode>` is present.
 pub fn has_mode(words: &[u32], mode: u32) -> bool {
     ops(words).iter().any(|(o, a)| *o == 16 && a.get(1) == Some(&mode))
+}
+
+/// True when `OpCapability <cap>` is declared.
+pub fn has_cap(words: &[u32], cap: u32) -> bool {
+    ops(words).iter().any(|(o, a)| *o == 17 && a.first() == Some(&cap))
+}
+
+/// Number of `OpDecorate <id> <deco>` instructions.
+pub fn decorated(words: &[u32], deco: u32) -> usize {
+    ops(words).iter().filter(|(o, a)| *o == 71 && a.get(1) == Some(&deco)).count()
+}
+
+/// True when a variable is decorated `BuiltIn <builtin>`.
+pub fn has_builtin(words: &[u32], builtin: u32) -> bool {
+    ops(words).iter().any(|(o, a)| *o == 71 && a.get(1) == Some(&11) && a.get(2) == Some(&builtin))
 }
 
 /// Register-form fixture scaffold: guest EXEC initialised from the launch mask in the entry block.

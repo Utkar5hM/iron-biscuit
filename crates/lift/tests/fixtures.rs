@@ -186,13 +186,18 @@ fn readlane_dynamic_id_without_feature() -> R {
     Ok(())
 }
 
-/// Graphics launch mask: `Native64` reads it from `OpGroupNonUniformBallot(true)`; `Single` (Wave64 without
-/// `Native64`) refuses `s_bcnt1_b64 exec` instead of answering 64.
+/// Graphics launch mask (spec 15 §3): a pixel shader is one lane of an unknown wave whatever the strategy, so
+/// `s_bcnt1_b64 exec` is refused instead of answering 64; a vertex shader is lane 0 of a one-vertex wave, so its mask
+/// is the number 1 and the count is exact. No graphics stage uses host subgroups.
 #[test]
 fn graphics_exec_mask() -> R {
-    for (strategy, ok) in [(WaveStrategy::Native64, true), (WaveStrategy::Paired64, false)] {
+    for (stage, strategy, ok) in [
+        (Stage::Vertex, WaveStrategy::Native64, true),
+        (Stage::Fragment, WaveStrategy::Native64, false),
+        (Stage::Fragment, WaveStrategy::Paired64, false),
+    ] {
         let mut c = cfg(true, strategy, 64);
-        c.stage = Stage::Fragment;
+        c.stage = stage;
         c.abi.lds_bytes = 0;
         let mut x = Fx::new(true);
         let exec = x.exec;
@@ -203,8 +208,9 @@ fn graphics_exec_mask() -> R {
         let n = b.op(IrOp::BitCount, &[e], Ty::U32);
         x.store_out(0, idx, n);
         if ok {
-            let o = lift_ok("graphics_exec_native64", x.f, &c)?;
-            assert!(count(&o.spirv, 339) > 0, "no OpGroupNonUniformBallot");
+            let o = lift_ok("graphics_exec_vertex", x.f, &c)?;
+            assert_eq!(count(&o.spirv, 339), 0, "OpGroupNonUniformBallot in a graphics stage");
+            assert_eq!(o.binding.required_subgroup_size, None);
         } else {
             let e = compile_ir(&Module { func: x.f }, &c);
             assert!(matches!(e, Err(LiftError::UnsupportedGraphicsWaveOp { op: "exec mask", .. })), "{e:?}");
@@ -431,8 +437,16 @@ fn graphics_stages() -> R {
             let mut c = cfg(wave64, strategy, 32);
             c.stage = stage;
             c.abi.lds_bytes = 0;
-            let idx = (strategy != WaveStrategy::Paired64).then_some(Builtin::GuestLaneId);
-            lift_ok(&format!("{stage:?}_{strategy:?}"), straight_line(wave64, idx, IrOp::FMul), &c)?;
+            // One guest lane per invocation: only lane 0 of a one-vertex wave knows its lane index (spec 15 §3).
+            let lane0 = matches!(stage, Stage::Vertex | Stage::TessEval);
+            let mesh_lane = stage == Stage::Mesh && strategy != WaveStrategy::Paired64;
+            let idx = (lane0 || mesh_lane).then_some(Builtin::GuestLaneId);
+            let o = lift_ok(&format!("{stage:?}_{strategy:?}"), straight_line(wave64, idx, IrOp::FMul), &c)?;
+            if stage.is_graphics() {
+                assert_eq!(o.binding.required_subgroup_size, None, "{stage:?} {strategy:?}");
+                let e = compile_ir(&Module { func: straight_line(wave64, Some(Builtin::GuestLaneId), IrOp::FMul) }, &c);
+                assert_eq!(e.is_ok(), lane0, "{stage:?} {strategy:?}: {e:?}");
+            }
         }
     }
     Ok(())
@@ -455,7 +469,7 @@ fn resources() -> Function {
     let img = b.op(IrOp::PushLoad(0), &[], Ty::U32);
     let smp = b.op(IrOp::PushLoad(4), &[], Ty::U32);
     let coord = b.op(IrOp::Construct, &[lid, k0], Ty::Vec2(Scalar::U32));
-    let ir = ImgRes { image: Res::UNRESOLVED, sampler: Res::UNRESOLVED, dim: ImageDim::D2 };
+    let ir = ImgRes::pending(1, ImageDim::D2);
     let t = b.op(IrOp::ImageLoad(ir), &[img, coord, act], Ty::Vec4(Scalar::U32));
     let t0 = b.op(IrOp::Extract(0), &[t], Ty::U32);
     let data = b.op(IrOp::Construct, &[t0, v, v, v], Ty::Vec4(Scalar::U32));

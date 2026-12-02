@@ -131,7 +131,7 @@ fn config(stage: Stage, wave: MaskWidth, strategy: WaveStrategy) -> LiftConfig {
         stage,
         wave,
         strategy,
-        abi: EntryAbi { sgprs: sgprs.collect(), local_id_vgprs: [None, None, None], lds_bytes: 256 },
+        abi: EntryAbi { sgprs: sgprs.collect(), lds_bytes: 256, ..EntryAbi::default() },
         local_size: [wave.lanes(), 1, 1],
         ..LiftConfig::default()
     }
@@ -497,13 +497,16 @@ fn wave_only_uniform_barriers_refused() -> R {
     Ok(())
 }
 
-/// P1-5: tessellation control allows `s_barrier` (patch barrier); LDS stays compute / mesh / task only.
+/// P1-5 and spec 15 §3: tessellation control allows `s_barrier` (patch barrier) and maps its patch-shared LDS to a
+/// `Patch` output; every other graphics stage still has no LDS.
 #[test]
 fn tess_control_barrier() -> R {
     let mut c = config(Stage::TessControl, MaskWidth::Wave32, WaveStrategy::Native32);
     lift_ok("tcs_barrier", &Asm::default().load_input().sopp(SoppOp::SBarrier).store(1).done()?, &c)?;
     c.abi.lds_bytes = 256;
     let lds = Asm::default().load_input().ds(DsOp::DsWrite2B32, 0, 9, [1, 1], [0, 1]).store(1).done()?;
+    lift_ok("tcs_lds_write", &lds, &c)?;
+    c.stage = Stage::Fragment;
     assert!(matches!(lift_program(&lds, &c), Err(LiftError::UnsupportedOp { .. })));
     Ok(())
 }

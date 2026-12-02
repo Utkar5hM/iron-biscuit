@@ -74,7 +74,7 @@ fn barrier_at(func: &Function, b: usize) -> Option<u32> {
 /// phis at the join of a divergent region and, for a region that loops back to its branch (temporal divergence), every
 /// value defined in it become lane-varying, and branches on them split further regions.
 pub fn check_derivatives(func: &Function) -> Result<(), LiftError> {
-    let sample = |b: usize| func.blocks[b].insts.iter().find(|i| i.op.is_implicit_sample());
+    let sample = |b: usize| func.blocks[b].insts.iter().find(|i| i.op.needs_quad_uniform());
     let n = func.blocks.len();
     if !(0..n).any(|b| sample(b).is_some()) {
         return Ok(());
@@ -111,6 +111,9 @@ pub fn check_derivatives(func: &Function) -> Result<(), LiftError> {
         }
     }
     match (0..n).filter(|&b| divergent[b]).find_map(sample) {
+        Some(i) if matches!(i.op, IrOp::Deriv(_)) => {
+            Err(LiftError::UnsupportedGraphicsWaveOp { offset: i.offset, op: "derivative under divergent control flow" })
+        }
         Some(i) => Err(LiftError::UnsupportedOp { offset: i.offset, op: "implicit-LOD sample under divergent control flow" }),
         None => Ok(()),
     }

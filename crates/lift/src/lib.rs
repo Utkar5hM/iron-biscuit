@@ -6,14 +6,20 @@
 //! 1.6 emission.
 //!
 //! Must not depend on any runtime crate or on a console container format. Design: `docs/decisions/D4`, specs 01-02, 10.
+//!
+//! Slice 5 (spec 15 §3-§4): graphics stage I/O (`exp`, VINTRP, kills, derivatives), FP16, cube sampling, texel fetch
+//! on sampled-only formats, bindless descriptor tables, tessellation-control LDS, and the deterministic L1 SPIR-V disk
+//! cache ([`cache`]).
 
 #![forbid(unsafe_code)]
 
+pub mod cache;
 mod cfg;
 mod check;
 pub mod config;
 mod denorm;
 mod frontend;
+mod gfx;
 pub mod ir;
 mod lower;
 mod passes;
@@ -23,14 +29,19 @@ mod ssa;
 mod structurize;
 mod wave64;
 
+pub use cache::{L1Cache, L1Reject, L1Source, L1Stats, ShaderKey};
 pub use config::{
-    BankBinding, BdaRange, BindingDesc, BufferBinding, ConstantPath, DescSource, EntryAbi, FloatMode, FloatModes,
-    HostFloatCaps, ImageBinding, ImageDim, ImageKind, ImageSampledType, LiftConfig, LiftError, LiftOutput, MeshOutput,
-    MeshTopology, PushField, PushLayout, SamplerBinding, SgprSource, Stage, UserSgprBinding, WINDOW_RECORD_BYTES,
-    WaveStrategy,
+    BankBinding, BaryMode, BdaRange, BindingDesc, BufferBinding, ConstantPath, DescSource, DescTable, EntryAbi,
+    FloatMode, FloatModes, HostFloatCaps, ImageBinding, ImageDim, ImageKind, ImageSampledType, LiftConfig, LiftError,
+    LiftOutput, MeshOutput, MeshTopology, ParamLink, PosSlot, PushField, PushLayout, SamplerBinding, SgprSource, Stage,
+    StageIo, TargetCaps, UserSgprBinding, UserVgprBinding, VgprSource, WINDOW_RECORD_BYTES, WaveStrategy,
 };
 pub use ir::Module;
 pub use structurize::MAX_SCC_ENTRIES;
+
+/// Version of the lifter's observable output: bumped by any change to the SPIR-V emitted for the same code and
+/// configuration, to [`BindingDesc`] or to the L1 cache encoding (spec 15 §3-§4). Part of every L1 file.
+pub const SCHEMA_VERSION: u16 = 1;
 
 /// Live twinned-VGPR budget of a Paired64 shader (spec 10 §5).
 pub const PAIRED_SHADOW_BUDGET: u32 = 128;

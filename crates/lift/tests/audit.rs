@@ -8,7 +8,7 @@ use biscuit_lift::ir::{
     BlockId, Builtin, Function, ImgRes, IntCmp, IrOp, Res, SampleLod, SampleOp, Scalar, Terminator, Ty, Value,
 };
 use biscuit_lift::{
-    DescSource, HostFloatCaps, ImageDim, ImageSampledType, LiftConfig, LiftError, MeshOutput, MeshTopology, Module,
+    DescSource, HostFloatCaps, ImageDim, ImageKind, ImageSampledType, LiftConfig, LiftError, MeshOutput, MeshTopology, Module,
     PushField, Stage, WINDOW_RECORD_BYTES, WaveStrategy, compile_ir,
 };
 use common::{Fx, R, cfg, count, has_mode, lift_ok, ops};
@@ -21,6 +21,8 @@ const OP_TYPE_INT: u16 = 21;
 const OP_TYPE_FLOAT: u16 = 22;
 const OP_TYPE_IMAGE: u16 = 25;
 const OP_EMIT_MESH_TASKS: u16 = 5294;
+const OP_IMAGE_FETCH: u16 = 95;
+const OP_IMAGE_READ: u16 = 98;
 
 fn fragment() -> LiftConfig {
     let mut c = cfg(false, WaveStrategy::Native32, 32);
@@ -44,11 +46,11 @@ fn images_under(partial: bool) -> Function {
     let (k0, k1) = (b.u32(0), b.u32(1));
     let act = if partial { b.icmp(IntCmp::Ne, idx, k1) } else { act };
     let d = |b: &mut biscuit_lift::ir::Builder<'_>, off: u32| b.op(IrOp::PushLoad(off), &[], Ty::U32);
-    let ir = |dim| ImgRes { image: Res::UNRESOLVED, sampler: Res::UNRESOLVED, dim };
+    let ir = |dim| ImgRes::pending(1, dim);
     let c2 = b.op(IrOp::Construct, &[idx, k0], Ty::Vec2(Scalar::U32));
     let c3 = b.op(IrOp::Construct, &[idx, k0, k1], Ty::Vec3(Scalar::U32));
     let mut acc: Vec<Value> = Vec::new();
-    for (off, dim, coord) in [(0, ImageDim::D2, c2), (4, ImageDim::D1Array, c2), (8, ImageDim::D2Ms, c3), (12, ImageDim::Cube, c3)] {
+    for (off, dim, coord) in [(0, ImageDim::D2, c2), (4, ImageDim::D1Array, c2), (8, ImageDim::D2Ms, c3), (12, ImageDim::D2Array, c3)] {
         let desc = d(&mut b, off);
         let t = b.op(IrOp::ImageLoad(ir(dim)), &[desc, coord, act], Ty::Vec4(Scalar::F32));
         acc.push(b.op(IrOp::Extract(0), &[t], Ty::F32));
@@ -108,11 +110,26 @@ fn image_types_and_shapes() -> R {
     assert_eq!(image_sampled_type(&o.spirv, 0, 1, 0), Some(OP_TYPE_INT), "hinted 1D array must be %uint");
     assert_eq!(image_sampled_type(&o.spirv, 1, 0, 1), Some(OP_TYPE_FLOAT));
     assert_eq!(o.binding.images.len(), 5);
+    // A location the program only loads is a sampled image read with `OpImageFetch`; the stored one stays storage.
+    let kinds: Vec<ImageKind> = o.binding.images.iter().map(|i| i.kind).collect();
+    assert_eq!(kinds.iter().filter(|k| **k == ImageKind::Storage).count(), 1, "{kinds:?}");
+    assert_eq!(count(&o.spirv, OP_IMAGE_FETCH), 3, "three load-only images");
+    assert_eq!(count(&o.spirv, OP_IMAGE_READ), 1, "the stored image is read as storage");
     // Implicit-derivative samples are fragment-only.
     let mut v = c.clone();
     v.stage = Stage::Vertex;
     let e = compile_ir(&Module { func: images() }, &v);
     assert!(e.is_err(), "{e:?}");
+    // Texel access to a cube binding is refused (`OpImageFetch` forbids `Dim Cube`): the frontend maps it to a
+    // 2D-array binding of the T#.
+    let mut x = Fx::new(false);
+    let act = x.active(0);
+    let mut b = x.f.at(Function::ENTRY);
+    let (desc, k) = (b.op(IrOp::PushLoad(0), &[], Ty::U32), b.u32(0));
+    let c3 = b.op(IrOp::Construct, &[k, k, k], Ty::Vec3(Scalar::U32));
+    b.op(IrOp::ImageLoad(ImgRes::pending(1, ImageDim::Cube)), &[desc, c3, act], Ty::Vec4(Scalar::F32));
+    let e = compile_ir(&Module { func: x.f }, &c);
+    assert!(matches!(e, Err(LiftError::UnsupportedOp { op: "texel access to a cube binding", .. })), "{e:?}");
     Ok(())
 }
 
@@ -143,10 +160,11 @@ fn implicit_samples_outside_predicate() -> R {
     Ok(())
 }
 
-/// An implicit-LOD sample of the texture at push bytes 16 / 24 in a block entered when `cond(lane id, push[72])`.
+/// An implicit-LOD sample of the texture at push bytes 16 / 24 in a block entered when `cond(primitive id, push[72])`.
 fn sample_under(cond: impl FnOnce(&mut biscuit_lift::ir::Builder<'_>, Value, Value) -> Value) -> Function {
     let mut x = Fx::new(false);
-    let lid = x.builtin(0, Builtin::GuestLaneId);
+    // A lane-varying value a pixel shader can read: graphics stages do not know their lane index (spec 15 §3).
+    let lid = x.builtin(0, Builtin::PrimitiveId);
     let then = x.f.add_block();
     let join = x.f.add_block();
     let out = x.vgpr(5);
@@ -161,7 +179,7 @@ fn sample_under(cond: impl FnOnce(&mut biscuit_lift::ir::Builder<'_>, Value, Val
     let (tex, smp) = (b.op(IrOp::PushLoad(16), &[], Ty::U32), b.op(IrOp::PushLoad(24), &[], Ty::U32));
     let fx = b.op(IrOp::ConvUToF, &[lid], Ty::F32);
     let fc = b.op(IrOp::Construct, &[fx, fx], Ty::Vec2(Scalar::F32));
-    let ir = ImgRes { image: Res::UNRESOLVED, sampler: Res::UNRESOLVED, dim: ImageDim::D2 };
+    let ir = ImgRes::pending(1, ImageDim::D2);
     let op = IrOp::ImageSampleOp(ir, SampleOp { lod: SampleLod::Implicit, dref: false, gather: None });
     let s = b.op(op, &[tex, smp, fc, act], Ty::Vec4(Scalar::F32));
     let s = b.op(IrOp::Extract(0), &[s], Ty::F32);
@@ -204,7 +222,7 @@ fn resinfo_on_storage_image_refused() -> R {
         let (desc, k0) = (b.op(IrOp::PushLoad(0), &[], Ty::U32), b.u32(0));
         let lod = b.op(IrOp::PushLoad(72), &[], Ty::U32);
         let coord = b.op(IrOp::Construct, &[lid, k0], Ty::Vec2(Scalar::U32));
-        let ir = ImgRes { image: Res::UNRESOLVED, sampler: Res::UNRESOLVED, dim: ImageDim::D2 };
+        let ir = ImgRes::pending(1, ImageDim::D2);
         let mut levels = k0;
         for first in [true, false] {
             if store && !first {

@@ -3,8 +3,7 @@
 //! Every family method returns `None` for a mnemonic it does not lower (the caller reports
 //! [`LiftError::UnsupportedOp`]) and `Some(Err(..))` for a recognised but refused form (spec 02 fail-closed list).
 
-use crate::config::LiftConfig;
-use crate::config::LiftError;
+use crate::config::{LiftConfig, LiftError, Stage};
 use crate::frontend::Regs;
 use crate::ir::{BlockId, FloatCmp, Function, Inst as IrInst, IntCmp, IrOp, Terminator, Ty, Value};
 use biscuit_isa::{
@@ -14,6 +13,8 @@ use std::collections::BTreeMap;
 
 mod ext;
 mod fdiv;
+mod fp16;
+mod gfx;
 mod image;
 mod mem;
 
@@ -52,9 +53,11 @@ impl<'a> Lowerer<'a> {
         self.func.block_mut(self.block).term = t;
     }
 
-    /// Guest offset stamped on new instructions.
+    /// Starts the instruction at guest byte `offset` (stamped on new IR instructions). The DPP write predicate
+    /// belongs to one instruction: it is cleared here so no later VGPR write (a load, a 16-bit op) inherits it.
     pub fn set_offset(&mut self, offset: u32) {
         self.offset = offset;
+        self.write_pred = None;
     }
 
     fn op(&mut self, op: IrOp, args: &[Value], ty: Ty) -> Value {
@@ -398,9 +401,10 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// `s_waitcnt`: a pending LDS write followed by a wait is a lockstep fence (spec 02 inv 11).
+    /// `s_waitcnt`: a pending LDS write followed by a wait is a lockstep fence (spec 02 inv 11). Graphics stages have
+    /// no host subgroup to fence: tessellation-control LDS ordering is checked on SSA instead ([`crate::gfx`]).
     pub fn waitcnt(&mut self) {
-        if std::mem::take(&mut self.lds_pending) {
+        if std::mem::take(&mut self.lds_pending) && !self.cfg.stage.is_graphics() {
             self.void(IrOp::SubgroupBarrier, &[]);
         }
     }
@@ -429,6 +433,8 @@ impl<'a> Lowerer<'a> {
                 Ok(())
             }
             "s_round_mode" if simm & 3 == 0 => Ok(()),
+            // One vertex per invocation: the NGG vertex / primitive count message has no host counterpart.
+            "s_sendmsg" if matches!(self.cfg.stage, Stage::Vertex | Stage::TessEval) => Ok(()),
             _ => return None,
         })
     }
@@ -443,6 +449,9 @@ impl<'a> Lowerer<'a> {
         }
         if m == "s_version" {
             return Some(Ok(()));
+        }
+        if m.starts_with("s_wqm_b") {
+            return Some(self.wqm(inst, m));
         }
         if let Some(r) = self.pc_idiom(inst, m).or_else(|| self.exec_op(inst, m)) {
             return Some(r);
@@ -860,6 +869,9 @@ impl<'a> Lowerer<'a> {
 
     /// VOP1 / VOP2 / VOPC / VOP3.
     pub fn valu(&mut self, inst: &Inst, m: &'static str) -> Option<R> {
+        if let Some(r) = self.valu16(inst, m) {
+            return Some(r);
+        }
         let op_sel = Self::vmods(inst).op_sel;
         if op_sel != 0 && !m.starts_with("v_permlane") {
             return Some(Err(self.err(m)));
@@ -1174,8 +1186,8 @@ impl<'a> Lowerer<'a> {
 
     fn vcmp(&mut self, inst: &Inst, rest: &str, x: bool) -> Option<R> {
         let (cond, ty) = rest.rsplit_once('_')?;
-        let float = ty == "f32";
-        if !matches!(ty, "f32" | "i32" | "u32") {
+        let (float, half) = (ty.starts_with('f'), ty.ends_with("16"));
+        if !matches!(ty, "f32" | "i32" | "u32" | "f16" | "i16" | "u16") {
             return None;
         }
         let r = (|| -> R {
@@ -1200,12 +1212,15 @@ impl<'a> Lowerer<'a> {
                         "nlt" => FloatCmp::UGe,
                         _ => return Err(self.err("v_cmp")),
                     };
-                    let (a, b) = (self.fsrc(inst, 0)?, self.fsrc(inst, 1)?);
+                    let (a, b) =
+                        if half { self.cmp16(inst, true, false)? } else { (self.fsrc(inst, 0)?, self.fsrc(inst, 1)?) };
                     self.op(IrOp::FCmp(c), &[a, b], Ty::Bool)
                 }
                 (_, false) => {
-                    let c = Self::int_cond(cond, ty == "i32").ok_or(self.err("v_cmp"))?;
-                    let (a, b) = (self.isrc(inst, 0)?, self.isrc(inst, 1)?);
+                    let signed = ty.starts_with('i');
+                    let c = Self::int_cond(cond, signed).ok_or(self.err("v_cmp"))?;
+                    let (a, b) =
+                        if half { self.cmp16(inst, false, signed)? } else { (self.isrc(inst, 0)?, self.isrc(inst, 1)?) };
                     self.cmp(c, a, b)
                 }
             };

@@ -18,7 +18,7 @@
 
 use crate::cfg;
 use crate::config::{FloatModes, LiftConfig, LiftError};
-use crate::ir::{FloatCmp, Function, Inst, IrOp, Ty, Value};
+use crate::ir::{FloatCmp, Function, Inst, IrOp, Scalar, Ty, Value};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -115,6 +115,9 @@ pub fn apply(func: &mut Function, cfg: &LiftConfig) -> Result<FloatModes, LiftEr
     }
     let dynamic = func.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i.op, IrOp::SetFloatMode(_))));
     let host = cfg.host;
+    if cfg.float.denorm16 > 3 {
+        return Err(LiftError::FloatMode { reason: "FP_DENORM out of range" });
+    }
     let mut modes =
         FloatModes { signed_zero_inf_nan_preserve: host.signed_zero_inf_nan_preserve_f32, ..Default::default() };
     match (dynamic, d32) {
@@ -208,6 +211,15 @@ pub fn apply(func: &mut Function, cfg: &LiftConfig) -> Result<FloatModes, LiftEr
         func.blocks[b].insts = out;
     }
     dedup(func);
+    // FP16 (spec 15 §3): only "no flush" has a host mode (`DenormPreserve 16`), and only with the Float16 float
+    // controls; every other 16-bit mode, or a host without them, leaves 16-bit denormals host-divergent.
+    let half = |t: Ty| matches!(t, Ty::F16 | Ty::Vec2(Scalar::F16));
+    if func.values.iter().any(|t| half(*t)) {
+        let controls = cfg.target.float16_controls;
+        modes.signed_zero_inf_nan_preserve16 = controls;
+        modes.denorm_preserve16 = controls && cfg.float.denorm16 == 3;
+        modes.host_divergent |= !modes.denorm_preserve16;
+    }
     Ok(modes)
 }
 

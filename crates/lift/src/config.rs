@@ -6,6 +6,10 @@
 use biscuit_isa::{DecodeError, MaskWidth};
 use std::fmt;
 
+mod io;
+
+pub use io::{BaryMode, DescTable, ParamLink, PosSlot, StageIo, TargetCaps, UserVgprBinding, VgprSource};
+
 /// Pipeline stage of the guest program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Stage {
@@ -108,18 +112,22 @@ pub struct FloatMode {
     pub ieee: bool,
     /// DX10 clamp (NaN clamps to 0).
     pub dx10_clamp: bool,
+    /// FP_DENORM for 16- and 64-bit (RSRC1 `FLOAT_MODE` bits 7:6), same encoding as `denorm32`. Only 3 (no flush)
+    /// can be expressed on a host (`DenormPreserve 16`); any other value marks 16-bit float code host-divergent.
+    pub denorm16: u8,
 }
 
 impl FloatMode {
-    /// Builds the mode from the 8-bit RSRC1 `FLOAT_MODE` field (`denorm32` = bits 5:4) and the two flags.
+    /// Builds the mode from the 8-bit RSRC1 `FLOAT_MODE` field (`denorm32` = bits 5:4, `denorm16` = bits 7:6) and
+    /// the two flags.
     pub const fn from_rsrc1(float_mode: u8, ieee: bool, dx10_clamp: bool) -> Self {
-        Self { denorm32: (float_mode >> 4) & 3, ieee, dx10_clamp }
+        Self { denorm32: (float_mode >> 4) & 3, ieee, dx10_clamp, denorm16: (float_mode >> 6) & 3 }
     }
 }
 
 impl Default for FloatMode {
     fn default() -> Self {
-        Self { denorm32: 3, ieee: true, dx10_clamp: true }
+        Self { denorm32: 3, ieee: true, dx10_clamp: true, denorm16: 3 }
     }
 }
 
@@ -261,8 +269,10 @@ pub struct EntryAbi {
     pub sgprs: Vec<UserSgprBinding>,
     /// VGPR holding the local invocation id per axis (compute), if any.
     pub local_id_vgprs: [Option<u8>; 3],
-    /// Guest LDS allocation in bytes (RSRC2 `LDS_SIZE`).
+    /// Guest LDS allocation in bytes (RSRC2 `LDS_SIZE`); in [`Stage::TessControl`] one patch's shared region.
     pub lds_bytes: u32,
+    /// Entry VGPRs of a graphics stage (spec 15 §3).
+    pub vgprs: Vec<UserVgprBinding>,
 }
 
 /// Everything the lifter needs besides the code.
@@ -272,7 +282,7 @@ pub struct LiftConfig {
     pub stage: Stage,
     /// Guest wave width.
     pub wave: MaskWidth,
-    /// Host mapping of guest waves.
+    /// Host mapping of guest waves (ignored in graphics stages: one guest lane per invocation at both widths).
     pub strategy: WaveStrategy,
     /// Guest float mode.
     pub float: FloatMode,
@@ -300,6 +310,12 @@ pub struct LiftConfig {
     pub mesh: MeshOutput,
     /// Sampled type per image descriptor location; images not listed are `Float`, except atomics (`Uint`).
     pub image_types: Vec<(DescSource, ImageSampledType)>,
+    /// Host features the lowering may use.
+    pub target: TargetCaps,
+    /// Graphics stage linkage (exports and interpolated inputs).
+    pub io: StageIo,
+    /// Guest descriptor tables (bindless T# / S# at run-time bank offsets).
+    pub tables: Vec<DescTable>,
 }
 
 impl Default for LiftConfig {
@@ -317,6 +333,9 @@ impl Default for LiftConfig {
             allow_unrooted_bda: false,
             mesh: MeshOutput::default(),
             image_types: Vec::new(),
+            target: TargetCaps::default(),
+            io: StageIo::default(),
+            tables: Vec::new(),
         }
     }
 }
@@ -380,8 +399,11 @@ pub enum ImageDim {
     D3,
     /// 2D array.
     D2Array,
-    /// Cube (storage access by `(x, y, face)`; sampling refused).
+    /// Cube (sampled by a direction rebuilt from the guest's face-relative `(s, t, face)`; texel access goes
+    /// through a [`ImageDim::D2Array`] binding of the same T#).
     Cube,
+    /// Cube array (cube sampling when the target has `cube_array`; the layer is the fourth coordinate).
+    CubeArray,
     /// 1D array.
     D1Array,
     /// 2D multisample.
@@ -411,9 +433,14 @@ impl ImageDim {
         match self {
             Self::D1 => 1,
             Self::D2 | Self::D1Array => 2,
-            Self::D3 | Self::Cube | Self::D2Array | Self::D2Ms => 3,
+            Self::D3 | Self::Cube | Self::CubeArray | Self::D2Array | Self::D2Ms => 3,
             Self::D2MsArray => 4,
         }
+    }
+
+    /// Cube or cube array.
+    pub const fn is_cube(self) -> bool {
+        matches!(self, Self::Cube | Self::CubeArray)
     }
 
     /// Multisampled: the last coordinate dword is the fragment (sample) index.
@@ -434,7 +461,7 @@ impl ImageDim {
 /// How an image binding is used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ImageKind {
-    /// Sampled through a sampler.
+    /// Sampled image: read through a sampler, or texel-fetched (`OpImageFetch`) when the program only loads it.
     Sampled,
     /// Storage image, unknown format.
     Storage,
@@ -453,6 +480,24 @@ pub struct ImageBinding {
     pub dim: ImageDim,
     /// Usage.
     pub kind: ImageKind,
+    /// Descriptors in the binding: 1, or the length of a bindless table (`source` is then its element 0).
+    pub count: u32,
+    /// Guest bytes between consecutive elements of a table (0 for a single descriptor).
+    pub stride: u32,
+}
+
+impl Default for ImageBinding {
+    /// A single sampled 2D descriptor at push offset 0 (`count` 1, `stride` 0).
+    fn default() -> Self {
+        Self {
+            binding: 0,
+            source: DescSource::Push { offset: 0 },
+            dim: ImageDim::D2,
+            kind: ImageKind::Sampled,
+            count: 1,
+            stride: 0,
+        }
+    }
 }
 
 /// A sampler (S#).
@@ -462,6 +507,17 @@ pub struct SamplerBinding {
     pub binding: u32,
     /// S# location.
     pub source: DescSource,
+    /// Descriptors in the binding: 1, or the length of a bindless table (`source` is then its element 0).
+    pub count: u32,
+    /// Guest bytes between consecutive elements of a table (0 for a single descriptor).
+    pub stride: u32,
+}
+
+impl Default for SamplerBinding {
+    /// A single descriptor at push offset 0 (`count` 1, `stride` 0).
+    fn default() -> Self {
+        Self { binding: 0, source: DescSource::Push { offset: 0 }, count: 1, stride: 0 }
+    }
 }
 
 /// A constant bank the shader reads.
@@ -508,6 +564,10 @@ pub struct FloatModes {
     pub software_flush: bool,
     /// The host cannot express the guest denormal mode: denormal fixtures are host-divergent (Gate 2 item 4).
     pub host_divergent: bool,
+    /// `DenormPreserve 16` declared.
+    pub denorm_preserve16: bool,
+    /// `SignedZeroInfNanPreserve 16` declared.
+    pub signed_zero_inf_nan_preserve16: bool,
 }
 
 /// Everything `biscuit-gpu` needs to build a pipeline for the lifted module (descriptor set 0).
@@ -624,6 +684,13 @@ pub enum LiftError {
         /// Block index.
         block: u32,
     },
+    /// The program needs a host feature [`TargetCaps`] does not grant.
+    MissingCap {
+        /// Guest byte offset.
+        offset: u32,
+        /// Vulkan feature or limit name.
+        cap: &'static str,
+    },
 }
 
 impl From<DecodeError> for LiftError {
@@ -663,6 +730,7 @@ impl fmt::Display for LiftError {
             }
             Self::FloatMode { reason } => write!(f, "float mode: {reason}"),
             Self::UnboundedLoop { block } => write!(f, "block {block} cannot reach s_endpgm"),
+            Self::MissingCap { offset, cap } => write!(f, "{offset:#x}: target lacks `{cap}`"),
         }
     }
 }

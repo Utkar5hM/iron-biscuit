@@ -3,7 +3,7 @@
 //! accesses bitcast between the declared `vec4` and the IR type. Multisampled coordinates carry the sample index as
 //! their last component, split off into the `Sample` image operand.
 
-use super::module::{cap, class, inst, op, scope};
+use super::module::{cap, class, deco, inst, op, scope};
 use super::{Emitter, unsupported};
 use crate::config::{ImageBinding, ImageDim, ImageKind, ImageSampledType, LiftConfig, LiftError, Stage};
 use crate::ir::{Function, ImgRes, Inst, IrOp, SampleLod, Ty};
@@ -45,6 +45,36 @@ impl Emitter<'_> {
         if from == to { v } else { self.emit(op::BITCAST, to, &[v]) }
     }
 
+    /// Global for a descriptor binding: one descriptor, or the array `T[count]` of a bindless table (spec 15 §3:
+    /// a sized array indexed with `NonUniform`, never a runtime array).
+    pub(super) fn table_var(&mut self, ty: u32, table: bool, count: u32, storage: bool) -> u32 {
+        if !table {
+            return self.m.global(ty, class::UNIFORM_CONSTANT);
+        }
+        let (dynamic, nonuniform) = if storage {
+            (cap::STORAGE_IMAGE_ARRAY_DYNAMIC_INDEXING, cap::STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING)
+        } else {
+            (cap::SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING, cap::SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING)
+        };
+        for c in [cap::SHADER_NON_UNIFORM, dynamic, nonuniform] {
+            self.m.caps.insert(c);
+        }
+        let len = self.m.const_u32(count.max(1));
+        let arr = self.m.ty(op::TYPE_ARRAY, &[ty, len]);
+        self.m.global(arr, class::UNIFORM_CONSTANT)
+    }
+
+    /// Pointer to element `idx` of a bindless array binding; the index and the access chain carry `NonUniform`.
+    fn element(&mut self, var: u32, ty: u32, idx: u32) -> u32 {
+        let u = self.m.uint(32);
+        let k = self.emit(op::COPY_OBJECT, u, &[idx]);
+        self.m.decorate(k, deco::NON_UNIFORM, &[]);
+        let pt = self.m.ptr(class::UNIFORM_CONSTANT, ty);
+        let p = self.emit(op::ACCESS_CHAIN, pt, &[var, k]);
+        self.m.decorate(p, deco::NON_UNIFORM, &[]);
+        p
+    }
+
     /// A multisampled coordinate split into `(coordinate, sample index)`; other coordinates pass through.
     fn ms_coord(&mut self, dim: ImageDim, c: u32) -> (u32, Option<u32>) {
         if !dim.is_ms() {
@@ -63,7 +93,11 @@ impl Emitter<'_> {
     pub(super) fn image(&mut self, i: &Inst, ir: ImgRes, a: &[u32], rty: u32) -> Result<Option<u32>, LiftError> {
         let unresolved = LiftError::ResourceUnresolved { offset: i.offset };
         let slot = ir.image.0 as usize;
-        let (var, ity) = *self.g.images.get(slot).ok_or(unresolved)?;
+        let (var, ity, _) = *self.g.images.get(slot).ok_or(unresolved)?;
+        // Bindless element indices lead the arguments (image, then sampler).
+        let (idx, a) = a.split_at(ir.index_args().min(a.len()));
+        let image_idx = (ir.indexed & 1 != 0).then(|| idx.first().copied()).flatten();
+        let sampler_idx = (ir.indexed & 2 != 0).then(|| idx.last().copied()).flatten();
         let st = *self.image_types.get(slot).ok_or(unresolved)?;
         let kind = self.res.images.get(slot).ok_or(unresolved)?.kind;
         let pred = *i.args.last().ok_or_else(|| unsupported(i))?;
@@ -73,12 +107,18 @@ impl Emitter<'_> {
         if derivative && self.cfg.stage != Stage::Fragment {
             return Err(unsupported(i));
         }
-        // `OpImageGather` / `OpImageDrefGather` require a 2D, Cube or Rect image; cube sampling is not lifted.
+        // `OpImageGather` / `OpImageDrefGather` require a 2D, Cube or Rect image.
         if matches!(&op_kind, IrOp::ImageSampleOp(_, s) if s.gather.is_some())
-            && !matches!(ir.dim, ImageDim::D2 | ImageDim::D2Array)
+            && !matches!(ir.dim, ImageDim::D2 | ImageDim::D2Array | ImageDim::Cube | ImageDim::CubeArray)
         {
             return Err(unsupported(i));
         }
+        // `OpImageRead` takes no mip level: a storage image has only the fetch-less `image_load`.
+        let lod = match (&op_kind, a.len()) {
+            (IrOp::ImageLoad(_), 3) if kind == ImageKind::Sampled => Some(a[1]),
+            (IrOp::ImageLoad(_), 3) => return Err(unsupported(i)),
+            _ => None,
+        };
         // Storage images have no level count or per-LOD size in SPIR-V; discovery refuses `image_get_resinfo` on them.
         if matches!(op_kind, IrOp::ImageQuery(_)) && kind != ImageKind::Sampled {
             return Err(unsupported(i));
@@ -95,14 +135,41 @@ impl Emitter<'_> {
         let body = |e: &mut Self| -> Result<Option<u32>, LiftError> {
             let elem = e.image_elem(st);
             let v4 = e.m.vec(elem, 4);
+            let var = match image_idx {
+                Some(k) => e.element(var, ity, k),
+                None => var,
+            };
             let img = e.emit(op::LOAD, ity, &[var]);
+            if image_idx.is_some() {
+                e.m.decorate(img, deco::NON_UNIFORM, &[]);
+            }
             let sampled = |e: &mut Self| -> Result<u32, LiftError> {
-                let (svar, sty) = sampler.ok_or(unresolved)?;
+                let (svar, sty, _) = sampler.ok_or(unresolved)?;
+                let svar = match sampler_idx {
+                    Some(k) => e.element(svar, sty, k),
+                    None => svar,
+                };
                 let smp = e.emit(op::LOAD, sty, &[svar]);
                 let sit = e.m.ty(op::TYPE_SAMPLED_IMAGE, &[ity]);
-                Ok(e.emit(op::SAMPLED_IMAGE, sit, &[img, smp]))
+                let si = e.emit(op::SAMPLED_IMAGE, sit, &[img, smp]);
+                if sampler_idx.is_some() {
+                    e.m.decorate(smp, deco::NON_UNIFORM, &[]);
+                }
+                if image_idx.is_some() || sampler_idx.is_some() {
+                    e.m.decorate(si, deco::NON_UNIFORM, &[]);
+                }
+                Ok(si)
             };
             Ok(match op_kind {
+                // A location the program never writes is a sampled image: texel fetch, which every format supports.
+                IrOp::ImageLoad(_) if kind == ImageKind::Sampled => {
+                    let (coord, sample) = e.ms_coord(ir.dim, a[0]);
+                    let mut ops = vec![img, coord];
+                    ops.extend(sample.map(|s| [SAMPLE, s]).into_iter().flatten());
+                    ops.extend(lod.map(|l| [LOD, l]).into_iter().flatten());
+                    let r = e.emit(op::IMAGE_FETCH, v4, &ops);
+                    Some(e.cast(r, v4, rty))
+                }
                 IrOp::ImageLoad(_) => {
                     let (coord, sample) = e.ms_coord(ir.dim, a[0]);
                     let mut ops = vec![img, coord];
@@ -198,7 +265,7 @@ impl Emitter<'_> {
         let n: u32 = match dim {
             ImageDim::D1 => 1,
             ImageDim::D2 | ImageDim::Cube | ImageDim::D1Array | ImageDim::D2Ms => 2,
-            ImageDim::D3 | ImageDim::D2Array | ImageDim::D2MsArray => 3,
+            ImageDim::D3 | ImageDim::D2Array | ImageDim::D2MsArray | ImageDim::CubeArray => 3,
         };
         let sty = if n == 1 { u } else { self.m.vec(u, n) };
         let size = self.emit(op::IMAGE_QUERY_SIZE_LOD, sty, &[img, lod]);

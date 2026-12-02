@@ -3,8 +3,8 @@
 //! device address must trace to declared entry state, else [`LiftError::ResourceUnresolved`].
 
 use crate::config::{
-    BankBinding, BdaRange, BufferBinding, ConstantPath, DescSource, ImageBinding, ImageDim, ImageKind, LiftConfig,
-    LiftError, PushField, SamplerBinding, WINDOW_RECORD_BYTES,
+    BankBinding, BdaRange, BufferBinding, ConstantPath, DescSource, DescTable, ImageBinding, ImageDim, ImageKind,
+    LiftConfig, LiftError, PushField, SamplerBinding, WINDOW_RECORD_BYTES,
 };
 use crate::ir::{Function, ImgRes, Inst, IntCmp, IrOp, Res, Ty, Value};
 use crate::ssa;
@@ -130,13 +130,34 @@ pub fn read_lane_elimination(func: &mut Function, lanes: u32) -> Result<(), Lift
     Ok(())
 }
 
+/// How the program uses one image slot (guest offsets of the first access of each kind).
+#[derive(Debug, Clone, Copy, Default)]
+struct Uses {
+    sampled: Option<u32>,
+    stored: Option<u32>,
+    atomic: Option<u32>,
+    queried: Option<u32>,
+    /// `image_load_mip`.
+    mip: Option<u32>,
+    /// Element of a bindless table: its kind was fixed when the slot was made.
+    table: bool,
+}
+
+/// One image access kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Use {
+    Sample,
+    Load { mip: bool },
+    Store,
+    Atomic,
+    Query,
+}
+
 struct Discover<'a> {
     cfg: &'a LiftConfig,
     res: Resources,
-    /// Per image slot: only size queries so far (its kind is still open).
-    query_only: Vec<bool>,
-    /// Per image slot: guest offset of its first size query.
-    queried: Vec<Option<u32>>,
+    /// Per image slot.
+    uses: Vec<Uses>,
     /// Push offset of the window record once an unrooted access needs it.
     window: Option<u32>,
 }
@@ -390,7 +411,7 @@ fn advance(s: DescSource, i: u32) -> Option<DescSource> {
 }
 
 /// `v` split into a non-constant root (`None` when `v` is constant) plus a constant folded through `IAdd`s.
-fn split_const(func: &Function, defs: &[Option<(usize, usize)>], v: Value) -> (Option<Value>, u64) {
+pub(crate) fn split_const(func: &Function, defs: &[Option<(usize, usize)>], v: Value) -> (Option<Value>, u64) {
     let (mut cur, mut k) = (v, 0u64);
     for _ in 0..16 {
         let Some(d) = func.def_inst(defs, cur).filter(|d| d.op == IrOp::IAdd) else { break };
@@ -447,6 +468,9 @@ fn is_static(s: &DescSource) -> bool {
     matches!(s, DescSource::Bank { .. } | DescSource::Push { .. })
 }
 
+/// A bindless descriptor: the non-constant root and constant part of its bank byte offset, and its table.
+type TableRef = (Value, u64, DescTable);
+
 /// One rewrite decided by the analysis phase of [`discover`].
 enum Rewrite {
     /// SMEM load to `UboLoad(bank)` at `offset + k`.
@@ -458,6 +482,9 @@ enum Rewrite {
     VsharpBda(u32),
     /// Device-address access on an unrooted guest address, rebased through the window record at the push offset.
     Window(u32),
+    /// Resolved image op with bindless descriptors: the leading descriptor dwords (count) are replaced by one guarded
+    /// element index per `(offset root, constant, table)`, image first, then sampler.
+    Indexed(IrOp, usize, Vec<TableRef>),
 }
 
 impl Discover<'_> {
@@ -472,30 +499,118 @@ impl Discover<'_> {
         }
     }
 
-    /// Image slot for `source`; `kind = None` (a size query) adopts whatever kind the other accesses need.
-    fn image(&mut self, source: DescSource, dim: ImageDim, kind: Option<ImageKind>, at: u32) -> Result<u32, LiftError> {
-        let item = ImageBinding { binding: 0, source, dim, kind: kind.unwrap_or(ImageKind::Sampled) };
-        let s = slot(&mut self.res.images, item, |b| b.source == source && b.dim == dim) as usize;
-        if s == self.query_only.len() {
-            self.query_only.push(kind.is_none());
-            self.queried.push(kind.is_none().then_some(at));
-            return Ok(s as u32);
+    /// Image slot of the single descriptor at `source`. Its kind is settled by [`Self::settle_images`] once every
+    /// access is known: a location the program only loads, samples or queries is a sampled image (loads become
+    /// `OpImageFetch`, so formats without `STORAGE_IMAGE` work); any store or atomic makes it a storage image.
+    fn image(&mut self, source: DescSource, dim: ImageDim, u: Use, at: u32) -> u32 {
+        let item = ImageBinding { binding: 0, source, dim, kind: ImageKind::Sampled, count: 1, stride: 0 };
+        let s = slot(&mut self.res.images, item, |b| b.source == source && b.dim == dim && b.stride == 0) as usize;
+        if s == self.uses.len() {
+            self.uses.push(Uses::default());
         }
-        if kind.is_none() && self.queried[s].is_none() {
-            self.queried[s] = Some(at);
+        let x = &mut self.uses[s];
+        let first = |o: &mut Option<u32>| *o = o.or(Some(at));
+        match u {
+            Use::Sample => first(&mut x.sampled),
+            Use::Load { mip: true } => first(&mut x.mip),
+            Use::Load { mip: false } => {}
+            Use::Store => first(&mut x.stored),
+            Use::Atomic => first(&mut x.atomic),
+            Use::Query => first(&mut x.queried),
         }
-        let Some(k) = kind else { return Ok(s as u32) };
-        let open = std::mem::replace(&mut self.query_only[s], false);
-        let img = &mut self.res.images[s];
-        img.kind = match (open, img.kind, k) {
-            (true, _, k) => k,
-            (_, a, b) if a == b => a,
-            (_, ImageKind::Sampled, _) | (_, _, ImageKind::Sampled) => {
-                return Err(LiftError::ResourceUnresolved { offset: at });
+        s as u32
+    }
+
+    /// Fixes the kind of every single-descriptor image slot and refuses the combinations SPIR-V cannot express: a
+    /// storage image has no sampler access, no level count or per-LOD size (`OpImageQuerySize` only) and no mip
+    /// operand on `OpImageRead`.
+    fn settle_images(&mut self) -> Result<(), LiftError> {
+        for (img, u) in self.res.images.iter_mut().zip(&self.uses) {
+            if u.table {
+                continue;
             }
-            _ => ImageKind::StorageAtomic,
+            img.kind = match (u.atomic, u.stored) {
+                (Some(_), _) => ImageKind::StorageAtomic,
+                (None, Some(_)) => ImageKind::Storage,
+                (None, None) => ImageKind::Sampled,
+            };
+            if img.kind == ImageKind::Sampled {
+                continue;
+            }
+            if let Some(offset) = u.sampled {
+                return Err(LiftError::ResourceUnresolved { offset });
+            }
+            if let Some(offset) = u.queried {
+                return Err(LiftError::UnsupportedOp { offset, op: "image_get_resinfo on a storage image" });
+            }
+            if let Some(offset) = u.mip {
+                return Err(LiftError::UnsupportedOp { offset, op: "image_load_mip on a storage image" });
+            }
+        }
+        Ok(())
+    }
+
+    /// The declared table a descriptor of `words` dwords loaded at run-time bank byte `root + k0` indexes: the one
+    /// whose range holds the constant part, else the bank's only table. Anything else is unresolved.
+    fn table(&self, bank: u32, k0: u64, words: usize, at: u32) -> Result<DescTable, LiftError> {
+        let fits = |t: &&DescTable| {
+            let end = u64::from(t.offset) + u64::from(t.stride) * u64::from(t.len);
+            t.bank == bank && t.len != 0 && u64::from(t.stride) >= 4 * words as u64 && end <= u64::from(u32::MAX)
         };
-        Ok(s as u32)
+        let inside = |t: &&DescTable| {
+            let o = u64::from(t.offset);
+            (o..o + u64::from(t.stride) * u64::from(t.len)).contains(&k0)
+        };
+        let mut all = self.cfg.tables.iter().filter(fits);
+        if let Some(t) = all.clone().find(inside) {
+            return Ok(*t);
+        }
+        match (all.next(), all.next()) {
+            (Some(t), None) => Ok(*t),
+            _ => Err(LiftError::ResourceUnresolved { offset: at }),
+        }
+    }
+
+    /// Array binding `T[len]` of table `t` for one `(dim, kind)`.
+    fn table_image(&mut self, t: DescTable, dim: ImageDim, u: Use) -> u32 {
+        let kind = match u {
+            Use::Store => ImageKind::Storage,
+            Use::Atomic => ImageKind::StorageAtomic,
+            Use::Sample | Use::Load { .. } | Use::Query => ImageKind::Sampled,
+        };
+        let source = DescSource::Bank { bank: t.bank, offset: t.offset };
+        let item = ImageBinding { binding: 0, source, dim, kind, count: t.len, stride: t.stride };
+        let same = |b: &ImageBinding| *b == item;
+        let s = slot(&mut self.res.images, item, same) as usize;
+        if s == self.uses.len() {
+            self.uses.push(Uses { table: true, ..Uses::default() });
+        }
+        s as u32
+    }
+
+    /// Slot and bindless table (if any) of the sampler whose S# dwords are `words`.
+    fn sampler(
+        &mut self,
+        func: &Function,
+        defs: &[Option<(usize, usize)>],
+        words: &[Value],
+        at: u32,
+    ) -> Result<(u32, Option<TableRef>), LiftError> {
+        let unresolved = LiftError::ResourceUnresolved { offset: at };
+        match desc_source(func, defs, words).ok_or(unresolved)? {
+            source if is_static(&source) => {
+                let item = SamplerBinding { binding: 0, source, count: 1, stride: 0 };
+                Ok((slot(&mut self.res.samplers, item, |b| b.source == source && b.stride == 0), None))
+            }
+            DescSource::DynamicBank { bank } => {
+                let (_, root, k0) = dyn_desc(func, defs, words[0]).ok_or(unresolved)?;
+                let t = self.table(bank, k0, words.len(), at)?;
+                let source = DescSource::Bank { bank: t.bank, offset: t.offset };
+                let item = SamplerBinding { binding: 0, source, count: t.len, stride: t.stride };
+                Ok((slot(&mut self.res.samplers, item, |b| *b == item), Some((root, k0, t))))
+            }
+            _ => Err(unresolved),
+        }
     }
 
     /// Analysis phase: validates `inst` and records the bindings it needs.
@@ -561,18 +676,41 @@ impl Discover<'_> {
                 let sampled = matches!(op, IrOp::ImageSample(_) | IrOp::ImageSampleOp(..));
                 let ns = if sampled { ir.sampler.pending_words().ok_or(unresolved)? } else { 0 };
                 let words = inst.args.get(..n + ns).ok_or(unresolved)?;
-                let source = desc_source(func, defs, &words[..n]).filter(is_static).ok_or(unresolved)?;
-                let kind = match op {
-                    IrOp::ImageSample(_) | IrOp::ImageSampleOp(..) => Some(ImageKind::Sampled),
-                    IrOp::ImageAtomic(..) => Some(ImageKind::StorageAtomic),
-                    IrOp::ImageQuery(_) => None,
-                    _ => Some(ImageKind::Storage),
+                let u = match op {
+                    IrOp::ImageSample(_) | IrOp::ImageSampleOp(..) => Use::Sample,
+                    IrOp::ImageAtomic(..) => Use::Atomic,
+                    IrOp::ImageQuery(_) => Use::Query,
+                    IrOp::ImageStore(_) => Use::Store,
+                    // `[desc.., coord, (lod), pred]`.
+                    _ => Use::Load { mip: inst.args.len() == n + 3 },
                 };
-                let mut r = ImgRes { image: Res(self.image(source, ir.dim, kind, at)?), ..ir };
+                // `OpImageFetch` / `OpImageRead` cannot address a cube: texel access goes through a 2D-array binding.
+                if ir.dim.is_cube() && u != Use::Sample {
+                    return Err(LiftError::UnsupportedOp { offset: at, op: "texel access to a cube binding" });
+                }
+                let mut dynamic = Vec::new();
+                let mut r = ImgRes { indexed: 0, ..ir };
+                match desc_source(func, defs, &words[..n]).ok_or(unresolved)? {
+                    source if is_static(&source) => r.image = Res(self.image(source, ir.dim, u, at)),
+                    DescSource::DynamicBank { bank } => {
+                        let (_, root, k0) = dyn_desc(func, defs, words[0]).ok_or(unresolved)?;
+                        let t = self.table(bank, k0, n, at)?;
+                        r.image = Res(self.table_image(t, ir.dim, u));
+                        r.indexed |= 1;
+                        dynamic.push((root, k0, t));
+                    }
+                    _ => return Err(unresolved),
+                }
                 if sampled {
-                    let ssrc = desc_source(func, defs, &words[n..]).filter(is_static).ok_or(unresolved)?;
-                    let item = SamplerBinding { binding: 0, source: ssrc };
-                    r.sampler = Res(slot(&mut self.res.samplers, item, |b| b.source == ssrc));
+                    let (s, table) = self.sampler(func, defs, &words[n..], at)?;
+                    r.sampler = Res(s);
+                    if let Some(t) = table {
+                        r.indexed |= 2;
+                        dynamic.push(t);
+                    }
+                }
+                if !dynamic.is_empty() && !self.cfg.target.nonuniform_indexing {
+                    return Err(LiftError::MissingCap { offset: at, cap: "shaderSampledImageArrayNonUniformIndexing" });
                 }
                 let op = match op {
                     IrOp::ImageLoad(_) => IrOp::ImageLoad(r),
@@ -583,7 +721,11 @@ impl Discover<'_> {
                     IrOp::ImageAtomic(_, a) => IrOp::ImageAtomic(r, a),
                     other => other,
                 };
-                Ok(Some(Rewrite::Resolved(op, n + ns)))
+                Ok(Some(if dynamic.is_empty() {
+                    Rewrite::Resolved(op, n + ns)
+                } else {
+                    Rewrite::Indexed(op, n + ns, dynamic)
+                }))
             }
             IrOp::BdaLoad | IrOp::BdaStore | IrOp::BdaAtomic(_) => {
                 let pred = inst.args.last().and_then(|&p| func.def_inst(defs, p));
@@ -675,6 +817,29 @@ fn apply(func: &mut Function, bi: usize, ii: usize, rw: Rewrite) {
             (IrOp::UboLoad(bank), vec![off])
         }
         Rewrite::Resolved(op, n) => (op, args[n..].to_vec()),
+        Rewrite::Indexed(op, n, tables) => {
+            // Element `k = (o - offset) / stride` is valid iff `(o - offset) % stride == 0 && k < len` (the
+            // subtraction wraps, so an offset below the table fails the range test). An invalid element indexes 0
+            // and clears the predicate: loads read 0, stores and atomics are dropped.
+            let mut rest = args[n..].to_vec();
+            let last = rest.len() - 1;
+            let mut lead = Vec::with_capacity(tables.len() + rest.len());
+            for (root, k0, t) in tables {
+                let k = pre.k(func, k0 as u32);
+                let o = pre.op(func, IrOp::IAdd, vec![root, k], Ty::U32);
+                let (base, stride, len, zero) = (pre.k(func, t.offset), pre.k(func, t.stride), pre.k(func, t.len), pre.k(func, 0));
+                let rel = pre.op(func, IrOp::ISub, vec![o, base], Ty::U32);
+                let q = pre.op(func, IrOp::UDiv, vec![rel, stride], Ty::U32);
+                let m = pre.op(func, IrOp::UMod, vec![rel, stride], Ty::U32);
+                let aligned = pre.op(func, IrOp::ICmp(IntCmp::Eq), vec![m, zero], Ty::Bool);
+                let inside = pre.op(func, IrOp::ICmp(IntCmp::ULt), vec![q, len], Ty::Bool);
+                let ok = pre.op(func, IrOp::LogicalAnd, vec![aligned, inside], Ty::Bool);
+                lead.push(pre.op(func, IrOp::Select, vec![ok, q, zero], Ty::U32));
+                rest[last] = pre.op(func, IrOp::LogicalAnd, vec![rest[last], ok], Ty::Bool);
+            }
+            lead.extend(rest);
+            (op, lead)
+        }
         Rewrite::Window(w) => {
             let mut a = args;
             let last = a.len() - 1;
@@ -738,7 +903,7 @@ fn apply(func: &mut Function, bi: usize, ii: usize, rw: Rewrite) {
 pub fn discover(func: &mut Function, cfg: &LiftConfig) -> Result<Resources, LiftError> {
     fold_pairs(func);
     let defs = func.defs();
-    let mut st = Discover { cfg, res: Resources::default(), query_only: Vec::new(), queried: Vec::new(), window: None };
+    let mut st = Discover { cfg, res: Resources::default(), uses: Vec::new(), window: None };
     let mut plan = Vec::new();
     for (bi, b) in func.blocks.iter().enumerate() {
         for (ii, inst) in b.insts.iter().enumerate() {
@@ -747,13 +912,7 @@ pub fn discover(func: &mut Function, cfg: &LiftConfig) -> Result<Resources, Lift
             }
         }
     }
-    // `image_get_resinfo` reads the LOD's size and the level count, which a storage image cannot query in SPIR-V
-    // (`OpImageQuerySize` only): refused rather than reporting one level.
-    for (img, q) in st.res.images.iter().zip(&st.queried) {
-        if let (Some(offset), true) = (q, img.kind != ImageKind::Sampled) {
-            return Err(LiftError::UnsupportedOp { offset: *offset, op: "image_get_resinfo on a storage image" });
-        }
-    }
+    st.settle_images()?;
     // The window record must not alias another push field (a bank address or guest push data).
     if let Some(w) = st.window {
         let end = w + WINDOW_RECORD_BYTES;

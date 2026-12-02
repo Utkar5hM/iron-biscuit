@@ -6,7 +6,8 @@
 //! ops bitcast explicitly. Lane-varying memory ops take their EXEC predicate (a lane [`Ty::Bool`]) as the last
 //! argument; scalar ops never do.
 
-use crate::config::ImageDim;
+use crate::config::{BaryMode, ImageDim};
+use biscuit_isa::ExpTarget;
 use std::sync::Arc;
 
 /// Scalar component type.
@@ -26,6 +27,8 @@ pub enum Scalar {
     I64,
     /// IEEE binary64.
     F64,
+    /// IEEE binary16 (one half of a dword, reached by a `U32 <-> Vec2(F16)` bitcast: component 0 is the low half).
+    F16,
 }
 
 /// IR value type.
@@ -45,6 +48,8 @@ pub enum Ty {
     I64,
     /// binary64.
     F64,
+    /// binary16.
+    F16,
     /// Two components.
     Vec2(Scalar),
     /// Three components.
@@ -68,6 +73,7 @@ impl Scalar {
             Self::U64 => Ty::U64,
             Self::I64 => Ty::I64,
             Self::F64 => Ty::F64,
+            Self::F16 => Ty::F16,
         }
     }
 }
@@ -105,13 +111,14 @@ impl Ty {
     pub const fn bits(self) -> u32 {
         match self.elem() {
             Self::U64 | Self::I64 | Self::F64 | Self::Mask64 => 64,
+            Self::F16 => 16,
             _ => 32,
         }
     }
 
     /// Floating-point component.
     pub const fn is_float(self) -> bool {
-        matches!(self.elem(), Self::F32 | Self::F64)
+        matches!(self.elem(), Self::F32 | Self::F64 | Self::F16)
     }
 
     /// Mask of all lanes for a mask type, or the all-ones pattern of an integer.
@@ -250,6 +257,62 @@ pub enum Builtin {
     SubgroupInvocationId,
     /// Host `SubgroupId`.
     SubgroupId,
+    /// `VertexIndex` (vertex stage).
+    VertexIndex,
+    /// `InstanceIndex` (vertex stage).
+    InstanceIndex,
+    /// `InvocationId` (tessellation control).
+    InvocationId,
+    /// `PrimitiveId` (fragment stage).
+    PrimitiveId,
+    /// `SampleId` (fragment stage).
+    SampleId,
+    /// `FrontFacing ? 0xFFFF_FFFF : 0` (fragment stage).
+    FrontFace,
+    /// `FragCoord` component as float bits (fragment stage).
+    FragCoord(u8),
+    /// Entry barycentric `axis` (0 = `i`, 1 = `j`) of a pair: an opaque value only [`IrOp::InterpP1`] /
+    /// [`IrOp::InterpP2`] may read.
+    Bary(BaryMode, u8),
+    /// `HelperInvocation` at launch (fragment stage, Bool); the launch EXEC bit is its negation.
+    HelperInvocation,
+}
+
+/// One `exp` instruction (spec 15 §3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ExportOp {
+    /// Target.
+    pub target: ExpTarget,
+    /// Component enable mask.
+    pub en: u8,
+    /// Each source holds two 16-bit halves (colour targets only).
+    pub compr: bool,
+    /// Last export of its class.
+    pub done: bool,
+    /// Valid mask: a lane outside EXEC is demoted to a helper invocation before the export.
+    pub vm: bool,
+}
+
+/// How an [`IrOp::Attr`] reads its stage input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AttrMode {
+    /// Interpolated with this barycentric pair (a `v_interp_p1_f32` / `v_interp_p2_f32` pair).
+    Interp(BaryMode),
+    /// The provoking-vertex value (`v_interp_mov_f32 .., p0`): flat links only.
+    Flat,
+}
+
+/// Screen-space derivative (spec 15 §3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DerivKind {
+    /// `OpDPdxFine`.
+    DxFine,
+    /// `OpDPdyFine`.
+    DyFine,
+    /// `OpDPdxCoarse`.
+    DxCoarse,
+    /// `OpDPdyCoarse`.
+    DyCoarse,
 }
 
 /// A resolved descriptor-backed resource slot (index into the binding lists), or a pending descriptor while its dwords
@@ -284,6 +347,21 @@ pub struct ImgRes {
     pub sampler: Res,
     /// Dimensionality.
     pub dim: ImageDim,
+    /// Bindless element indices carried as leading arguments once resolved: bit 0 the image's array index, bit 1 the
+    /// sampler's (in that order, before the coordinate). 0 for single descriptors.
+    pub indexed: u8,
+}
+
+impl ImgRes {
+    /// An image access with pending descriptor dwords (`words` of the T#) and no sampler.
+    pub const fn pending(words: u32, dim: ImageDim) -> Self {
+        Self { image: Res::unresolved(words), sampler: Res::UNRESOLVED, dim, indexed: 0 }
+    }
+
+    /// Leading index arguments of a resolved op.
+    pub const fn index_args(self) -> usize {
+        (self.indexed & 1) as usize + (self.indexed >> 1 & 1) as usize
+    }
 }
 
 /// Level-of-detail source of an [`IrOp::ImageSampleOp`].
@@ -522,7 +600,8 @@ pub enum IrOp {
     BufferStore(Res),
     /// `[(desc), byte_offset, data, (cmp), pred]` storage-buffer atomic.
     BufferAtomic(Res, AtomicOp),
-    /// `[(desc), coord, pred]` storage-image read (Vec4).
+    /// `[(desc), coord, (lod), pred]` texel read (Vec4): `OpImageRead` on a storage binding, `OpImageFetch` on a
+    /// sampled one (the only form that takes the mip level).
     ImageLoad(ImgRes),
     /// `[(desc), coord, data_vec4, pred]` storage-image write.
     ImageStore(ImgRes),
@@ -545,6 +624,38 @@ pub enum IrOp {
     Barrier,
     /// Lockstep LDS fence: subgroup execution and memory barrier (spec 02 inv 11).
     SubgroupBarrier,
+    /// `[s0, s1, s2, s3, pred]` `exp`: the four source dwords (0 for disabled components) under the lane predicate.
+    Export(ExportOp),
+    /// `[i]` `v_interp_p1_f32`: a marker only its [`IrOp::InterpP2`] may read.
+    InterpP1 {
+        /// Attribute.
+        attr: u8,
+        /// Channel.
+        chan: u8,
+    },
+    /// `[p1, j, pred]` `v_interp_p2_f32`; resolved to [`IrOp::Attr`] with its `p1`.
+    InterpP2 {
+        /// Attribute.
+        attr: u8,
+        /// Channel.
+        chan: u8,
+    },
+    /// Raw dword of pixel-shader input `attr<attr>.<chan>` (interpolated by the host, or flat).
+    Attr {
+        /// Attribute.
+        attr: u8,
+        /// Channel.
+        chan: u8,
+        /// Interpolation.
+        mode: AttrMode,
+    },
+    /// `[value, pred]` value of lane `4q + perm[lane & 3]` of this lane's quad (fragment DPP `quad_perm`); only a
+    /// derivative pattern may consume it.
+    QuadFetch([u8; 4]),
+    /// `[value]` screen-space derivative of an F32.
+    Deriv(DerivKind),
+    /// `[mask]` `s_wqm`: every lane of a quad with a set lane.
+    Wqm,
 }
 
 impl IrOp {
@@ -564,6 +675,7 @@ impl IrOp {
                 | Self::LdsAtomic(_)
                 | Self::Barrier
                 | Self::SubgroupBarrier
+                | Self::Export(_)
         )
     }
 
@@ -586,7 +698,14 @@ impl IrOp {
                 | Self::LdsLoad
                 | Self::LdsStore
                 | Self::LdsAtomic(_)
+                | Self::Export(_)
         )
+    }
+
+    /// True for ops whose result depends on the other invocations of the pixel quad (implicit-derivative samples and
+    /// explicit derivatives): they need quad-uniform control flow.
+    pub fn needs_quad_uniform(&self) -> bool {
+        self.is_implicit_sample() || matches!(self, Self::Deriv(_))
     }
 
     /// True for a sample with implicit derivatives (implicit LOD or bias, not a gather). It has no side effects, and
@@ -606,6 +725,8 @@ impl IrOp {
                 | Self::Mbcnt { .. }
                 | Self::Permlane { .. }
                 | Self::Bpermute
+                | Self::QuadFetch(_)
+                | Self::Wqm
         )
     }
 
@@ -629,6 +750,15 @@ impl IrOp {
             Self::FindLsb => "mask ff1",
             Self::Barrier => "s_barrier",
             Self::LdsLoad | Self::LdsStore | Self::LdsAtomic(_) => "lds",
+            Self::Export(_) => "exp",
+            Self::InterpP1 { .. } => "v_interp_p1_f32",
+            Self::InterpP2 { .. } => "v_interp_p2_f32",
+            Self::Attr { .. } => "v_interp_mov_f32",
+            Self::QuadFetch(_) => "dpp quad_perm",
+            Self::Deriv(_) => "derivative",
+            Self::Wqm => "s_wqm",
+            Self::Builtin(Builtin::Bary(..)) => "barycentric",
+            Self::Builtin(_) => "entry builtin",
             _ => "ir op",
         }
     }

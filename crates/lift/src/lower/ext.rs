@@ -95,10 +95,17 @@ impl Lowerer<'_> {
     /// writes, and sets the extra DPP write predicate (invalid source without `BOUND_CTRL`, row/bank masks).
     pub(super) fn ext_begin(&mut self, inst: &Inst) -> R {
         self.write_pred = None;
-        let Modifiers::Dpp(d) = inst.mods else { return Ok(()) };
         let vgpr_dst = matches!(inst.dst.as_slice(), [RegRange { reg: Reg::Vgpr(_), .. }]);
-        if !vgpr_dst || inst.implicit.contains(Implicit::WRITE_VCC) || inst.implicit.contains(Implicit::WRITE_EXEC) {
+        let masked = inst.implicit.contains(Implicit::WRITE_VCC) || inst.implicit.contains(Implicit::WRITE_EXEC);
+        if matches!(inst.mods, Modifiers::Dpp(_) | Modifiers::Dpp8(_)) && (!vgpr_dst || masked) {
             return Err(self.err("DPP with a mask destination"));
+        }
+        if let Modifiers::Dpp8(d) = inst.mods {
+            return self.dpp8_begin(d);
+        }
+        let Modifiers::Dpp(d) = inst.mods else { return Ok(()) };
+        if self.cfg.stage.is_graphics() {
+            return self.gfx_dpp16(d.ctrl, d.row_mask, d.bank_mask);
         }
         let mut p = None;
         if !d.bound_ctrl {
@@ -148,6 +155,8 @@ impl Lowerer<'_> {
                 let op = if m.sext >> i & 1 == 1 { IrOp::BitExtractS } else { IrOp::BitExtractU };
                 self.op(op, &[v, o, w], Ty::U32)
             }
+            Modifiers::Dpp(d) if i == 0 && self.cfg.stage.is_graphics() => self.quad_fetch(v, d.ctrl),
+            Modifiers::Dpp8(d) if i == 0 => self.dpp8_src(d, v),
             Modifiers::Dpp(d) if i == 0 => {
                 let (src, _) = self.dpp_lane(d.ctrl);
                 let k4 = self.c32(4);

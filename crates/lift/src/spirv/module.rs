@@ -50,6 +50,7 @@ pub mod op {
     pub const IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
     pub const IMAGE_SAMPLE_DREF_IMPLICIT_LOD: u16 = 89;
     pub const IMAGE_SAMPLE_DREF_EXPLICIT_LOD: u16 = 90;
+    pub const IMAGE_FETCH: u16 = 95;
     pub const IMAGE_GATHER: u16 = 96;
     pub const IMAGE_DREF_GATHER: u16 = 97;
     pub const IMAGE_READ: u16 = 98;
@@ -118,6 +119,10 @@ pub mod op {
     pub const BIT_FIELD_U_EXTRACT: u16 = 203;
     pub const BIT_REVERSE: u16 = 204;
     pub const BIT_COUNT: u16 = 205;
+    pub const DPDX_FINE: u16 = 210;
+    pub const DPDY_FINE: u16 = 211;
+    pub const DPDX_COARSE: u16 = 213;
+    pub const DPDY_COARSE: u16 = 214;
     pub const CONTROL_BARRIER: u16 = 224;
     pub const ATOMIC_EXCHANGE: u16 = 229;
     pub const ATOMIC_COMPARE_EXCHANGE: u16 = 230;
@@ -147,6 +152,8 @@ pub mod op {
     pub const FMA_KHR: u16 = 4427;
     /// `SPV_EXT_mesh_shader` task-shader terminator.
     pub const EMIT_MESH_TASKS_EXT: u16 = 5294;
+    /// Core in SPIR-V 1.6.
+    pub const DEMOTE_TO_HELPER_INVOCATION: u16 = 5380;
 }
 
 /// Capabilities used by the emitter.
@@ -155,13 +162,21 @@ pub mod cap {
     pub const SHADER: u32 = 1;
     pub const GEOMETRY: u32 = 2;
     pub const TESSELLATION: u32 = 3;
+    pub const FLOAT16: u32 = 9;
     pub const FLOAT64: u32 = 10;
     pub const INT64: u32 = 11;
     pub const STORAGE_IMAGE_MULTISAMPLE: u32 = 27;
+    pub const SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 29;
     pub const IMAGE_MS_ARRAY: u32 = 30;
+    pub const STORAGE_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 31;
+    pub const CLIP_DISTANCE: u32 = 32;
+    pub const CULL_DISTANCE: u32 = 33;
+    pub const SAMPLE_RATE_SHADING: u32 = 35;
     pub const SAMPLED_1D: u32 = 43;
     pub const IMAGE_1D: u32 = 44;
+    pub const SAMPLED_CUBE_ARRAY: u32 = 45;
     pub const IMAGE_QUERY: u32 = 50;
+    pub const DERIVATIVE_CONTROL: u32 = 51;
     pub const STORAGE_IMAGE_READ_WITHOUT_FORMAT: u32 = 55;
     pub const STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: u32 = 56;
     pub const GROUP_NON_UNIFORM: u32 = 61;
@@ -170,9 +185,14 @@ pub mod cap {
     pub const DENORM_PRESERVE: u32 = 4464;
     pub const DENORM_FLUSH_TO_ZERO: u32 = 4465;
     pub const SIGNED_ZERO_INF_NAN_PRESERVE: u32 = 4466;
+    pub const STENCIL_EXPORT_EXT: u32 = 5013;
     pub const MESH_SHADING_EXT: u32 = 5283;
+    pub const SHADER_NON_UNIFORM: u32 = 5301;
+    pub const SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5307;
+    pub const STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5309;
     pub const VULKAN_MEMORY_MODEL: u32 = 5345;
     pub const PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347;
+    pub const DEMOTE_TO_HELPER_INVOCATION: u32 = 5379;
     /// `FMAKHR` (`SPV_KHR_fma`).
     pub const FMA_KHR: u32 = 6030;
 }
@@ -183,6 +203,7 @@ pub mod class {
     pub const UNIFORM_CONSTANT: u32 = 0;
     pub const INPUT: u32 = 1;
     pub const UNIFORM: u32 = 2;
+    pub const OUTPUT: u32 = 3;
     pub const WORKGROUP: u32 = 4;
     pub const PRIVATE: u32 = 6;
     pub const PUSH_CONSTANT: u32 = 9;
@@ -197,12 +218,47 @@ pub mod deco {
     pub const BLOCK: u32 = 2;
     pub const ARRAY_STRIDE: u32 = 6;
     pub const BUILTIN: u32 = 11;
+    pub const NO_PERSPECTIVE: u32 = 13;
     pub const FLAT: u32 = 14;
+    pub const PATCH: u32 = 15;
+    pub const CENTROID: u32 = 16;
+    pub const SAMPLE: u32 = 17;
     pub const NON_WRITABLE: u32 = 24;
+    pub const LOCATION: u32 = 30;
     pub const BINDING: u32 = 33;
     pub const DESCRIPTOR_SET: u32 = 34;
     pub const OFFSET: u32 = 35;
     pub const NO_CONTRACTION: u32 = 42;
+    pub const NON_UNIFORM: u32 = 5300;
+}
+
+/// `BuiltIn` values.
+#[allow(missing_docs)]
+pub mod bi {
+    pub const POSITION: u32 = 0;
+    pub const POINT_SIZE: u32 = 1;
+    pub const CLIP_DISTANCE: u32 = 3;
+    pub const CULL_DISTANCE: u32 = 4;
+    pub const PRIMITIVE_ID: u32 = 7;
+    pub const INVOCATION_ID: u32 = 8;
+    pub const FRAG_COORD: u32 = 15;
+    pub const FRONT_FACING: u32 = 17;
+    pub const SAMPLE_ID: u32 = 18;
+    pub const SAMPLE_MASK: u32 = 20;
+    pub const FRAG_DEPTH: u32 = 22;
+    pub const HELPER_INVOCATION: u32 = 23;
+    pub const VERTEX_INDEX: u32 = 42;
+    pub const INSTANCE_INDEX: u32 = 43;
+    pub const FRAG_STENCIL_REF_EXT: u32 = 5014;
+}
+
+/// Execution modes.
+#[allow(missing_docs)]
+pub mod mode {
+    pub const DEPTH_REPLACING: u32 = 12;
+    pub const DENORM_PRESERVE: u32 = 4459;
+    pub const SIGNED_ZERO_INF_NAN_PRESERVE: u32 = 4461;
+    pub const STENCIL_REF_REPLACING_EXT: u32 = 5027;
 }
 
 /// Scopes.
@@ -363,6 +419,9 @@ impl Module {
     pub fn float(&mut self, bits: u32) -> u32 {
         if bits == 64 {
             self.caps.insert(cap::FLOAT64);
+        }
+        if bits == 16 {
+            self.caps.insert(cap::FLOAT16);
         }
         self.ty(op::TYPE_FLOAT, &[bits])
     }

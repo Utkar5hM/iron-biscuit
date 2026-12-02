@@ -1,5 +1,5 @@
-//! Pattern 0: per-lane EXEC / VCC scalarization for graphics Wave64 on hosts without `Native64` (`Mode::Single`,
-//! one guest lane per invocation, the other 63 lanes invisible).
+//! Pattern 0: per-lane EXEC / VCC scalarization for graphics stages (`Mode::Single`: one guest lane per invocation
+//! at both wave widths, the other lanes invisible; spec 15 §3).
 //!
 //! A wave mask is only observable per lane when every consumer reads this lane's bit. Masks built bit-parallel from
 //! `v_cmp` / `v_cmpx` / carry-out ballots (`v_add_co`, `v_sub_co`, `v_add_co_ci`, `v_div_scale`), the launch mask and
@@ -14,9 +14,18 @@
 //!
 //! Anything else (a mask read as a number, `s_bcnt1`, `v_readlane`, `v_mbcnt`, a branch failing the region check)
 //! keeps its ballot / launch-mask use and fails closed in wave lowering (`UnsupportedGraphicsWaveOp`).
+//!
+//! Pixel stage (spec 15 §3): the launch bit is `!HelperInvocation`, and `s_wqm d, m` has the bit `true`. The hardware
+//! bit is "some lane of my quad is in `m`", so the two differ only on quads with no lane in `m`. That is exact when
+//! those lanes can never be observed again: every store, atomic and valid-mask export reachable after the `s_wqm` must
+//! run under a mask that provably implies `m` (a launch mask narrowed by kills stays narrowed; one narrowed by control
+//! flow is widened again, fails the proof and is refused), and an export without a valid mask needs `m` to be the
+//! launch mask itself.
 
 use crate::cfg;
-use crate::ir::{BlockId, Builtin, Function, Inst, IntCmp, IrOp, SampleLod, Terminator, Ty, Value};
+use crate::config::{LiftConfig, LiftError, Stage};
+use crate::ir::{BlockId, Builtin, Function, Inst, IntCmp, IrOp, Terminator, Ty, Value};
+use biscuit_isa::ExpTarget;
 use std::collections::{HashMap, HashSet};
 
 /// A mask-domain node: one 64-bit value, or a 64-bit mask held as two SGPR halves `(lo, hi)`.
@@ -30,6 +39,8 @@ enum Node {
 #[derive(Debug, Clone)]
 enum Rule {
     Const(bool),
+    /// The pixel-stage launch mask: `!HelperInvocation`.
+    Launch,
     /// Same bits as another node (`Bitcast`, `MakeU64(U64Lo x, U64Hi x)`).
     Same(Node),
     /// `Ballot(p)`: the existing per-lane Bool `p`.
@@ -46,7 +57,7 @@ enum Rule {
 impl Rule {
     fn deps(&self) -> Vec<Node> {
         match self {
-            Self::Const(_) | Self::Lane(_) => Vec::new(),
+            Self::Const(_) | Self::Launch | Self::Lane(_) => Vec::new(),
             Self::Same(n) | Self::Not(n) => vec![*n],
             Self::And(a, b) | Self::Or(a, b) | Self::Xor(a, b) | Self::Select(_, a, b) => vec![*a, *b],
             Self::Phi(_, _, a) => a.clone(),
@@ -73,6 +84,16 @@ struct Sc<'a> {
     new_tys: Vec<Ty>,
     /// `(block, insert before original index, phi, inst)`.
     pending: Vec<(usize, usize, bool, Inst)>,
+    /// Guest mask width (32 or 64).
+    width: u32,
+    /// Pixel stage: the launch bit is `!HelperInvocation`.
+    pixel: bool,
+    /// The materialized launch bit.
+    launch: Option<Value>,
+    /// Materialized bits that are constants.
+    known: HashMap<Value, bool>,
+    /// The two constant bits, once materialized.
+    consts: [Option<Value>; 2],
 }
 
 impl Sc<'_> {
@@ -80,14 +101,20 @@ impl Sc<'_> {
         self.func.def_inst(&self.defs, v)
     }
 
+    /// True for an integer of the guest mask width (the only values that can be wave masks).
     fn wide(&self, v: Value) -> bool {
-        self.func.ty(v).bits() == 64 && matches!(self.func.ty(v), Ty::U64 | Ty::I64 | Ty::Mask64)
+        match self.func.ty(v) {
+            Ty::U64 | Ty::I64 | Ty::Mask64 => self.width == 64,
+            Ty::U32 | Ty::I32 | Ty::Mask32 => self.width == 32,
+            _ => false,
+        }
     }
 
     fn rule(&self, n: Node) -> Option<Rule> {
+        let ones = if self.width == 64 { u64::MAX } else { u64::from(u32::MAX) };
         let const_bit = |k: u64| match k {
             0 => Some(Rule::Const(false)),
-            u64::MAX => Some(Rule::Const(true)),
+            k if k == ones => Some(Rule::Const(true)),
             _ => None,
         };
         match n {
@@ -99,7 +126,8 @@ impl Sc<'_> {
                 let a = &d.args;
                 match &d.op {
                     IrOp::Ballot => Some(Rule::Lane(a[0])),
-                    IrOp::Builtin(Builtin::InitialExec) => Some(Rule::Const(true)),
+                    IrOp::Builtin(Builtin::InitialExec) if self.pixel => Some(Rule::Launch),
+                    IrOp::Builtin(Builtin::InitialExec) | IrOp::Wqm => Some(Rule::Const(true)),
                     IrOp::Const(k) => const_bit(*k),
                     IrOp::Bitcast if self.wide(a[0]) => Some(Rule::Same(Node::V(a[0]))),
                     IrOp::Not => Some(Rule::Not(Node::V(a[0]))),
@@ -251,7 +279,33 @@ impl Sc<'_> {
         }
     }
 
-    /// Emits (once) the Bool holding `bit(n)`; `n` must be analyzed and not bad.
+    /// The constant bit `c` (one instruction per value, at the top of the entry block).
+    fn konst(&mut self, c: bool) -> Value {
+        if let Some(v) = self.consts[usize::from(c)] {
+            return v;
+        }
+        let v = self.new_value(Ty::Bool);
+        self.pending.push((0, 0, false, Inst { result: Some(v), op: IrOp::Const(u64::from(c)), args: vec![], offset: 0 }));
+        self.known.insert(v, c);
+        self.consts[usize::from(c)] = Some(v);
+        v
+    }
+
+    /// The pixel-stage launch bit `!HelperInvocation`, read once at the top of the entry block.
+    fn launch_bit(&mut self) -> Value {
+        if let Some(v) = self.launch {
+            return v;
+        }
+        let h = self.new_value(Ty::Bool);
+        let load = Inst { result: Some(h), op: IrOp::Builtin(Builtin::HelperInvocation), args: vec![], offset: 0 };
+        self.pending.push((0, 0, false, load));
+        let v = self.push((0, 0), IrOp::LogicalNot, vec![h]);
+        self.launch = Some(v);
+        v
+    }
+
+    /// Emits (once) the Bool holding `bit(n)`; `n` must be analyzed and not bad. Constant bits fold, so a mask that
+    /// is all lanes by construction (`s_wqm`, a non-pixel launch mask) yields the constant `true`.
     fn bit(&mut self, n: Node) -> Value {
         if let Some(&v) = self.bits.get(&n) {
             return v;
@@ -259,30 +313,43 @@ impl Sc<'_> {
         let rule = self.rules.get(&n).cloned().flatten();
         let at = self.anchor(n);
         let v = match rule {
-            Some(Rule::Const(c)) => {
-                let v = self.new_value(Ty::Bool);
-                self.pending.push((0, 0, false, Inst { result: Some(v), op: IrOp::Const(u64::from(c)), args: vec![], offset: 0 }));
-                v
-            }
+            Some(Rule::Const(c)) => self.konst(c),
+            Some(Rule::Launch) => self.launch_bit(),
             Some(Rule::Lane(p)) => p,
             Some(Rule::Same(m)) => self.bit(m),
             Some(Rule::Not(a)) => {
                 let a = self.bit(a);
-                self.push(at, IrOp::LogicalNot, vec![a])
+                match self.known.get(&a).copied() {
+                    Some(k) => self.konst(!k),
+                    None => self.push(at, IrOp::LogicalNot, vec![a]),
+                }
             }
             Some(Rule::And(a, b) | Rule::Or(a, b)) => {
-                let op = if matches!(self.rules[&n], Some(Rule::And(..))) { IrOp::LogicalAnd } else { IrOp::LogicalOr };
+                let and = matches!(self.rules[&n], Some(Rule::And(..)));
                 let (a, b) = (self.bit(a), self.bit(b));
-                self.push(at, op, vec![a, b])
+                match (self.known.get(&a).copied(), self.known.get(&b).copied()) {
+                    // The absorbing constant wins, the neutral one drops out.
+                    (Some(k), _) | (_, Some(k)) if k != and => self.konst(k),
+                    (Some(_), _) => b,
+                    (_, Some(_)) => a,
+                    _ => self.push(at, if and { IrOp::LogicalAnd } else { IrOp::LogicalOr }, vec![a, b]),
+                }
             }
             Some(Rule::Xor(a, b)) => {
                 let (a, b) = (self.bit(a), self.bit(b));
-                let nb = self.push(at, IrOp::LogicalNot, vec![b]);
-                self.push(at, IrOp::Select, vec![a, nb, b])
+                match (self.known.get(&a).copied(), self.known.get(&b).copied()) {
+                    (Some(x), Some(y)) => self.konst(x != y),
+                    (Some(false), _) => b,
+                    (_, Some(false)) => a,
+                    _ => {
+                        let nb = self.push(at, IrOp::LogicalNot, vec![b]);
+                        self.push(at, IrOp::Select, vec![a, nb, b])
+                    }
+                }
             }
             Some(Rule::Select(c, a, b)) => {
                 let (a, b) = (self.bit(a), self.bit(b));
-                self.push(at, IrOp::Select, vec![c, a, b])
+                if a == b { a } else { self.push(at, IrOp::Select, vec![c, a, b]) }
             }
             Some(Rule::Phi(block, preds, args)) => {
                 let r = self.new_value(Ty::Bool);
@@ -350,8 +417,59 @@ fn region(succs: &[Vec<usize>], entry: usize, s: usize) -> HashSet<usize> {
     r
 }
 
-/// Applies Pattern 0 to `func` (graphics Wave64 lifted for a 32-wide host).
-pub fn scalarize(func: &mut Function) {
+/// Refuses every `s_wqm` whose `true` lane bit could be observed to differ from the hardware's (module comment).
+fn check_wqm(sc: &mut Sc<'_>, succs: &[Vec<usize>]) -> Result<(), LiftError> {
+    let func = sc.func;
+    let launch = func
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .find(|i| i.op == IrOp::Builtin(Builtin::InitialExec))
+        .and_then(|i| i.result);
+    for (bi, blk) in func.blocks.iter().enumerate() {
+        for (ii, w) in blk.insts.iter().enumerate().filter(|(_, i)| i.op == IrOp::Wqm) {
+            let refuse = LiftError::UnsupportedGraphicsWaveOp { offset: w.offset, op: "s_wqm" };
+            let m = Node::V(w.args[0]);
+            if !sc.analyze(m) {
+                return Err(refuse);
+            }
+            // Blocks reachable from the `s_wqm` over at least one edge (its own block again only around a loop).
+            let mut after = vec![false; func.blocks.len()];
+            let mut work = succs[bi].clone();
+            while let Some(b) = work.pop() {
+                if !std::mem::replace(&mut after[b], true) {
+                    work.extend(&succs[b]);
+                }
+            }
+            for (b, x) in func.blocks.iter().enumerate() {
+                for (i, e) in x.insts.iter().enumerate() {
+                    if !(after[b] || (b == bi && i > ii)) || !(e.op.has_side_effects() && e.op.is_predicated()) {
+                        continue;
+                    }
+                    let Some(&pred) = e.args.last() else { continue };
+                    let masked = sc.implies_bool(pred, m, &mut Proof::default());
+                    let ok = match e.op {
+                        IrOp::Export(x) if x.vm => masked,
+                        IrOp::Export(x) if x.target == ExpTarget::Null => true,
+                        // No valid mask: every launched lane exports, so none of them may be widened wrongly.
+                        IrOp::Export(_) => launch.is_some_and(|l| {
+                            let l = Node::V(l);
+                            sc.analyze(l) && sc.implies(l, m, &mut Proof::default())
+                        }),
+                        _ => masked,
+                    };
+                    if !ok {
+                        return Err(refuse);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Applies Pattern 0 to `func` (a graphics stage lifted one guest lane per invocation).
+pub fn scalarize(func: &mut Function, cfg: &LiftConfig) -> Result<(), LiftError> {
     let succs = func.succs();
     let preds = func.preds();
     let exits: Vec<usize> = (0..func.blocks.len()).filter(|&b| succs[b].is_empty()).collect();
@@ -371,6 +489,11 @@ pub fn scalarize(func: &mut Function) {
         bits: HashMap::new(),
         new_tys: Vec::new(),
         pending: Vec::new(),
+        width: cfg.wave.lanes(),
+        pixel: cfg.stage == Stage::Fragment,
+        launch: None,
+        known: HashMap::new(),
+        consts: [None, None],
     };
     // Lane-local reads.
     let mut alias: HashMap<Value, Value> = HashMap::new();
@@ -382,6 +505,10 @@ pub fn scalarize(func: &mut Function) {
             }
         }
     }
+    for (_, m) in &actives {
+        sc.analyze(Node::V(*m));
+    }
+    check_wqm(&mut sc, &succs)?;
     for (r, m) in actives {
         if sc.analyze(Node::V(m)) {
             let v = sc.bit(Node::V(m));
@@ -410,8 +537,8 @@ pub fn scalarize(func: &mut Function) {
         }
         let en = Node::V(e);
         let ok_insts = r.iter().flat_map(|&b| &func.blocks[b].insts).all(|i| {
-            let implicit = matches!(i.op, IrOp::ImageSampleOp(_, s) if matches!(s.lod, SampleLod::Implicit | SampleLod::Bias));
-            if implicit {
+            // Quad-dependent ops need every invocation of the quad on the same path.
+            if i.op.needs_quad_uniform() || matches!(i.op, IrOp::QuadFetch(_)) {
                 return false;
             }
             if i.op.is_predicated() {
@@ -485,6 +612,7 @@ pub fn scalarize(func: &mut Function) {
         v
     });
     func.dce();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -501,6 +629,11 @@ mod tests {
             bits: HashMap::new(),
             new_tys: Vec::new(),
             pending: Vec::new(),
+            width: 64,
+            pixel: false,
+            launch: None,
+            known: HashMap::new(),
+            consts: [None, None],
         }
     }
 

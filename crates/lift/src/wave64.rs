@@ -5,8 +5,13 @@
 //! guest lane `s`, half 1 is guest lane `32 + s` of guest wave `SubgroupId`; uniform values (SGPRs, EXEC, VCC, SCC)
 //! stay single. Each half of a VALU op is predicated by its own EXEC bit because the frontend already expressed the
 //! predicate with [`IrOp::LaneActive`]. Host control flow is uniform, so every subgroup op is in uniform flow.
+//!
+//! Graphics stages (spec 15 §3) lower one guest lane per invocation at both wave widths, whatever the strategy: host
+//! subgroups are not guest waves there. A vertex or tessellation-evaluation invocation is lane 0 of a one-vertex wave,
+//! so its masks are exact numbers (bit 0 is the lane) and every wave op has a closed form; the other graphics stages
+//! do not know their lane index and go through [`crate::scalarize`].
 
-use crate::config::{LiftConfig, LiftError, WaveStrategy};
+use crate::config::{LiftConfig, LiftError, Stage, WaveStrategy};
 use crate::ir::{Builtin, Function, Inst, IntCmp, IrOp, Scalar, Ty, Value};
 use crate::ssa;
 use biscuit_isa::MaskWidth;
@@ -29,20 +34,27 @@ enum Mode {
     Native(u32),
     /// Twinned halves of a 64-lane guest wave in a 32-lane host subgroup.
     Paired,
-    /// Graphics Wave64 without `Native64`: one guest lane per invocation, cross-half ops refused.
+    /// Graphics stage: one guest lane per invocation, cross-lane ops refused.
     Single,
 }
 
 fn mode(cfg: &LiftConfig) -> Result<Mode, LiftError> {
     let bad = Err(LiftError::UnsupportedOp { offset: 0, op: "wave strategy" });
-    match (cfg.stage.is_graphics(), cfg.wave, cfg.strategy) {
-        (_, MaskWidth::Wave32, WaveStrategy::Native32) => Ok(Mode::Native(32)),
-        (_, MaskWidth::Wave32, _) => bad,
-        (_, MaskWidth::Wave64, WaveStrategy::Native64) => Ok(Mode::Native(64)),
-        (true, MaskWidth::Wave64, _) => Ok(Mode::Single),
-        (false, MaskWidth::Wave64, WaveStrategy::Paired64) => Ok(Mode::Paired),
-        (false, MaskWidth::Wave64, WaveStrategy::Native32) => bad,
+    if cfg.stage.is_graphics() {
+        return Ok(Mode::Single);
     }
+    match (cfg.wave, cfg.strategy) {
+        (MaskWidth::Wave32, WaveStrategy::Native32) => Ok(Mode::Native(32)),
+        (MaskWidth::Wave32, _) => bad,
+        (MaskWidth::Wave64, WaveStrategy::Native64) => Ok(Mode::Native(64)),
+        (MaskWidth::Wave64, WaveStrategy::Paired64) => Ok(Mode::Paired),
+        (MaskWidth::Wave64, WaveStrategy::Native32) => bad,
+    }
+}
+
+/// True when an invocation of the stage is lane 0 of a one-lane guest wave (spec 15 §3).
+const fn lane0(cfg: &LiftConfig) -> bool {
+    matches!(cfg.stage, Stage::Vertex | Stage::TessEval)
 }
 
 fn guest_items(cfg: &LiftConfig) -> Result<u32, LiftError> {
@@ -88,6 +100,8 @@ struct Lower<'a> {
     initial: HashSet<Value>,
     /// A launch mask is read other than as this lane's predicate (graphics `Single` refuses it).
     exec_observable: bool,
+    /// The invocation is lane 0 of a one-lane wave ([`lane0`]).
+    lane0: bool,
 }
 
 impl Lower<'_> {
@@ -145,10 +159,49 @@ impl Lower<'_> {
         }
     }
 
-    /// True when every lane of the mask is set; a graphics launch mask counts (the invocation itself is live).
+    /// True when every lane of the mask is set; a non-pixel graphics launch mask counts (the invocation itself is
+    /// live; a pixel shader's launch bit is `!HelperInvocation`, resolved by the scalarizer).
     fn is_all_ones(&self, v: Value) -> bool {
-        (self.cfg.stage.is_graphics() && self.initial.contains(&v))
+        (self.cfg.stage.is_graphics() && self.cfg.stage != Stage::Fragment && self.initial.contains(&v))
             || self.consts.get(v.index()).copied().flatten() == Some(self.func.ty(v).ones())
+    }
+
+    /// Closed forms of the wave ops for lane 0 of a one-lane wave: a mask is an integer whose bit 0 is this lane.
+    /// `Ok(None)` leaves the op to the generic path.
+    fn lane0_op(&mut self, inst: &Inst) -> Result<Option<Value>, LiftError> {
+        let a = |lw: &Self, i: usize| lw.arg(inst.args[i], 0);
+        let ty = inst.result.map_or(Ty::U32, |r| self.func.ty(r));
+        Ok(Some(match &inst.op {
+            IrOp::Builtin(Builtin::InitialExec) => self.emit(IrOp::Const(1), vec![], ty),
+            IrOp::Builtin(Builtin::GuestLaneId) => self.c32(0),
+            IrOp::LaneActive => {
+                let m = a(self, 0);
+                let mty = self.func.ty(m);
+                let one = self.emit(IrOp::Const(1), vec![], mty);
+                let bit = self.emit(IrOp::And, vec![m, one], mty);
+                let zero = self.emit(IrOp::Const(0), vec![], mty);
+                self.emit(IrOp::ICmp(IntCmp::Ne), vec![bit, zero], Ty::Bool)
+            }
+            IrOp::Ballot => {
+                let (one, zero) = (self.emit(IrOp::Const(1), vec![], ty), self.emit(IrOp::Const(0), vec![], ty));
+                self.emit(IrOp::Select, vec![a(self, 0), one, zero], ty)
+            }
+            IrOp::Readfirstlane => a(self, 0),
+            IrOp::Mbcnt { .. } => a(self, 1),
+            IrOp::Readlane | IrOp::Writelane => {
+                let li = if inst.op == IrOp::Readlane { 1 } else { 2 };
+                let lanes = u64::from(self.cfg.wave.lanes() - 1);
+                match (self.consts[inst.args[li].index()].map(|k| k & lanes), &inst.op) {
+                    (Some(0), IrOp::Readlane) => a(self, 0),
+                    (Some(0), _) => a(self, 1),
+                    (Some(_), IrOp::Writelane) => a(self, 0),
+                    // No other lane exists to read; a run-time lane index is not folded.
+                    _ => return Err(self.refuse(&inst.op)),
+                }
+            }
+            op if op.is_cross_lane() => return Err(self.refuse(op)),
+            _ => return Ok(None),
+        }))
     }
 
     fn lane_active(&mut self, mask: Value, h: usize, ones: bool) -> Result<Value, LiftError> {
@@ -344,6 +397,14 @@ impl Lower<'_> {
         let halves = if paired && (varying_res || varying_arg) { 2 } else { 1 };
         let rty = inst.result.map(|r| self.func.ty(r));
         let single = self.mode == Mode::Single;
+        if self.lane0 {
+            if let Some(v) = self.lane0_op(&inst)? {
+                if let Some(r) = inst.result {
+                    self.bind(r, 0, v);
+                }
+                return Ok(());
+            }
+        }
         if single && inst.op.is_cross_lane() {
             return Err(self.refuse(&inst.op));
         }
@@ -445,26 +506,56 @@ impl Lower<'_> {
     }
 }
 
-/// Constant value of every result, folded through integer ALU to a fixed point (lane indices such as
-/// `v_readlane s, 5` arrive as `And(5, lanes - 1)`).
-fn fold_consts(func: &Function) -> Vec<Option<u64>> {
+/// Constant value of every result, folded through integer and boolean ALU to a fixed point (lane indices such as
+/// `v_readlane s, 5` arrive as `And(5, lanes - 1)`; a one-vertex wave's masks fold from the declared wave-info
+/// constants, which is what proves an NGG primitive export dead). Integers only; a `Bool` is 0 or 1.
+pub(crate) fn fold_consts(func: &Function) -> Vec<Option<u64>> {
     let mut c: Vec<Option<u64>> = vec![None; func.values.len()];
     loop {
         let mut changed = false;
         for i in func.blocks.iter().flat_map(|b| &b.insts) {
             let Some(r) = i.result.filter(|r| c[r.index()].is_none()) else { continue };
-            let Some(a) = i.args.iter().map(|v| c[v.index()]).collect::<Option<Vec<u64>>>() else { continue };
-            let (ty, bits) = (func.ty(r), u64::from(func.ty(r).bits()));
+            let ty = func.ty(r);
+            if ty.is_float() || ty.components() != 1 || i.args.iter().any(|a| func.ty(*a).is_float()) {
+                continue;
+            }
+            let a: Vec<Option<u64>> = i.args.iter().map(|v| c[v.index()]).collect();
+            let bits = u64::from(ty.bits());
+            let wide = |k: usize| u64::from(func.ty(i.args[k]).bits());
             let v = match (&i.op, &a[..]) {
                 (IrOp::Const(k), _) => Some(*k),
-                (IrOp::And, &[x, y]) => Some(x & y),
-                (IrOp::Or, &[x, y]) => Some(x | y),
-                (IrOp::Xor, &[x, y]) => Some(x ^ y),
-                (IrOp::IAdd, &[x, y]) => Some(x.wrapping_add(y)),
-                (IrOp::ISub, &[x, y]) => Some(x.wrapping_sub(y)),
-                (IrOp::Shl, &[x, y]) if y < bits => Some(x << y),
-                (IrOp::LShr, &[x, y]) if y < bits => Some(x >> y),
-                (IrOp::Bitcast | IrOp::UConvert, &[x]) if u64::from(func.ty(i.args[0]).bits()) <= bits => Some(x),
+                // An absorbing operand decides the result alone.
+                (IrOp::And | IrOp::LogicalAnd | IrOp::IMul, [Some(0), _] | [_, Some(0)]) => Some(0),
+                (IrOp::LogicalOr, [Some(1), _] | [_, Some(1)]) => Some(1),
+                (IrOp::Select, &[Some(k), t, f]) => if k != 0 { t } else { f },
+                (IrOp::And | IrOp::LogicalAnd, &[Some(x), Some(y)]) => Some(x & y),
+                (IrOp::Or | IrOp::LogicalOr, &[Some(x), Some(y)]) => Some(x | y),
+                (IrOp::Xor, &[Some(x), Some(y)]) => Some(x ^ y),
+                (IrOp::Not, &[Some(x)]) => Some(if ty == Ty::Bool { u64::from(x == 0) } else { !x }),
+                (IrOp::LogicalNot, &[Some(x)]) => Some(u64::from(x == 0)),
+                (IrOp::IAdd, &[Some(x), Some(y)]) => Some(x.wrapping_add(y)),
+                (IrOp::ISub, &[Some(x), Some(y)]) => Some(x.wrapping_sub(y)),
+                (IrOp::IMul, &[Some(x), Some(y)]) => Some(x.wrapping_mul(y)),
+                (IrOp::UMin, &[Some(x), Some(y)]) => Some(x.min(y)),
+                (IrOp::UMax, &[Some(x), Some(y)]) => Some(x.max(y)),
+                (IrOp::Shl, &[Some(x), Some(y)]) if y < bits => Some(x << y),
+                (IrOp::LShr, &[Some(x), Some(y)]) if y < bits => Some(x >> y),
+                (IrOp::BitExtractU, &[Some(x), Some(o), Some(n)]) if o + n <= 32 => Some((x >> o) & ((1u64 << n) - 1)),
+                (IrOp::BitCount, &[Some(x)]) => Some(u64::from(x.count_ones())),
+                (IrOp::MakeU64, &[Some(lo), Some(hi)]) => Some((lo & 0xFFFF_FFFF) | hi << 32),
+                (IrOp::U64Lo, &[Some(x)]) => Some(x & 0xFFFF_FFFF),
+                (IrOp::U64Hi, &[Some(x)]) => Some(x >> 32),
+                (IrOp::ICmp(k), &[Some(x), Some(y)]) => match k {
+                    IntCmp::Eq => Some(u64::from(x == y)),
+                    IntCmp::Ne => Some(u64::from(x != y)),
+                    IntCmp::ULt => Some(u64::from(x < y)),
+                    IntCmp::ULe => Some(u64::from(x <= y)),
+                    IntCmp::UGt => Some(u64::from(x > y)),
+                    IntCmp::UGe => Some(u64::from(x >= y)),
+                    _ => None,
+                },
+                (IrOp::Bitcast, &[Some(x)]) if wide(0) == bits => Some(x),
+                (IrOp::UConvert, &[Some(x)]) => Some(x),
                 _ => None,
             };
             if let Some(v) = v {
@@ -490,19 +581,22 @@ pub fn lower(func: &mut Function, cfg: &LiftConfig) -> Result<(), LiftError> {
             }
         }
     }
-    // LDS is `Workgroup` storage: compute, mesh and task stages only. `s_barrier` is also legal in tessellation control
-    // (a patch-wide barrier); TessControl LDS needs the patch-output mapping of stage I/O linkage (Slice 5).
+    // LDS is `Workgroup` storage: compute, mesh and task stages only. Tessellation control maps its patch-shared LDS
+    // to a `Patch` output and keeps `s_barrier` (a patch-wide barrier); it has no LDS atomics (spec 15 §3).
+    let tcs = cfg.stage == Stage::TessControl;
     let bad = func.blocks.iter().flat_map(|b| &b.insts).find(|i| match i.op {
-        IrOp::LdsLoad | IrOp::LdsStore | IrOp::LdsAtomic(_) => !cfg.stage.allows_lds(),
+        IrOp::LdsLoad | IrOp::LdsStore => !(cfg.stage.allows_lds() || tcs),
+        IrOp::LdsAtomic(_) => !cfg.stage.allows_lds(),
         IrOp::Barrier => !cfg.stage.allows_barrier(),
         _ => false,
     });
     if let Some(i) = bad {
         return Err(LiftError::UnsupportedOp { offset: i.offset, op: i.op.name() });
     }
-    if m == Mode::Single {
-        crate::scalarize::scalarize(func);
+    if m == Mode::Single && !lane0(cfg) {
+        crate::scalarize::scalarize(func, cfg)?;
     }
+    crate::gfx::resolve_pixel(func, cfg)?;
     let uni = ssa::uniformity(func);
     let consts = fold_consts(func);
     let initial: HashSet<Value> = func
@@ -539,6 +633,7 @@ pub fn lower(func: &mut Function, cfg: &LiftConfig) -> Result<(), LiftError> {
         consts,
         initial,
         exec_observable,
+        lane0: m == Mode::Single && lane0(cfg),
     };
     let mut new_blocks = Vec::with_capacity(blocks.len());
     let mut phis = Vec::new();
@@ -586,5 +681,5 @@ pub fn lower(func: &mut Function, cfg: &LiftConfig) -> Result<(), LiftError> {
     }) {
         return Err(LiftError::UnsupportedOp { offset: 0, op: "unlowered wave op" });
     }
-    Ok(())
+    crate::gfx::finish(func, cfg)
 }

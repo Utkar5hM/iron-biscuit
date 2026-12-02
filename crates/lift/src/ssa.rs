@@ -363,7 +363,11 @@ pub fn uniformity_forced(func: &Function, forced: &[bool]) -> Vec<bool> {
                     | IrOp::Mbcnt { .. }
                     | IrOp::Permlane { .. }
                     | IrOp::Bpermute
-                    | IrOp::SgShuffle => false,
+                    | IrOp::SgShuffle
+                    | IrOp::Attr { .. }
+                    | IrOp::QuadFetch(_)
+                    | IrOp::Deriv(_) => false,
+                    IrOp::Wqm => true,
                     op if op.is_predicated() => false,
                     _ => all_args,
                 };
