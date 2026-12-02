@@ -28,6 +28,7 @@ fn fragment() -> LiftConfig {
     let mut c = cfg(false, WaveStrategy::Native32, 32);
     c.stage = Stage::Fragment;
     c.abi.lds_bytes = 0;
+    c.target.geometry_shader = true;
     c
 }
 

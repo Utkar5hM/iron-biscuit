@@ -415,15 +415,39 @@ fn tcs_lds(func: &mut Function, cfg: &LiftConfig) -> Result<(), LiftError> {
         }
         (Some(v), off)
     };
-    // Per block: (a write since the last barrier on some path, addresses written on every path since it).
+    // True when `r` is a small non-wrapping unsigned expression built from `InvocationId` (`r + off` cannot wrap `u32`,
+    // so any constant address `< off` is provably disjoint from `r + off`, and each invocation owns a distinct slot).
+    fn non_wrapping(func: &Function, defs: &Defs, mut r: Value, depth: u8) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        loop {
+            match func.def_inst(defs, r) {
+                Some(i) if i.op == IrOp::Builtin(Builtin::InvocationId) => return true,
+                Some(i) if i.op == IrOp::Bitcast => r = i.args[0],
+                Some(i) if i.op == IrOp::Select && is_true(func, defs, i.args[0]) => r = i.args[1],
+                Some(i) if i.op == IrOp::Shl => {
+                    let sh = func.const_of(defs, i.args[1]).or_else(|| {
+                        let a = func.def_inst(defs, i.args[1]).filter(|x| x.op == IrOp::And)?;
+                        Some(func.const_of(defs, a.args[0])? & func.const_of(defs, a.args[1])?)
+                    });
+                    return non_wrapping(func, defs, i.args[0], depth - 1) && sh.is_some_and(|s| s <= 4);
+                }
+                _ => return false,
+            }
+        }
+    }
+    let own_unique = |k: Key| -> bool { matches!(k, (Some(r), _) if non_wrapping(func, &defs, r, 8)) };
+    // Per block: (a write since the last barrier on some path, invocation-unique addresses written on every path).
     let step = |b: usize, mut dirty: bool, mut own: BTreeSet<Key>, check: bool| {
         for i in &func.blocks[b].insts {
             match i.op {
                 IrOp::Barrier => (dirty, own) = (false, BTreeSet::new()),
                 IrOp::LdsStore => {
                     dirty = true;
-                    if i.args.last().is_some_and(|p| is_true(func, &defs, *p)) {
-                        own.insert(key(i.args[0]));
+                    let k = key(i.args[0]);
+                    if i.args.last().is_some_and(|p| is_true(func, &defs, *p)) && own_unique(k) {
+                        own.insert(k);
                     }
                 }
                 IrOp::LdsLoad if check && dirty && !own.contains(&key(i.args[0])) => {
@@ -498,28 +522,6 @@ fn tcs_lds(func: &mut Function, cfg: &LiftConfig) -> Result<(), LiftError> {
             break;
         }
     }
-    // True when `r` is a small non-wrapping unsigned expression built from `InvocationId` (`r + off` cannot wrap `u32`,
-    // so any constant address `< off` is provably disjoint from `r + off`).
-    fn non_wrapping(func: &Function, defs: &Defs, mut r: Value, depth: u8) -> bool {
-        if depth == 0 {
-            return false;
-        }
-        loop {
-            match func.def_inst(defs, r) {
-                Some(i) if i.op == IrOp::Builtin(Builtin::InvocationId) => return true,
-                Some(i) if i.op == IrOp::Bitcast => r = i.args[0],
-                Some(i) if i.op == IrOp::Select && is_true(func, defs, i.args[0]) => r = i.args[1],
-                Some(i) if i.op == IrOp::Shl => {
-                    let sh = func.const_of(defs, i.args[1]).or_else(|| {
-                        let a = func.def_inst(defs, i.args[1]).filter(|x| x.op == IrOp::And)?;
-                        Some(func.const_of(defs, a.args[0])? & func.const_of(defs, a.args[1])?)
-                    });
-                    return non_wrapping(func, defs, i.args[0], depth - 1) && sh.is_some_and(|s| s <= 4);
-                }
-                _ => return false,
-            }
-        }
-    }
     let may_alias = |a: Key, b: Key| -> bool {
         match (a, b) {
             ((None, oa), (None, ob)) => oa == ob,
@@ -541,7 +543,7 @@ fn tcs_lds(func: &mut Function, cfg: &LiftConfig) -> Result<(), LiftError> {
                     let k = key(i.args[0]);
                     if st.iter().any(|s| match s {
                         None => true,
-                        Some(sk) => *sk != k && may_alias(k, *sk),
+                        Some(sk) => !(own_unique(k) && *sk == k) && may_alias(k, *sk),
                     }) {
                         return Err(LiftError::UnsupportedOp { offset: i.offset, op: "ds_read before ds_write without s_barrier" });
                     }

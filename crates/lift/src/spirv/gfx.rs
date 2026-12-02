@@ -136,6 +136,9 @@ impl Emitter<'_> {
             Builtin::InvocationId => self.builtin(bi::INVOCATION_ID, Ty::U32),
             Builtin::PrimitiveId => {
                 // In a fragment shader `PrimitiveId` is enabled by the `Geometry` capability [A: SPIR-V BuiltIn].
+                if self.cfg.stage == Stage::Fragment && !self.cfg.target.geometry_shader {
+                    return Err(LiftError::MissingCap { offset: i.offset, cap: "geometryShader" });
+                }
                 self.m.caps.insert(cap::GEOMETRY);
                 self.builtin(bi::PRIMITIVE_ID, Ty::U32)
             }

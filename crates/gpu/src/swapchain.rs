@@ -377,11 +377,17 @@ impl Swapchain {
             }
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 // `OUT_OF_DATE` is not guaranteed to signal a present fence, while the semaphore wait may still run.
+                if let Some(i) = fence_slot {
+                    g.present_fences[i].1 = true;
+                }
                 g.needs_idle = true;
                 self.dirty = true;
                 Ok(false)
             }
             Err(e) => {
+                if let Some(i) = fence_slot {
+                    g.present_fences[i].1 = true;
+                }
                 g.needs_idle = true;
                 Err(Error::Vk(e))
             }
@@ -447,19 +453,11 @@ impl Swapchain {
         let sc_fns = &self.wsi.swapchain_fns;
         // SAFETY: valid create info (extent nonzero and within limits, usage supported, FIFO always present [A]); `old`
         // has no outstanding frame. Destroyed by `destroy_generation`. Passing non-null `oldSwapchain` permanently
-        // retires `old` regardless of whether `create_swapchain` succeeds or fails (VUID 01933).
+        // retires `old` regardless of whether `create_swapchain` succeeds or fails (VUID 01933). Never wait here (I9):
+        // generations with `needs_idle` (no `VK_EXT_swapchain_maintenance1` or `OUT_OF_DATE` present) stay parked until
+        // `Swapchain::destroy`, which owns `&mut Submitter` and idles the queue.
         let created = unsafe { sc_fns.create_swapchain(&info, None) };
-        if let Some(mut old) = self.live.take() {
-            if old.needs_idle {
-                // Fallback when `VK_EXT_swapchain_maintenance1` is absent (or `OUT_OF_DATE` present): idle the present
-                // queue on resize so retired swapchains and present semaphores can be destroyed cleanly (VUID 01282/05149).
-                // SAFETY: `Swapchain` owns the present queue during `acquire` (no frame outstanding).
-                let _ = unsafe { self.device.queue_wait_idle(self.queue) };
-                old.needs_idle = false;
-                for (_, armed) in &mut old.present_fences {
-                    *armed = false;
-                }
-            }
+        if let Some(old) = self.live.take() {
             self.retired.push(old.uses, old);
         }
         self.dirty = true;

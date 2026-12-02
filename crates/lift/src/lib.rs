@@ -41,7 +41,7 @@ pub use structurize::MAX_SCC_ENTRIES;
 
 /// Version of the lifter's observable output: bumped by any change to the SPIR-V emitted for the same code and
 /// configuration, to [`BindingDesc`] or to the L1 cache encoding (spec 15 §3-§4). Part of every L1 file.
-pub const SCHEMA_VERSION: u16 = 3;
+pub const SCHEMA_VERSION: u16 = 4;
 
 /// Live twinned-VGPR budget of a Paired64 shader (spec 10 §5).
 pub const PAIRED_SHADOW_BUDGET: u32 = 128;

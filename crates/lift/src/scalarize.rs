@@ -554,17 +554,21 @@ fn dead_wave_exits(sc: &mut Sc<'_>, succs: &[Vec<usize>], taken: &[(usize, Value
             continue;
         }
         let en = Node::V(e);
-        let dead_has_vm = func
-            .blocks
-            .iter()
-            .enumerate()
-            .filter(|(b, _)| rd[*b])
-            .flat_map(|(_, x)| &x.insts)
-            .any(|i| matches!(i.op, IrOp::Export(x) if x.vm));
-        if quiet_outside(sc, &rd, en)
-            && quiet_outside(sc, &re, en)
-            && (!dead_has_vm || must_demote_outside(sc, succs, enter, en))
-        {
+        let has_vm = |mask: &[bool]| {
+            func.blocks
+                .iter()
+                .enumerate()
+                .filter(|(b, _)| mask[*b])
+                .flat_map(|(_, x)| &x.insts)
+                .any(|i| matches!(i.op, IrOp::Export(x) if x.vm))
+        };
+        let (dead_has_vm, enter_has_vm) = (has_vm(&rd), has_vm(&re));
+        let demote_match = if dead_has_vm {
+            must_demote_outside(sc, succs, enter, en)
+        } else {
+            !enter_has_vm
+        };
+        if quiet_outside(sc, &rd, en) && quiet_outside(sc, &re, en) && demote_match {
             out.push((a, any));
         }
     }

@@ -22,6 +22,8 @@ pub struct TargetCaps {
     pub clip_cull_distance: bool,
     /// `VK_EXT_shader_stencil_export`.
     pub stencil_export: bool,
+    /// `geometryShader`: enables `Geometry` capability for fragment `PrimitiveId`.
+    pub geometry_shader: bool,
     /// `maxTessellationControlPerPatchOutputComponents` (the Vulkan minimum is 120).
     pub max_patch_components: u32,
 }
@@ -37,6 +39,7 @@ impl Default for TargetCaps {
             sample_rate_shading: false,
             clip_cull_distance: false,
             stencil_export: false,
+            geometry_shader: false,
             max_patch_components: 120,
         }
     }

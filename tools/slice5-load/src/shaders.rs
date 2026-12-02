@@ -129,6 +129,7 @@ fn target(dev: &Device) -> TargetCaps {
         sample_rate_shading: g.sample_rate_shading,
         clip_cull_distance: g.clip_distance && g.cull_distance,
         stencil_export: g.stencil_export,
+        geometry_shader: g.geometry_shader,
         max_patch_components: g.max_patch_components,
     }
 }

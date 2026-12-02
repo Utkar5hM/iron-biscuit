@@ -425,6 +425,7 @@ impl Device {
             cull_distance: fc.shader_cull_distance != 0,
             sample_rate_shading: fc.sample_rate_shading != 0,
             independent_blend: fc.independent_blend != 0,
+            geometry_shader: fc.geometry_shader != 0,
             sampled_image_dynamic_indexing: fc.shader_sampled_image_array_dynamic_indexing != 0,
             storage_image_dynamic_indexing: fc.shader_storage_image_array_dynamic_indexing != 0,
             image_cube_array: fc.image_cube_array != 0,
@@ -494,6 +495,7 @@ impl Device {
             .shader_cull_distance(graphics.cull_distance)
             .sample_rate_shading(graphics.sample_rate_shading)
             .independent_blend(graphics.independent_blend)
+            .geometry_shader(graphics.geometry_shader)
             .shader_sampled_image_array_dynamic_indexing(graphics.sampled_image_dynamic_indexing)
             .shader_storage_image_array_dynamic_indexing(graphics.storage_image_dynamic_indexing);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()

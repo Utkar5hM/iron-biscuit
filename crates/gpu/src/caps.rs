@@ -349,6 +349,8 @@ pub struct GraphicsCaps {
     pub sample_rate_shading: bool,
     /// `independentBlend`: distinct per-target blend states across MRT color attachments.
     pub independent_blend: bool,
+    /// `geometryShader`: enables the SPIR-V `Geometry` capability (fragment `PrimitiveId`).
+    pub geometry_shader: bool,
     /// `shaderSampledImageArrayDynamicIndexing`.
     pub sampled_image_dynamic_indexing: bool,
     /// `shaderStorageImageArrayDynamicIndexing`.

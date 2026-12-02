@@ -360,6 +360,7 @@ fn enc_config(e: &mut Enc, cfg: &LiftConfig) {
         sample_rate_shading,
         clip_cull_distance,
         stencil_export,
+        geometry_shader,
         max_patch_components,
     } = *target;
     for f in [
@@ -370,6 +371,7 @@ fn enc_config(e: &mut Enc, cfg: &LiftConfig) {
         sample_rate_shading,
         clip_cull_distance,
         stencil_export,
+        geometry_shader,
     ] {
         e.flag(f);
     }

@@ -932,9 +932,15 @@ pub fn emit(
     e.exit = e.labels.clone();
     for (bi, b) in func.blocks.iter().enumerate() {
         for i in &b.insts {
-            // An export branches only to demote (valid mask); its stores are not predicated.
-            let branches = !matches!(i.op, IrOp::Export(x) if !x.vm) && !i.op.is_implicit_sample();
-            if i.op.is_predicated() && branches && i.args.last().is_some_and(|p| !e.is_true(*p)) {
+            if !i.op.is_predicated() || i.op.is_implicit_sample() || !i.args.last().is_some_and(|p| !e.is_true(*p)) {
+                continue;
+            }
+            let count = match i.op {
+                // A `vm` export branches to demote and (unless `null`) again to predicate the output store.
+                IrOp::Export(x) => usize::from(x.vm) + usize::from(x.target != biscuit_isa::ExpTarget::Null),
+                _ => 1,
+            };
+            for _ in 0..count {
                 let (t, mm) = (e.m.id(), e.m.id());
                 e.pieces[bi].push((t, mm));
                 e.exit[bi] = mm;

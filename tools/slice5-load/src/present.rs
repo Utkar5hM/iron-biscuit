@@ -136,8 +136,11 @@ pub fn run(a: &Args, dev: &Device, win: &AppWindow, dir: &Path) -> Res<bool> {
     outcome?;
     let t = &tally;
     let drained_ok = matches!(drained, Ok(true));
+    // Retired generations whose last present hit `OUT_OF_DATE` (or on devices without `VK_EXT_swapchain_maintenance1`)
+    // stay parked until `sw.destroy(&mut rend.sub)` so `acquire` never waits (I9); VVL confirms 0 leaks on destroy.
+    let retired_ok = leftover <= generation as usize;
     let expect = if planted { (0, 0) } else { (8, 2) };
-    let pass = drained_ok && leftover == 0 && t.presented >= u64::from(frames) && (t.resizes, t.minimizes) == expect;
+    let pass = drained_ok && retired_ok && t.presented >= u64::from(frames) && (t.resizes, t.minimizes) == expect;
     println!(
         "present: presented={} generations={generation} resizes={}/{} minimize-cycles={}/{} minimized-polls={} present-dirty={} forced-recreates={} extent-mismatch={} busy={} pipeline-pending-polls={} retired-left={leftover} drained={drained_ok} -> {}",
         t.presented,

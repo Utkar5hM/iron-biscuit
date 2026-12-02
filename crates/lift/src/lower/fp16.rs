@@ -33,10 +33,11 @@ impl Lowerer<'_> {
         if self.cfg.target.float16 { Ok(()) } else { Err(self.missing("shaderFloat16")) }
     }
 
-    /// Dword holding a 16-bit-typed source.
-    fn read16(&mut self, s: &SrcOperand) -> Result<Value, LiftError> {
+    /// Dword holding a 16-bit-typed source. On integer 16-bit ops, inline floats are refused until confirmed on HW.
+    fn read16(&mut self, s: &SrcOperand, float: bool) -> Result<Value, LiftError> {
         match *s {
-            SrcOperand::InlineFloat(f) => Ok(self.c32(f16_bits(f))),
+            SrcOperand::InlineFloat(f) if float => Ok(self.c32(f16_bits(f))),
+            SrcOperand::InlineFloat(_) => Err(self.err("inline float on 16-bit integer op")),
             _ => self.read32(s),
         }
     }
@@ -83,7 +84,7 @@ impl Lowerer<'_> {
     /// F16 source `i` with `op_sel`, `abs` and `neg` applied.
     fn src16f(&mut self, inst: &Inst, i: usize) -> Result<Value, LiftError> {
         let s = inst.src.get(i).ok_or(self.err("16-bit source"))?;
-        let w = self.read16(s)?;
+        let w = self.read16(s, true)?;
         let md = Self::vmods(inst);
         let mut v = self.half_f(w, md.op_sel >> i & 1 == 1);
         if md.abs >> i & 1 == 1 {
@@ -98,7 +99,7 @@ impl Lowerer<'_> {
     /// 16-bit integer source `i` (low half; compares take no `op_sel`).
     fn src16i(&mut self, inst: &Inst, i: usize, signed: bool) -> Result<Value, LiftError> {
         let s = inst.src.get(i).ok_or(self.err("16-bit source"))?;
-        let w = self.read16(s)?;
+        let w = self.read16(s, false)?;
         Ok(self.half_i(w, false, signed))
     }
 
@@ -226,7 +227,7 @@ impl Lowerer<'_> {
                 }
                 "v_cvt_f16_u16" | "v_cvt_f16_i16" => {
                     let signed = m == "v_cvt_f16_i16";
-                    let w = self.read16(inst.src.first().ok_or(self.err(m))?)?;
+                    let w = self.read16(inst.src.first().ok_or(self.err(m))?, false)?;
                     let x = self.half_i(w, md.op_sel & 1 == 1, signed);
                     self.op(if signed { IrOp::ConvSToF } else { IrOp::ConvUToF }, &[x], Ty::F16)
                 }
@@ -291,7 +292,7 @@ impl Lowerer<'_> {
             }
             let mut words = Vec::with_capacity(3);
             for s in inst.src.iter() {
-                words.push(self.read16(s)?);
+                words.push(self.read16(s, float)?);
             }
             if words.len() < 2 {
                 return Err(self.err(m));
