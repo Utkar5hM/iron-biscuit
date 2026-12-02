@@ -50,6 +50,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "biscuit-loader"
+version = "0.0.0"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
 name = "biscuit-mem"
 version = "0.0.0"
 dependencies = [
