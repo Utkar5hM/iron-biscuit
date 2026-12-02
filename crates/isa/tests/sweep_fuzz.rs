@@ -68,7 +68,9 @@ fn table_invariants() {
     check("smem", &raws(0x200, SmemOp::from_raw), SmemOp::raw, SmemOp::mnemonic, &["s_"], 14);
     check("flat", &raws(0x400, FlatOp::from_raw), FlatOp::raw, FlatOp::mnemonic, &["flat_", "global_", "scratch_"], 133);
     check("buf", &raws(0x200, BufOp::from_raw), BufOp::raw, BufOp::mnemonic, &["buffer_", "tbuffer_"], 91);
-    check("img", &raws(0x200, ImgOp::from_raw), ImgOp::raw, ImgOp::mnemonic, &["image_"], 128);
+    check("img", &raws(0x200, ImgOp::from_raw), ImgOp::raw, ImgOp::mnemonic, &["image_"], 130);
+    check("vop3p", &raws(0x80, Vop3pOp::from_raw), Vop3pOp::raw, Vop3pOp::mnemonic, &["v_pk_", "v_dot", "v_fma_mix"], 29);
+    check("vintrp", &raws(4, VintrpOp::from_raw), VintrpOp::raw, VintrpOp::mnemonic, &["v_interp_"], 3);
     check("ds", &raws(0x200, DsOp::from_raw), DsOp::raw, DsOp::mnemonic, &["ds_"], 123);
     // The seed SOPP rows keep their numbers; promoted VOP3 ranges never overlap VOP3-only ops.
     assert_eq!(SoppOp::SEndpgm.raw(), 1);
@@ -143,7 +145,8 @@ fn every_memory_op_decodes() {
     });
     sweep("img", &raws(0x200, ImgOp::from_raw), ImgOp::mnemonic, |r, _| {
         let w0 = 0xF000_0000 | u32::from(r >> 7) | 1 << 3 | u32::from(r & 0x7F) << 18;
-        (1..=3).map(|dmask| vec![w0 | dmask << 8, 0]).collect()
+        let bvh = 0xF000_0000 | u32::from(r >> 7) | u32::from(r & 0x7F) << 18 | 0xF << 8 | 1 << 12 | 1 << 15;
+        (1..=3).map(|dmask| vec![w0 | dmask << 8, 0]).chain([vec![bvh, 0]]).collect()
     });
 }
 
@@ -170,7 +173,7 @@ impl Rng {
 }
 
 /// `(prefix bits, prefix mask)` of every encoding, plus DPP/SDWA triggers.
-const TEMPLATES: [(u32, u32); 19] = [
+const TEMPLATES: [(u32, u32); 21] = [
     (0xBE80_0000, 0xFF80_0000), // SOP1
     (0xBF00_0000, 0xFF80_0000), // SOPC
     (0xBF80_0000, 0xFF80_0000), // SOPP
@@ -189,6 +192,8 @@ const TEMPLATES: [(u32, u32); 19] = [
     (0xCC00_0000, 0xFC00_0000), // VOP3P
     (0xC800_0000, 0xFC00_0000), // VINTRP
     (0xF800_0000, 0xFC00_0000), // EXP
+    (0x7E00_00E9, 0xFE00_01FE), // DPP8 (VOP1, fi 0 or 1)
+    (0x0000_00E9, 0x8000_01FE), // DPP8 (VOP2, fi 0 or 1)
     (0x0000_0000, 0x0000_0000), // anything
 ];
 
@@ -312,6 +317,10 @@ fn fuzz_never_panics_and_ok_is_well_formed() {
         Encoding::Mubuf,
         Encoding::Mtbuf,
         Encoding::Mimg,
+        Encoding::Vop3p,
+        Encoding::Vintrp,
+        Encoding::Exp,
+        Encoding::Dpp8,
     ] {
         assert!(per_enc.get(&e).copied().unwrap_or(0) >= 200, "{e:?}: {per_enc:?}");
     }

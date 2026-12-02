@@ -4,6 +4,7 @@
 //! verified in Stage 3B against AMD's machine-readable ISA XML `amdgpu_isa_rdna2.xml` (MIT, spec 01 section 1): each
 //! encoding's `EncodingIdentifier` values reproduce its opcode table through these field positions. `RESERVED*` masks are the
 //! dword bits the XML assigns to no field; a decoder that sees them set returns [`crate::DecodeError::ReservedField`].
+//! The Slice 5 layouts (VINTRP, EXP, VOP3P, DPP8) were checked the same way in Stage 5B and against `llvm-objdump`.
 
 use crate::inst::Encoding;
 
@@ -68,7 +69,8 @@ const PREFIXES: &[(Field, u32, Encoding)] = &[
 
 /// VALU `src0` codes that turn a VOP1/VOP2/VOPC word into a DPP or SDWA form (second dword holds the control).
 const SRC0_DPP8: u32 = 233;
-const SRC0_DPP8_FI: u32 = 234;
+/// DPP8 with `FI` (fetch inactive lanes) set.
+pub(crate) const SRC0_DPP8_FI: u32 = 234;
 const SRC0_SDWA: u32 = 249;
 const SRC0_DPP16: u32 = 250;
 
@@ -456,4 +458,79 @@ pub mod mimg {
     pub const D16: Field = Field::new(31, 31);
     /// Word 1: bits 29:26 are assigned to no field.
     pub const RESERVED1: u32 = 0x3C00_0000;
+}
+
+/// VINTRP (one dword).
+pub mod vintrp {
+    use super::Field;
+    /// Barycentric source VGPR (`p1` / `p2`) or the `mov` parameter (0 `p10`, 1 `p20`, 2 `p0`).
+    pub const VSRC: Field = Field::new(7, 0);
+    /// Attribute channel.
+    pub const CHAN: Field = Field::new(9, 8);
+    /// Attribute index.
+    pub const ATTR: Field = Field::new(15, 10);
+    /// Opcode.
+    pub const OP: Field = Field::new(17, 16);
+    /// Destination VGPR.
+    pub const VDST: Field = Field::new(25, 18);
+}
+
+/// EXP (two dwords).
+pub mod exp {
+    use super::Field;
+    /// Word 0: component enable mask.
+    pub const EN: Field = Field::new(3, 0);
+    /// Word 0: export target.
+    pub const TARGET: Field = Field::new(9, 4);
+    /// Word 0: compressed (two 16-bit values per source).
+    pub const COMPR: Field = Field::new(10, 10);
+    /// Word 0: last export of its class.
+    pub const DONE: Field = Field::new(11, 11);
+    /// Word 0: valid mask.
+    pub const VM: Field = Field::new(12, 12);
+    /// Word 0: bits 25:13 are assigned to no field.
+    pub const RESERVED0: u32 = 0x03FF_E000;
+    /// Word 1: source VGPRs 0..=3, in field order.
+    pub const VSRC: [Field; 4] = [Field::new(7, 0), Field::new(15, 8), Field::new(23, 16), Field::new(31, 24)];
+}
+
+/// VOP3P (two dwords plus an optional literal).
+pub mod vop3p {
+    use super::Field;
+    /// Word 0: destination VGPR.
+    pub const VDST: Field = Field::new(7, 0);
+    /// Word 0: per-source negate of the high result.
+    pub const NEG_HI: Field = Field::new(10, 8);
+    /// Word 0: per-source half select of the low result.
+    pub const OP_SEL: Field = Field::new(13, 11);
+    /// Word 0: half select of source 2 for the high result.
+    pub const OP_SEL_HI_2: Field = Field::new(14, 14);
+    /// Word 0: clamp.
+    pub const CLAMP: Field = Field::new(15, 15);
+    /// Word 0: opcode.
+    pub const OP: Field = Field::new(22, 16);
+    /// Word 0: bits 25:23 are assigned to no field.
+    pub const RESERVED0: u32 = 0x0380_0000;
+    /// Word 1: source 0 (9-bit code).
+    pub const SRC0: Field = Field::new(8, 0);
+    /// Word 1: source 1 (9-bit code).
+    pub const SRC1: Field = Field::new(17, 9);
+    /// Word 1: source 2 (9-bit code).
+    pub const SRC2: Field = Field::new(26, 18);
+    /// Word 1: half select of sources 0 and 1 for the high result.
+    pub const OP_SEL_HI: Field = Field::new(28, 27);
+    /// Word 1: per-source negate of the low result.
+    pub const NEG: Field = Field::new(31, 29);
+}
+
+/// Second dword of the DPP8 form (every bit is a field).
+pub mod dpp8 {
+    use super::Field;
+    /// Source 0 VGPR.
+    pub const SRC0: Field = Field::new(7, 0);
+
+    /// `LANE_SEL<i>` (bits `3i + 10 : 3i + 8`), `i` in 0..=7.
+    pub const fn lane_sel(word1: u32, i: u32) -> u8 {
+        ((word1 >> (8 + 3 * i)) & 7) as u8
+    }
 }

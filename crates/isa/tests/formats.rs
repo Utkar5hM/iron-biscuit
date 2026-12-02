@@ -472,16 +472,19 @@ fn mimg_and_nsa() {
     assert_eq!(text(&W32, &two), "image_sample v[0:3], [v4, v9], s[8:15], s[4:7] dmask:0xf dim:SQ_RSRC_IMG_2D");
     let long = [im(ImgOp::ImageSample, 1, 0xF, nsa(2)), w1(4, 0, 2, 1), 9, 0];
     assert!(matches!(dec(&W32, &long), Err(DecodeError::ReservedField { .. })));
-    // Packed 16-bit addresses are refused, DA / reserved bits / MSAA on a sample are reserved, BVH is out of the table.
-    assert!(matches!(dec(&W32, &[im(ImgOp::ImageSample, 1, 0xF, 0), w1(4, 0, 2, 1) | 1 << 30]), Err(DecodeError::UnsupportedEncoding { .. })));
+    // Packed 16-bit addresses (spec 15 §2), DA / reserved bits / MSAA on a sample are reserved, 228 is no opcode.
+    assert_eq!(
+        text(&W32, &[im(ImgOp::ImageSample, 1, 0xF, 0), w1(4, 0, 2, 1) | 1 << 30]),
+        "image_sample v[0:3], v4, s[8:15], s[4:7] dmask:0xf dim:SQ_RSRC_IMG_2D a16"
+    );
     assert!(matches!(dec(&W32, &[im(ImgOp::ImageSample, 1, 0xF, 1 << 14), w1(4, 0, 2, 1)]), Err(DecodeError::ReservedField { .. })));
     assert!(matches!(dec(&W32, &[im(ImgOp::ImageSample, 1, 0xF, 1 << 6), w1(4, 0, 2, 1)]), Err(DecodeError::ReservedField { .. })));
     assert!(matches!(dec(&W32, &[im(ImgOp::ImageSample, 1, 0xF, 0), w1(4, 0, 2, 1) | 1 << 26]), Err(DecodeError::ReservedField { .. })));
     assert!(matches!(dec(&W32, &[im(ImgOp::ImageSample, 6, 0xF, 0), w1(4, 0, 2, 1)]), Err(DecodeError::ReservedField { .. })));
     assert!(dec(&W32, &[im(ImgOp::ImageLoad, 7, 0xF, 0), w1(4, 0, 2, 0)]).is_ok_and(|i| i.src[0].to_string() == "v[4:7]"));
     assert!(matches!(
-        dec(&W32, &[0xF000_0000 | (230 >> 7) | (230 & 0x7F) << 18, 0]),
-        Err(DecodeError::UnsupportedOpcode { opcode: 230, .. })
+        dec(&W32, &[0xF000_0000 | (228 >> 7) | (228 & 0x7F) << 18, 0]),
+        Err(DecodeError::UnsupportedOpcode { opcode: 228, .. })
     ));
     assert!(matches!(dec(&W32, &[im(ImgOp::ImageSample, 1, 0, 0), w1(4, 0, 2, 1)]), Err(DecodeError::ReservedField { .. })));
     assert!(matches!(dec(&W32, &[im(ImgOp::ImageSample, 1, 0xF, 0), w1(4, 0, 2, 1) | 5 << 26]), Err(DecodeError::ReservedField { .. })));
@@ -499,13 +502,7 @@ fn errors_and_unsupported() {
     for w in [0xE400_0000u32, 0xFC00_0000, 0xD000_0000, 0xEC00_0000] {
         assert_eq!(dec(&W32, &[w, 0]), Err(DecodeError::UnknownEncoding { offset: 0, word: w }), "{w:#x}");
     }
-    // Out-of-scope encodings.
-    let unsup = |w: &[u32], e: Encoding| assert_eq!(dec(&W32, w), Err(DecodeError::UnsupportedEncoding { offset: 0, encoding: e }));
-    unsup(&[0xCC00_0000, 0], Encoding::Vop3p);
-    unsup(&[0xC800_0000], Encoding::Vintrp);
-    unsup(&[0xF800_0000, 0], Encoding::Exp);
-    unsup(&[0x7E00_0000 | 233, 0], Encoding::Dpp8);
-    unsup(&[0x7E00_0000 | 234, 0], Encoding::Dpp8);
+    // The Slice 5 formats (VOP3P, VINTRP, EXP, DPP8) are covered by `slice5.rs` and `slice5_oracle.rs`.
     // DPP16 / SDWA (spec 10 §2 amendment 3C): words and texts are the AMD driver's own (VK_AMD_shader_info) disassembly.
     for (w, want) in [
         ([0x4A0C_0CFA, 0xFF01_1106], "v_add_nc_u32_dpp v6, v6, v6 row_shr:1 row_mask:0xf bank_mask:0xf"),

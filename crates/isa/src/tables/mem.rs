@@ -23,7 +23,7 @@ use crate::inst::opcodes;
 use crate::operand::FlatSegment;
 use crate::shape::{
     BufShape, DsShape, FlatShape, ImgShape, SmemShape, BUF_ATOMIC, BUF_LOAD, BUF_NONE, BUF_STORE, IMG_ATOMIC, IMG_LOAD,
-    IMG_RESINFO, IMG_SAMPLE, IMG_STORE,
+    IMG_BVH, IMG_RESINFO, IMG_SAMPLE, IMG_STORE,
 };
 
 opcodes!(
@@ -408,7 +408,8 @@ opcodes!(
     }
 );
 opcodes!(
-    /// MIMG (`image_*`) opcodes; the two ray-tracing ops (`image_bvh*_intersect_ray`) are out of scope and omitted.
+    /// MIMG (`image_*`) opcodes. The two ray-tracing ops (`image_bvh*_intersect_ray`, XML opcodes 230 / 231) were added in
+    /// Stage 5B for decode and print only (spec 15 §2).
     ImgOp {
         ImageLoad = 0x0 => "image_load",
         ImageLoadMip = 0x1 => "image_load_mip",
@@ -538,6 +539,8 @@ opcodes!(
         ImageSampleCdClOG16 = 0xed => "image_sample_cd_cl_o_g16",
         ImageSampleCCdOG16 = 0xee => "image_sample_c_cd_o_g16",
         ImageSampleCCdClOG16 = 0xef => "image_sample_c_cd_cl_o_g16",
+        ImageBvhIntersectRay = 0xe6 => "image_bvh_intersect_ray",
+        ImageBvh64IntersectRay = 0xe7 => "image_bvh64_intersect_ray",
     }
 );
 
@@ -691,6 +694,7 @@ impl ImgOp {
             Self::ImageSampleCDClG16 | Self::ImageSampleDClOG16 | Self::ImageSampleCCdClG16 | Self::ImageSampleCdClOG16 => ImgShape { kind: IMG_SAMPLE, pre: 1, post: 1, deriv: 2, coords: true, nomsaa: true, sampler: true, gather: false, cmpswap: false },
             Self::ImageSampleCDOG16 | Self::ImageSampleCCdOG16 => ImgShape { kind: IMG_SAMPLE, pre: 2, post: 0, deriv: 2, coords: true, nomsaa: true, sampler: true, gather: false, cmpswap: false },
             Self::ImageSampleCDClOG16 | Self::ImageSampleCCdClOG16 => ImgShape { kind: IMG_SAMPLE, pre: 2, post: 1, deriv: 2, coords: true, nomsaa: true, sampler: true, gather: false, cmpswap: false },
+            Self::ImageBvhIntersectRay | Self::ImageBvh64IntersectRay => ImgShape { kind: IMG_BVH, pre: 0, post: 0, deriv: 0, coords: false, nomsaa: true, sampler: false, gather: false, cmpswap: false },
         }
     }
 }

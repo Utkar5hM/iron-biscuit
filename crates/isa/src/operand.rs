@@ -395,3 +395,110 @@ pub struct DsModifiers {
     /// Global data share (Slice 3 rejects).
     pub gds: bool,
 }
+
+/// `v_interp_mov_f32` source parameter (the `VSRC` field: 0 = `p10`, 1 = `p20`, 2 = `p0`; 3 is reserved).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VintrpParam {
+    /// `P1 - P0` of the attribute (field value 0).
+    P10,
+    /// `P2 - P0` of the attribute (field value 1).
+    P20,
+    /// The provoking-vertex value `P0` (field value 2).
+    P0,
+}
+
+/// VINTRP fields beyond operands (spec 15 §2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VintrpModifiers {
+    /// Attribute index, 0..=31.
+    pub attr: u8,
+    /// Attribute channel, 0..=3 (`x`, `y`, `z`, `w`).
+    pub chan: u8,
+    /// `v_interp_mov_f32` parameter; `None` for `p1` / `p2`, whose barycentric is `src[0]`.
+    pub param: Option<VintrpParam>,
+}
+
+/// EXP target (`TARGET` field): raw 0..=7, 8, 9, 12..=15, 20, 32..=63.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExpTarget {
+    /// Colour render target 0..=7 (raw 0..=7).
+    Mrt(u8),
+    /// Depth / stencil / sample mask (raw 8).
+    Mrtz,
+    /// No output, only `done` / `vm` side effects (raw 9).
+    Null,
+    /// Position slot 0..=3 (raw 12..=15).
+    Pos(u8),
+    /// NGG primitive data (raw 20).
+    Prim,
+    /// Parameter (attribute) 0..=31 (raw 32..=63).
+    Param(u8),
+}
+
+impl ExpTarget {
+    /// Target for a raw 6-bit `TARGET` field, `None` if unlisted (fail closed).
+    pub const fn from_raw(raw: u8) -> Option<Self> {
+        Some(match raw {
+            0..=7 => Self::Mrt(raw),
+            8 => Self::Mrtz,
+            9 => Self::Null,
+            12..=15 => Self::Pos(raw - 12),
+            20 => Self::Prim,
+            32..=63 => Self::Param(raw - 32),
+            _ => return None,
+        })
+    }
+
+    /// Raw `TARGET` field value.
+    pub const fn raw(self) -> u8 {
+        match self {
+            Self::Mrt(n) => n,
+            Self::Mrtz => 8,
+            Self::Null => 9,
+            Self::Pos(n) => 12 + n,
+            Self::Prim => 20,
+            Self::Param(n) => 32 + n,
+        }
+    }
+}
+
+/// EXP fields beyond operands (spec 15 §2). `src` always holds the four `VSRC` fields; bit `i` of `en` enables the
+/// printed operand `i`, which reads field `i / 2` under `compr`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ExpModifiers {
+    /// Export target.
+    pub target: ExpTarget,
+    /// Component enable mask (4 bits).
+    pub en: u8,
+    /// Each source holds two 16-bit values (low first).
+    pub compr: bool,
+    /// Last export of its class.
+    pub done: bool,
+    /// Valid mask: EXEC is the pixel-valid mask (pixel shaders).
+    pub vm: bool,
+}
+
+/// VOP3P fields beyond operands (spec 15 §2). Bit `i` applies to source `i`; bits of absent sources are zero.
+/// On `v_fma_mix*` `neg_hi` is the per-source absolute value (printed `|src|`) and `op_sel_hi` selects an f16 source.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Vop3pModifiers {
+    /// Half select of the low result's sources (high half when set).
+    pub op_sel: u8,
+    /// Half select of the high result's sources.
+    pub op_sel_hi: u8,
+    /// Negate the low result's sources (`v_fma_mix*`: negate).
+    pub neg_lo: u8,
+    /// Negate the high result's sources (`v_fma_mix*`: absolute value).
+    pub neg_hi: u8,
+    /// Clamp the result.
+    pub clamp: bool,
+}
+
+/// DPP8 fields of a VOP1/VOP2 instruction (second dword; spec 15 §2). `src0` is always a VGPR.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Dpp8Modifiers {
+    /// Lane `8g + i` reads `src0` of lane `8g + lane_sel[i]` (each 0..=7).
+    pub lane_sel: [u8; 8],
+    /// `FI`: read the source lane even when EXEC disables it (`SRC0` code 234).
+    pub fetch_inactive: bool,
+}

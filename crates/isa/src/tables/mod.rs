@@ -20,8 +20,11 @@
 //! OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 mod alu;
+mod gfx;
 mod mem;
 
 pub(crate) use alu::is_vop3_interp;
 pub use alu::{Sop1Op, Sop2Op, SopcOp, SopkOp, SoppOp, Vop1Op, Vop2Op, Vop3Op, VopcOp};
+pub(crate) use gfx::{dpp_vop1, dpp_vop2};
+pub use gfx::{VintrpOp, Vop3pOp};
 pub use mem::{BufOp, DsOp, FlatOp, ImgOp, SmemOp};

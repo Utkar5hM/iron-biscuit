@@ -133,6 +133,8 @@ pub(crate) const IMG_STORE: u8 = 1;
 pub(crate) const IMG_ATOMIC: u8 = 2;
 pub(crate) const IMG_RESINFO: u8 = 3;
 pub(crate) const IMG_SAMPLE: u8 = 4;
+/// `image_bvh*_intersect_ray`: fixed 4-dword result, 128-bit resource, own address layout (spec 15 §2).
+pub(crate) const IMG_BVH: u8 = 5;
 
 /// MIMG address model. Address dwords = `pre` (offset/bias/compare) + derivatives + coordinates + `post` (lod/clamp/mip).
 #[derive(Debug, Clone, Copy)]

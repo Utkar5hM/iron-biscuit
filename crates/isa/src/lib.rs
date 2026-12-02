@@ -20,8 +20,11 @@
 //!   `Implicit::READS_DST`; `dst` is not duplicated in `src`.
 //! - Atomics return (`dst` present) only when `glc` is set. FLAT-family M0 reads are not reported (gfx10 FLAT/GLOBAL
 //!   ignore M0); SMEM `soffset` is mirrored in `src[1]` and `SmemModifiers::offset.sgpr`.
-//! - MIMG address counts follow the XML's per-op maxima (checked at generation time); packed `a16` addresses and the
-//!   `image_bvh*` ops are refused. `d16`, `tfe` and `lwe` change the data-register width and are decoded faithfully.
+//! - MIMG address counts follow the XML's per-op maxima (checked at generation time). `d16`, `tfe` and `lwe` change the
+//!   data-register width and are decoded faithfully.
+//!
+//! Slice 5 additions (spec 15 §2): VINTRP, EXP, VOP3P and DPP8 decode; MIMG `a16` packs coordinates and `post` operands
+//! two per dword; `image_bvh*_intersect_ray` decode and print. [`SCHEMA_VERSION`] versions every decode result and text.
 
 #![forbid(unsafe_code)]
 
@@ -37,14 +40,19 @@ mod tables;
 pub use decode::Gfx1030;
 pub use inst::{
     BranchCond, BufOp, ControlFlow, DecodeError, DstList, DsOp, Encoding, FlatOp, ImgOp, Implicit, Inst, Modifiers, Opcode,
-    SmemOp, Sop1Op, Sop2Op, SopcOp, SopkOp, SoppOp, SrcList, Vop1Op, Vop2Op, Vop3Op, VopcOp,
+    SmemOp, Sop1Op, Sop2Op, SopcOp, SopkOp, SoppOp, SrcList, VintrpOp, Vop1Op, Vop2Op, Vop3Op, Vop3pOp, VopcOp,
 };
 pub use operand_vec::OperandVec;
 pub use print::InstDisplay;
 pub use operand::{
-    BufferModifiers, DppModifiers, DsModifiers, DstOperand, FlatModifiers, FlatSegment, ImageModifiers, InlineFloat,
-    MaskWidth, Omod, Reg, RegRange, SdwaModifiers, SmemModifiers, SmemOffset, SpecialReg, SrcOperand, VopModifiers,
+    BufferModifiers, Dpp8Modifiers, DppModifiers, DsModifiers, DstOperand, ExpModifiers, ExpTarget, FlatModifiers,
+    FlatSegment, ImageModifiers, InlineFloat, MaskWidth, Omod, Reg, RegRange, SdwaModifiers, SmemModifiers, SmemOffset,
+    SpecialReg, SrcOperand, VintrpModifiers, VintrpParam, Vop3pModifiers, VopModifiers,
 };
+
+/// Version of the decoder's observable output: bumped by any change to an [`Inst`] produced from the same words or to its
+/// printed text (spec 15 §2). Caches keyed on decoded or printed programs include it.
+pub const SCHEMA_VERSION: u16 = 1;
 
 /// A target-specific instruction decoder.
 pub trait Decoder {

@@ -3,20 +3,23 @@
 //! Every decoder follows the same discipline: classify, bounds-check, look the opcode up, walk the operand signature, and
 //! fail closed. A field the signature does not use must be zero, a bit the ISA XML assigns to no field must be zero, and
 //! any operand code outside Slice 3 scope (TTMP, aperture, `lds_direct`, DPP/SDWA markers) is an error, never a guess.
+//! The Slice 5 formats (VINTRP, EXP, VOP3P, BVH) live in [`gfx`]; DPP8 shares [`Ctx::vop_ext`] with DPP16 and SDWA.
 
-use crate::bits::{self, dpp, ds, flat, mimg, mtbuf, mubuf, sdwa, smem, sop1, sop2, sopc, sopk, sopp, vop, vop3, Field};
+mod gfx;
+
+use crate::bits::{self, dpp, dpp8, ds, flat, mimg, mtbuf, mubuf, sdwa, smem, sop1, sop2, sopc, sopk, sopp, vop, vop3, Field};
 use crate::inst::{
     BufOp, ControlFlow, DecodeError, DstList, DsOp, Encoding, FlatOp, ImgOp, Implicit, Inst, Modifiers, Opcode, SmemOp, Sop1Op,
     Sop2Op, SopcOp, SopkOp, SoppOp, SrcList, Vop1Op, Vop2Op, Vop3Op, VopcOp,
 };
 use crate::operand::{
-    decode_sdst, decode_src, BufferModifiers, DppModifiers, DsModifiers, FlatModifiers, FlatSegment, ImageModifiers,
-    MaskWidth, Omod, Reg, RegRange, SdwaModifiers, SmemModifiers, SmemOffset, SrcOperand, VopModifiers,
+    decode_sdst, decode_src, BufferModifiers, Dpp8Modifiers, DppModifiers, DsModifiers, FlatModifiers, FlatSegment,
+    ImageModifiers, MaskWidth, Omod, Reg, RegRange, SdwaModifiers, SmemModifiers, SmemOffset, SrcOperand, VopModifiers,
 };
 use crate::shape::{
-    Flow, Sig, BUF_ATOMIC, BUF_LOAD, BUF_NONE, BUF_STORE, F, IMG_ATOMIC, IMG_STORE, MASK, R, RG, SC, VG, W,
+    Flow, Sig, BUF_ATOMIC, BUF_LOAD, BUF_NONE, BUF_STORE, F, IMG_ATOMIC, IMG_BVH, IMG_STORE, MASK, R, RG, SC, VG, W,
 };
-use crate::tables::is_vop3_interp;
+use crate::tables::{dpp_vop1, dpp_vop2, is_vop3_interp};
 use crate::operand_vec::OperandVec;
 use crate::Decoder;
 
@@ -96,10 +99,10 @@ impl Decoder for Gfx1030 {
             Encoding::Flat => c.flat(w0),
             Encoding::Mubuf | Encoding::Mtbuf => c.buffer(w0),
             Encoding::Mimg => c.mimg(w0),
-            Encoding::Dpp16 | Encoding::Sdwa => c.vop_ext(w0),
-            Encoding::Vop3p | Encoding::Vintrp | Encoding::Exp | Encoding::Dpp8 => {
-                Err(DecodeError::UnsupportedEncoding { offset, encoding })
-            }
+            Encoding::Dpp16 | Encoding::Sdwa | Encoding::Dpp8 => c.vop_ext(w0),
+            Encoding::Vintrp => c.vintrp(w0),
+            Encoding::Exp => c.exp(w0),
+            Encoding::Vop3p => c.vop3p(w0),
         }
     }
 }
@@ -379,8 +382,9 @@ impl<'a> Ctx<'a> {
         })
     }
 
-    /// SDWA / DPP16 forms of VOP1/VOP2/VOPC (spec 10 §2 amendment 3C). Only 32-bit operand ops; no literal; DPP
-    /// `src0` is a VGPR; SDWA `src0`/`vsrc1` may be scalar codes (`S0`/`S1`); VOPC SDWA writes `sdst` when `SD`.
+    /// SDWA / DPP16 forms of VOP1/VOP2/VOPC (spec 10 §2 amendment 3C) and DPP8 of VOP1/VOP2 (spec 15 §2, only the XML's
+    /// `VOP*_VOP_DPP8` ops). Only 32-bit operand ops; no literal; DPP `src0` is a VGPR; SDWA `src0`/`vsrc1` may be scalar
+    /// codes (`S0`/`S1`); VOPC SDWA writes `sdst` when `SD`.
     fn vop_ext(&self, w0: u32) -> Res<Inst> {
         let w1 = self.word(1)?;
         let base = bits::vop_base(w0).ok_or(DecodeError::UnknownEncoding { offset: self.offset, word: w0 })?;
@@ -403,6 +407,15 @@ impl<'a> Ctx<'a> {
         if sig.opds.iter().any(|o| o.dw > 1 && o.dw & MASK == 0 || o.f == F::Lit) {
             return Err(unsupported);
         }
+        let is_dpp8 = self.enc == Encoding::Dpp8;
+        let dpp8_ok = match op {
+            Opcode::Vop1(o) => dpp_vop1(o.raw()),
+            Opcode::Vop2(o) => dpp_vop2(o.raw()),
+            _ => false,
+        };
+        if is_dpp8 && !dpp8_ok {
+            return Err(unsupported);
+        }
         let is_sdwa = self.enc == Encoding::Sdwa;
         let vopc = base == Encoding::Vopc;
         let (s0, s1) = if is_sdwa { (sdwa::S0.flag(w1), sdwa::S1.flag(w1)) } else { (false, false) };
@@ -423,7 +436,13 @@ impl<'a> Ctx<'a> {
             src[at] = self.src(code, 1, 0, None)?;
         }
         let bit = |fl: Field, i: u8| u8::from(fl.flag(w1)) << i;
-        let mods = if is_sdwa {
+        let mods = if is_dpp8 {
+            let mut lane_sel = [0; 8];
+            for (i, l) in (0..).zip(lane_sel.iter_mut()) {
+                *l = dpp8::lane_sel(w1, i);
+            }
+            Modifiers::Dpp8(Dpp8Modifiers { lane_sel, fetch_inactive: vop::SRC0.get(w0) == bits::SRC0_DPP8_FI })
+        } else if is_sdwa {
             if w1 & sdwa::RESERVED != 0 || (!uses_src1 && (s1 || w1 >> 27 & 0x7 != 0)) {
                 return Err(self.reserved());
             }
@@ -779,10 +798,13 @@ impl<'a> Ctx<'a> {
         for k in 0..usize::from(nsa) {
             self.word(2 + k)?;
         }
-        if mimg::A16.flag(w1) {
-            // Packed 16-bit address layouts are not modelled; refuse rather than mis-size the address.
-            return Err(DecodeError::UnsupportedEncoding { offset: self.offset, encoding: Encoding::Mimg });
+        let a16 = mimg::A16.flag(w1);
+        if sh.kind == IMG_BVH {
+            return self.mimg_bvh(w0, w1, op, a16);
         }
+        // `a16` packs coordinates and the trailing lod/clamp/mip two per dword (low half first); the leading
+        // offset/bias/compare operands and the derivatives keep their dwords (gfx1030 has G16: only `_g16` packs those).
+        let packed = |k: u8| if a16 { k.div_ceil(2) } else { k };
         let dim = mimg::DIM.get(w0) as usize;
         if sh.nomsaa && dim >= 6 {
             return Err(self.reserved());
@@ -793,9 +815,9 @@ impl<'a> Ctx<'a> {
                 1 => 2 * GRADS[dim],
                 _ => 2 * GRADS[dim].div_ceil(2),
             };
-            sh.pre + grads + COORDS[dim] + sh.post
+            sh.pre + grads + packed(COORDS[dim] + sh.post)
         } else {
-            1
+            packed(1)
         };
         let dmask = mimg::DMASK.get(w0);
         let comps = dmask.count_ones() as u8;
@@ -814,24 +836,7 @@ impl<'a> Ctx<'a> {
         }
         let data_comps = if sh.gather { 4 } else { comps };
         let mut data_dw = if d16 { data_comps.div_ceil(2) } else { data_comps };
-        let mut src = OperandVec::new();
-        let vaddr = mimg::VADDR.get(w1);
-        if nsa == 0 {
-            src.push(SrcOperand::Reg(self.vgpr(vaddr, n)?));
-        } else {
-            if n < 2 || (n - 1).div_ceil(4) != nsa {
-                return Err(self.reserved());
-            }
-            src.push(SrcOperand::Reg(self.vgpr(vaddr, 1)?));
-            for i in 0..usize::from(n - 1) {
-                let byte = (self.word(2 + i / 4)? >> (8 * (i % 4))) & 0xFF;
-                src.push(SrcOperand::Reg(self.vgpr(byte, 1)?));
-            }
-            // Unused trailing address bytes must be zero.
-            for i in usize::from(n - 1)..4 * usize::from(nsa) {
-                self.zero((self.word(2 + i / 4)? >> (8 * (i % 4))) & 0xFF)?;
-            }
-        }
+        let mut src = self.mimg_addr(w0, w1, n)?;
         let r128 = mimg::R128.flag(w0);
         src.push(self.sgpr_src(mimg::SRSRC.get(w1) * 4, if r128 { 4 } else { 8 })?);
         if sh.sampler {
@@ -871,7 +876,7 @@ impl<'a> Ctx<'a> {
                 slc: mimg::SLC.flag(w0),
                 dlc: mimg::DLC.flag(w0),
                 r128,
-                a16: false,
+                a16,
                 d16,
                 tfe,
                 lwe,
@@ -913,8 +918,8 @@ mod tests {
         );
         assert_eq!(d.decode_one(&[0xBF82_0005], 0), Err(DecodeError::BranchOutOfRange { offset: 0, target: 24 }));
         assert_eq!(
-            d.decode_one(&[0xCC00_0000, 0], 0),
-            Err(DecodeError::UnsupportedEncoding { offset: 0, encoding: Encoding::Vop3p })
+            d.decode_one(&[0xCC80_0000, 0], 0),
+            Err(DecodeError::ReservedField { offset: 0, encoding: Encoding::Vop3p })
         );
     }
 }

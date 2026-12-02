@@ -3,9 +3,15 @@
 //! Operand syntax follows `llvm-mc -mcpu=gfx1030`: `s[4:7]`, `v[0:1]`, `vcc_lo`, `0x1f` literals, `-|v1|` input modifiers,
 //! `_e32`/`_e64` suffixes on VOP1/2/C ops. Decoded instructions do not carry the wave width, so rendering that names an
 //! implicit `vcc`/`exec` needs it: use [`Inst::display`]; [`fmt::Display`] on [`Inst`] assumes Wave32.
+//! The Slice 5 forms follow LLVM 23 (`llvm-objdump --mcpu=gfx1030`): `v_interp_*_e32`, `exp <target>, ...` with a comma
+//! after the target, and VOP3P suffixes in the order `op_sel op_sel_hi neg_lo neg_hi clamp` (spec 15 §2).
 
-use crate::inst::{BufOp, ControlFlow, Encoding, FlatOp, Implicit, Inst, Modifiers, Opcode, SoppOp, SopkOp, Vop2Op};
-use crate::operand::{FlatSegment, InlineFloat, MaskWidth, Omod, Reg, RegRange, SpecialReg, SrcOperand};
+use crate::inst::{BufOp, ControlFlow, Encoding, FlatOp, ImgOp, Implicit, Inst, Modifiers, Opcode, SoppOp, SopkOp, Vop2Op};
+use crate::operand::{
+    ExpModifiers, ExpTarget, FlatSegment, InlineFloat, MaskWidth, Omod, Reg, RegRange, SpecialReg, SrcOperand,
+    VintrpModifiers, VintrpParam, Vop3pModifiers,
+};
+use crate::tables::Vop3pOp;
 use std::fmt::{self, Write as _};
 
 impl fmt::Display for SpecialReg {
@@ -190,7 +196,87 @@ fn ext_mods(inst: &Inst, mods: &mut String) {
                 mods.push_str(" fi:1");
             }
         }
+        Modifiers::Dpp8(m) => {
+            let sel: Vec<String> = m.lane_sel.iter().map(ToString::to_string).collect();
+            let _ = write!(mods, " dpp8:[{}]", sel.join(","));
+            if m.fetch_inactive {
+                mods.push_str(" fi:1");
+            }
+        }
         _ => {}
+    }
+}
+
+/// `name:[b0,b1,..]` over the first `n` bits of `bits`.
+fn bit_list(mods: &mut String, name: &str, bits: u8, n: u8) {
+    let list: Vec<&str> = (0..n).map(|i| if bits >> i & 1 != 0 { "1" } else { "0" }).collect();
+    let _ = write!(mods, " {name}:[{}]", list.join(","));
+}
+
+/// VOP3P operands and suffixes. `v_fma_mix*` print `neg` / `neg_hi` as `-` / `|..|` source modifiers; the byte and
+/// nibble dot products have no `op_sel_hi` text.
+fn vop3p(op: Vop3pOp, m: &Vop3pModifiers, src: &mut [String], mods: &mut String) {
+    let n = op.sources();
+    if op.is_mix() {
+        for (i, s) in src.iter_mut().enumerate() {
+            if m.neg_hi >> i & 1 != 0 {
+                *s = format!("|{s}|");
+            }
+            if m.neg_lo >> i & 1 != 0 {
+                *s = format!("-{s}");
+            }
+        }
+    }
+    if m.op_sel != 0 {
+        bit_list(mods, "op_sel", m.op_sel, n);
+    }
+    if !op.is_dot_byte() && m.op_sel_hi != op.op_sel_hi_default() {
+        bit_list(mods, "op_sel_hi", m.op_sel_hi, n);
+    }
+    if !op.is_mix() {
+        if m.neg_lo != 0 {
+            bit_list(mods, "neg_lo", m.neg_lo, n);
+        }
+        if m.neg_hi != 0 {
+            bit_list(mods, "neg_hi", m.neg_hi, n);
+        }
+    }
+    if m.clamp {
+        mods.push_str(" clamp");
+    }
+}
+
+/// `attrN.c`.
+fn interp_attr(m: &VintrpModifiers) -> String {
+    format!("attr{}.{}", m.attr, ["x", "y", "z", "w"][usize::from(m.chan & 3)])
+}
+
+fn exp_target(t: ExpTarget) -> String {
+    match t {
+        ExpTarget::Mrt(n) => format!("mrt{n}"),
+        ExpTarget::Mrtz => "mrtz".into(),
+        ExpTarget::Null => "null".into(),
+        ExpTarget::Pos(n) => format!("pos{n}"),
+        ExpTarget::Prim => "prim".into(),
+        ExpTarget::Param(n) => format!("param{n}"),
+    }
+}
+
+/// `exp <target>, s0, s1, s2, s3 [done] [compr] [vm]`: operand `i` is `off` when `en` bit `i` is clear and reads
+/// field `i / 2` under `compr`.
+fn exp(m: &ExpModifiers, src: &[String], ops: &mut Vec<String>, mods: &mut String) {
+    ops.push(exp_target(m.target));
+    for i in 0..4 {
+        let field = if m.compr { i / 2 } else { i };
+        ops.push(match src.get(field) {
+            Some(s) if m.en >> i & 1 != 0 => s.clone(),
+            _ => "off".into(),
+        });
+    }
+    for (on, s) in [(m.done, " done"), (m.compr, " compr"), (m.vm, " vm")] {
+        if on {
+            mods.push_str(s);
+        }
     }
 }
 
@@ -259,7 +345,7 @@ fn render(inst: &Inst, wave: MaskWidth) -> (String, Vec<String>, String) {
                 ops.push(vcc);
             }
         }
-        (Encoding::Sdwa | Encoding::Dpp16, Modifiers::Sdwa(_) | Modifiers::Dpp(_)) => {
+        (Encoding::Sdwa | Encoding::Dpp16 | Encoding::Dpp8, Modifiers::Sdwa(_) | Modifiers::Dpp(_) | Modifiers::Dpp8(_)) => {
             let vop = match inst.mods {
                 Modifiers::Sdwa(m) => m.vop,
                 Modifiers::Dpp(m) => m.vop,
@@ -317,6 +403,25 @@ fn render(inst: &Inst, wave: MaskWidth) -> (String, Vec<String>, String) {
                 Omod::Div2 => mods.push_str(" div:2"),
             }
         }
+        (Encoding::Vop3p, Modifiers::Vop3p(m)) => {
+            if let Opcode::Vop3p(op) = inst.op {
+                vop3p(op, m, &mut src, &mut mods);
+            }
+            ops.extend(dst);
+            ops.extend(src);
+        }
+        (Encoding::Vintrp, Modifiers::Vintrp(m)) => {
+            name.push_str("_e32");
+            ops.extend(dst);
+            match m.param {
+                Some(VintrpParam::P10) => ops.push("p10".into()),
+                Some(VintrpParam::P20) => ops.push("p20".into()),
+                Some(VintrpParam::P0) => ops.push("p0".into()),
+                None => ops.extend(src),
+            }
+            ops.push(interp_attr(m));
+        }
+        (Encoding::Exp, Modifiers::Exp(m)) => exp(m, &src, &mut ops, &mut mods),
         (Encoding::Smem, Modifiers::Smem(m)) => {
             ops.extend(dst);
             let mut it = src.into_iter();
@@ -426,13 +531,17 @@ fn render(inst: &Inst, wave: MaskWidth) -> (String, Vec<String>, String) {
                 ops.extend(src);
             }
             ops.extend(rest);
-            let _ = write!(mods, " dmask:{:#x} dim:{}", m.dmask, DIMS[usize::from(m.dim & 7)]);
+            // The BVH ops' fixed dmask / dim / unorm / r128 are not part of their text.
+            let bvh = matches!(op, ImgOp::ImageBvhIntersectRay | ImgOp::ImageBvh64IntersectRay);
+            if !bvh {
+                let _ = write!(mods, " dmask:{:#x} dim:{}", m.dmask, DIMS[usize::from(m.dim & 7)]);
+            }
             for (on, s) in [
-                (m.unorm, " unorm"),
+                (m.unorm && !bvh, " unorm"),
                 (m.glc, " glc"),
                 (m.slc, " slc"),
                 (m.dlc, " dlc"),
-                (m.r128, " r128"),
+                (m.r128 && !bvh, " r128"),
                 (m.a16, " a16"),
                 (m.d16, " d16"),
                 (m.tfe, " tfe"),

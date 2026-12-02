@@ -1,8 +1,8 @@
 //! Decoded instruction, typed opcodes, control flow and the fail-closed decode error (spec 10 section 2).
 
 use crate::operand::{
-    BufferModifiers, DppModifiers, DsModifiers, DstOperand, FlatModifiers, ImageModifiers, SdwaModifiers, SmemModifiers,
-    SrcOperand, VopModifiers,
+    BufferModifiers, Dpp8Modifiers, DppModifiers, DsModifiers, DstOperand, ExpModifiers, FlatModifiers, ImageModifiers,
+    SdwaModifiers, SmemModifiers, SrcOperand, VintrpModifiers, Vop3pModifiers, VopModifiers,
 };
 use crate::operand_vec::OperandVec;
 use std::fmt;
@@ -12,10 +12,10 @@ pub type DstList = OperandVec<DstOperand, 2>;
 /// Explicit sources of an [`Inst`] (at most 16: an NSA MIMG address of 13 dwords plus resource, sampler, data).
 pub type SrcList = OperandVec<SrcOperand, 16>;
 
-/// Microcode format of an instruction. Formats outside Slice 3 scope (`Vop3p`, `Vintrp`, `Exp`, `Dpp8`) are classified
-/// so the error can name them, then refused with [`DecodeError::UnsupportedEncoding`]. `Dpp16` and `Sdwa` (spec 10 §2
-/// amendment 3C: the AMD driver emits them for subgroup scans and byte/word selects) decode with [`Modifiers::Dpp`] /
-/// [`Modifiers::Sdwa`]; `op` keeps its VOP1/VOP2/VOPC table enum.
+/// Microcode format of an instruction. `Dpp16` and `Sdwa` (spec 10 §2 amendment 3C: the AMD driver emits them for
+/// subgroup scans and byte/word selects) decode with [`Modifiers::Dpp`] / [`Modifiers::Sdwa`]; `op` keeps its
+/// VOP1/VOP2/VOPC table enum. `Vintrp`, `Exp`, `Vop3p` and `Dpp8` decode since Slice 5 (spec 15 §2); `Dpp8` keeps the
+/// VOP1/VOP2 enum (the ISA XML defines no VOPC DPP form).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Encoding {
     /// Scalar, one source.
@@ -36,11 +36,11 @@ pub enum Encoding {
     Vopc,
     /// 64-bit vector form: VOP3-only ops and VOP1/VOP2/VOPC promoted with modifiers and arbitrary destinations.
     Vop3,
-    /// Packed 16-bit vector (out of scope).
+    /// Packed 16-bit vector, dot products and mixed-precision FMA.
     Vop3p,
-    /// Parameter interpolation (out of scope).
+    /// Parameter interpolation.
     Vintrp,
-    /// DPP8 lane-select form of VOP1/2/C (out of scope).
+    /// DPP8 lane-select form of VOP1/2.
     Dpp8,
     /// DPP16 lane-select form of VOP1/2/C.
     Dpp16,
@@ -58,7 +58,7 @@ pub enum Encoding {
     Mtbuf,
     /// Image.
     Mimg,
-    /// Export (out of scope).
+    /// Export.
     Exp,
 }
 
@@ -97,7 +97,8 @@ macro_rules! opcodes {
 pub(crate) use opcodes;
 
 pub use crate::tables::{
-    BufOp, DsOp, FlatOp, ImgOp, SmemOp, Sop1Op, Sop2Op, SopcOp, SopkOp, SoppOp, Vop1Op, Vop2Op, Vop3Op, VopcOp,
+    BufOp, DsOp, FlatOp, ImgOp, SmemOp, Sop1Op, Sop2Op, SopcOp, SopkOp, SoppOp, VintrpOp, Vop1Op, Vop2Op, Vop3Op, Vop3pOp,
+    VopcOp,
 };
 
 /// Typed opcode. A VOP3-promoted VOP1/VOP2/VOPC op keeps its base opcode (`Vop2(..)` with [`Encoding::Vop3`]), so
@@ -132,6 +133,12 @@ pub enum Opcode {
     Img(ImgOp),
     /// DS.
     Ds(DsOp),
+    /// VINTRP.
+    Vintrp(VintrpOp),
+    /// VOP3P.
+    Vop3p(Vop3pOp),
+    /// EXP (one operation; the target is in [`ExpModifiers`]).
+    Exp,
 }
 
 impl Opcode {
@@ -152,6 +159,9 @@ impl Opcode {
             Self::Buf(o) => o.mnemonic(),
             Self::Img(o) => o.mnemonic(),
             Self::Ds(o) => o.mnemonic(),
+            Self::Vintrp(o) => o.mnemonic(),
+            Self::Vop3p(o) => o.mnemonic(),
+            Self::Exp => "exp",
         }
     }
 }
@@ -180,6 +190,14 @@ pub enum Modifiers {
     Sdwa(SdwaModifiers),
     /// DPP16 form of VOP1/VOP2/VOPC.
     Dpp(DppModifiers),
+    /// VINTRP.
+    Vintrp(VintrpModifiers),
+    /// EXP.
+    Exp(ExpModifiers),
+    /// VOP3P.
+    Vop3p(Vop3pModifiers),
+    /// DPP8 form of VOP1/VOP2.
+    Dpp8(Dpp8Modifiers),
 }
 
 /// Registers an instruction reads or writes without naming them in its operand fields. Mask registers (VCC, EXEC)
