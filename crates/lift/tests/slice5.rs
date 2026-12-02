@@ -4,7 +4,7 @@
 
 mod common;
 
-use biscuit_isa::{ImgOp, SmemOp, Vop1Op, Vop2Op, Vop3Op, Vop3pOp, VopcOp};
+use biscuit_isa::{ImgOp, Sop1Op, SmemOp, Vop1Op, Vop2Op, Vop3Op, Vop3pOp, VopcOp};
 use biscuit_lift::{
     DescSource, DescTable, EntryAbi, ImageDim, ImageKind, LiftConfig, LiftError, LiftOutput, SgprSource, Stage,
     UserSgprBinding, lift_program,
@@ -393,6 +393,51 @@ fn bindless_tables() -> R {
     narrow.tables[0].stride = 16;
     let e = lift_program(&code, &narrow);
     assert!(matches!(e, Err(LiftError::ResourceUnresolved { .. })), "{e:?}");
+    Ok(())
+}
+
+/// AMD driver idioms met by `oracle gfx-diff` on the iGPU: `v_mad_u32_u24` / `v_mad_i32_i24`,
+/// `v_cvt_f32_ubyte0..3` and `v_cube{id,sc,tc,ma}_f32` lift; a PAL 32-bit descriptor-table pointer (a declared bank
+/// address's low dword beside the `s_getpc_b64` high dword, null `soffset`) is a static image binding, and the bank
+/// read only for that T# leaves no bank binding and no push field behind.
+#[test]
+fn driver_idioms() -> R {
+    let mut a = Asm::default();
+    a.load_input()
+        .vop3_only(Vop3Op::VMadU32U24, 2, [v(1), v(1), v(1)], 0)
+        .vop3_only(Vop3Op::VMadI32I24, 2, [v(2), v(1), v(2)], 0);
+    let bytes = [Vop1Op::VCvtF32Ubyte0, Vop1Op::VCvtF32Ubyte1, Vop1Op::VCvtF32Ubyte2, Vop1Op::VCvtF32Ubyte3];
+    let cube = [Vop3Op::VCubeidF32, Vop3Op::VCubescF32, Vop3Op::VCubetcF32, Vop3Op::VCubemaF32];
+    for (k, op) in (3..).zip(bytes) {
+        a.vop1(op, k, v(2));
+    }
+    for (k, op) in (7..).zip(cube) {
+        a.vop3_only(op, k, [v(3), v(4), v(5)], 0);
+    }
+    for k in 3..11 {
+        a.vop2(Vop2Op::VXorB32, 2, v(k), 2);
+    }
+    let alu = a.store(2).done()?;
+    lift("driver_alu", &alu, &compute())?;
+
+    let code = Asm::default()
+        .load_input()
+        .sop1(Sop1Op::SGetpcB64, 6, ic(0))
+        .sop1(Sop1Op::SMovB32, 5, 7)
+        .smem(SmemOp::SLoadDwordx8, 8, 4, 0, None)
+        .vop1(Vop1Op::VMovB32, 10, ic(1))
+        .vop1(Vop1Op::VMovB32, 11, ic(2))
+        .mimg(ImgOp::ImageLoad, 12, 10, 2, Img::default())
+        .store(12)
+        .done()?;
+    let mut sgprs: Vec<_> = (0..4u8).map(|s| push(s, 64 + 4 * u32::from(s))).collect();
+    sgprs.push(UserSgprBinding { sgpr: 4, source: SgprSource::BankAddress { bank: 0 } });
+    let c = LiftConfig { abi: EntryAbi { sgprs, ..EntryAbi::default() }, ..LiftConfig::default() };
+    let o = lift("pal_table_pointer", &code, &c)?;
+    let images: Vec<_> = o.binding.images.iter().map(|i| (i.source, i.count)).collect();
+    assert_eq!(images, [(DescSource::Bank { bank: 0, offset: 0 }, 1)]);
+    assert!(o.binding.banks.is_empty(), "{:?}", o.binding.banks);
+    assert!(o.binding.push.iter().all(|f| (64..80).contains(&f.offset)), "{:?}", o.binding.push);
     Ok(())
 }
 

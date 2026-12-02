@@ -17,6 +17,11 @@
 //!   AMD driver's own RDNA2 code for every corpus kernel plus the hand-encoded ISA kernels, then run the lifted SPIR-V
 //!   on the RDNA2 iGPU and on the RTX 5070 (one device at a time) and compare bit-for-bit with the native output
 //!   (see `diff.rs`).
+//! - `oracle gfx-diff [--device amd|rtx|both] [--validate] [--bench] [--plant-swapped-export] [--only <name>]
+//!   [--dump-dir <dir>]`: the same for paired VS + PS pipelines drawn into an `R8G8B8A8_UNORM` target, the AMD
+//!   iGPU's native draw being the golden (see `gfx_diff.rs`).
+//! - `oracle l1 --check [--update] [--dump-dir <dir>]`: lift the VS + PS and ISA-kernel corpus in two processes,
+//!   compare the bytes and check each SPIR-V hash against the committed `l1-hashes.txt` (see `l1.rs`).
 //!
 //! Tools are found on `PATH` or through `LLVM_MC`, `LLVM_OBJDUMP`, `SPIRV_VAL`, `GLSLANG_VALIDATOR`. Use `--mcpu gfx1013` for the
 //! GFX10.1-family target as well as `gfx1030`.
@@ -24,8 +29,11 @@
 mod corpus;
 mod diff;
 mod elf;
+mod gfx_diff;
+mod gfxrun;
 mod gpu;
 mod isa_kernels;
+mod l1;
 mod pal;
 
 use std::process::{Command, ExitCode};
@@ -49,6 +57,8 @@ fn run() -> Res<bool> {
         Some("run-corpus") => return corpus::run_corpus(&args),
         Some("run-spv") => return corpus::run_spv(&args),
         Some("diff") => return diff::diff(&args),
+        Some("gfx-diff") => return gfx_diff::gfx_diff(&args),
+        Some("l1") => return l1::l1(&args),
         _ => {}
     }
     let mcpu = opt(&args, "--mcpu").unwrap_or("gfx1030").to_owned();
@@ -64,7 +74,7 @@ fn run() -> Res<bool> {
             passthrough(&tool("SPIRV_VAL", "spirv-val"), &[&env, file])
         }
         Some("roundtrip") => roundtrip(&mc, &cpu, file),
-        _ => Err("usage: oracle <asm|disasm|objdump|roundtrip|spirv-val|run-corpus|run-spv|diff> <file> [--mcpu gfx1030]".into()),
+        _ => Err("usage: oracle <asm|disasm|objdump|roundtrip|spirv-val|run-corpus|run-spv|diff|gfx-diff|l1> <file> [--mcpu gfx1030]".into()),
     }
 }
 
@@ -134,3 +144,4 @@ fn roundtrip(mc: &str, cpu: &str, file: &str) -> Res<bool> {
 fn normalise(line: &str) -> String {
     line.split(';').next().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ")
 }
+

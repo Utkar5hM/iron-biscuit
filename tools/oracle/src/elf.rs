@@ -1,5 +1,6 @@
 //! Minimal ELF64 little-endian section reader for the compute-shader image `VK_AMD_shader_info` returns
-//! (`.text` = raw RDNA2 machine code; `.note` / `.AMDGPU.*` = PAL metadata and register configuration).
+//! (`.text` = raw RDNA2 machine code; `.note` / `.AMDGPU.*` = PAL metadata and register configuration; `.symtab` names
+//! the stage entries of a graphics pipeline image).
 
 fn rd<const N: usize>(b: &[u8], at: usize) -> Option<[u8; N]> {
     b.get(at..at.checked_add(N)?)?.try_into().ok()
@@ -33,6 +34,19 @@ pub fn sections(elf: &[u8]) -> Option<Vec<(String, &[u8])>> {
         out.push((String::from_utf8_lossy(text).into_owned(), data));
     }
     Some(out)
+}
+
+/// `(st_value, st_size)` of the symbol `name` from `.symtab` / `.strtab` (`Elf64_Sym`: 24 bytes, name at 0, value at
+/// 8, size at 16). In a graphics pipeline image the value is the stage entry's byte offset in `.text`.
+pub fn symbol(elf: &[u8], name: &str) -> Option<(u64, u64)> {
+    let secs = sections(elf)?;
+    let find = |n: &str| secs.iter().find(|(s, _)| s == n).map(|(_, d)| *d);
+    let (syms, strs) = (find(".symtab")?, find(".strtab")?);
+    syms.chunks_exact(24).find_map(|e| {
+        let at = u32::from_le_bytes(rd(e, 0)?) as usize;
+        let text = strs.get(at..)?.split(|&c| c == 0).next()?;
+        (text == name.as_bytes()).then(|| Some((u64::from_le_bytes(rd(e, 8)?), u64::from_le_bytes(rd(e, 16)?))))?
+    })
 }
 
 #[cfg(test)]

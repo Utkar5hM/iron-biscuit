@@ -221,12 +221,15 @@ impl<'a> Ctx<'a> {
     /// Walks an operand signature: decodes each slot, collects `dst`/`src`, reads the trailing literal if any.
     /// Returns the operands and the number of literal dwords (0 or 1).
     fn operands(&self, sig: &Sig, f: &Fields, base: usize) -> Res<(DstList, SrcList, u8)> {
-        // Fields no slot uses must be zero.
+        // Fields no slot uses must be zero; an unused scalar or vector source may also hold 128, the inline constant
+        // 0 (the AMD driver encodes `s_getpc_b64` with SSRC0 = 128; LLVM gfx1030 decodes it [B]).
         for slot in [F::Sdst, F::Ssrc0, F::Ssrc1, F::Vdst, F::Vsrc1, F::Src0, F::Src1, F::Src2, F::Sdst3] {
             let used =
                 sig.opds.iter().any(|o| o.f == slot || (slot == F::Vdst && matches!(o.f, F::Vsdst | F::Cmpx)));
-            if !used {
-                self.zero(field_of(f, slot).unwrap_or(0))?;
+            let value = field_of(f, slot).unwrap_or(0);
+            let zero_src = value == 128 && matches!(slot, F::Ssrc0 | F::Ssrc1 | F::Src0 | F::Src1 | F::Src2);
+            if !used && !zero_src {
+                self.zero(value)?;
             }
         }
         let needs_literal = sig.opds.iter().any(|o| {
@@ -273,7 +276,8 @@ impl<'a> Ctx<'a> {
 
     /// SOP1/SOP2/SOPC/SOPK/SOPP. `simm16` is zero for the formats without one.
     fn scalar(&self, op: Opcode, sig: Sig, f: &Fields, simm16: u32) -> Res<Inst> {
-        if !sig.imm {
+        // `s_endpgm` carries an optional immediate the hardware ignores (LLVM prints `s_endpgm 1` [B]).
+        if !sig.imm && !matches!(op, Opcode::Sopp(SoppOp::SEndpgm)) {
             self.zero(simm16)?;
         }
         let (dst, src, lit) = self.operands(&sig, f, usize::from(bits::base_dwords(self.enc)))?;

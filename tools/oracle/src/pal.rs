@@ -1,7 +1,7 @@
-//! PAL code-object metadata of the compute shader `VK_AMD_shader_info` returns: the ELF `.note` entry named `AMDGPU`
+//! PAL code-object metadata of the shaders `VK_AMD_shader_info` returns: the ELF `.note` entry named `AMDGPU`
 //! (type 32, `NT_AMDGPU_METADATA`) holds a MessagePack map (public format: msgpack.org spec; key names from LLVM
-//! `AMDGPUUsage`, "AMDGPU PAL Code Object Metadata"; provenance [A]/[B]). Only the compute-stage keys the lifter's
-//! entry ABI needs are read; everything else is skipped.
+//! `AMDGPUUsage`, "AMDGPU PAL Code Object Metadata"; provenance [A]/[B]). Only the compute-stage keys and the
+//! graphics keys the lifter's entry ABI and stage linkage need are read; everything else is skipped.
 
 /// A decoded MessagePack value (only the kinds PAL metadata uses).
 #[derive(Debug, Clone, PartialEq)]
@@ -105,6 +105,13 @@ impl Val {
             _ => None,
         }
     }
+
+    fn arr(&self) -> Option<&[Val]> {
+        match self {
+            Val::Arr(a) => Some(a),
+            _ => None,
+        }
+    }
 }
 
 /// Compute-stage facts from the PAL metadata.
@@ -134,6 +141,11 @@ pub struct CsMeta {
 
 /// Reads the compute-stage metadata from the `.note` section of the shader ELF.
 pub fn compute_meta(note: &[u8]) -> Option<CsMeta> {
+    parse(&root(note)?)
+}
+
+/// The decoded `NT_AMDGPU_METADATA` map of a `.note` section.
+fn root(note: &[u8]) -> Option<Val> {
     let mut at = 0usize;
     while at + 12 <= note.len() {
         let word = |i: usize| -> Option<usize> { Some(u32::from_le_bytes(note.get(i..i + 4)?.try_into().ok()?) as usize) };
@@ -143,7 +155,7 @@ pub fn compute_meta(note: &[u8]) -> Option<CsMeta> {
         let name = note.get(name_at..name_at + namesz)?;
         if ty == 32 && name.starts_with(b"AMDGPU") {
             let mut desc = note.get(desc_at..desc_at + descsz)?;
-            return parse(&value(&mut desc, 0)?);
+            return value(&mut desc, 0);
         }
         at = desc_at + descsz.next_multiple_of(4);
     }
@@ -175,6 +187,131 @@ fn parse(root: &Val) -> Option<CsMeta> {
         ieee: f(cs, ".ieee_mode"),
         lds_bytes: i(cs, ".lds_size").unwrap_or(0) as u32,
         local_size: dims,
+    })
+}
+
+/// One hardware stage of a graphics pipeline (`.hardware_stages.gs` for an NGG vertex shader, `.ps`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HwStage {
+    /// `.wavefront_size`.
+    pub wave: u32,
+    /// `.user_sgprs` (counting the 8 system SGPRs of a merged `.gs` stage).
+    pub user_sgprs: u32,
+    /// `.user_data_reg_map` (`u32::MAX` = unmapped).
+    pub reg_map: Vec<u32>,
+    /// `.float_mode`.
+    pub float_mode: u8,
+    /// `.ieee_mode`.
+    pub ieee: bool,
+}
+
+/// One `.spi_ps_input_cntl` entry: pixel-shader attribute `i` reads vertex parameter `offset`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PsInput {
+    /// `.offset` (the vertex shader's `param` slot).
+    pub offset: u8,
+    /// `.flat_shade`.
+    pub flat: bool,
+    /// `.default_val` (used when `offset` has bit 5 set, `0x20`: no parameter).
+    pub default_val: u8,
+}
+
+/// Graphics facts of an NGG VS + PS pipeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GfxMeta {
+    /// `.hardware_stages.gs` (the vertex shader on an NGG pipeline).
+    pub gs: HwStage,
+    /// `.hardware_stages.ps`.
+    pub ps: HwStage,
+    /// `.spi_ps_input_addr` as bits in register order (`persp_sample_ena` = bit 0 .. `pos_fixed_pt_ena` = bit 15).
+    pub ps_input_addr: u16,
+    /// `.spi_ps_input_cntl`, one per attribute.
+    pub ps_inputs: Vec<PsInput>,
+    /// `.es_vgpr_comp_cnt`.
+    pub es_vgpr_comp_cnt: u32,
+    /// `.spi_shader_pos_format` (`exp pos0..3`; 0 = unused).
+    pub pos_format: [u32; 4],
+    /// `.spi_shader_col_format` per colour target (`col_N_export_format`).
+    pub col_format: [u32; 8],
+}
+
+/// Names of the `SPI_PS_INPUT_ADDR` bits in register order [A: RDNA2 register reference; B: LLVM `AMDGPUUsage`].
+pub const PS_INPUT_BITS: [&str; 16] = [
+    ".persp_sample_ena",
+    ".persp_center_ena",
+    ".persp_centroid_ena",
+    ".persp_pull_model_ena",
+    ".linear_sample_ena",
+    ".linear_center_ena",
+    ".linear_centroid_ena",
+    ".line_stipple_tex_ena",
+    ".pos_x_float_ena",
+    ".pos_y_float_ena",
+    ".pos_z_float_ena",
+    ".pos_w_float_ena",
+    ".front_face_ena",
+    ".ancillary_ena",
+    ".sample_coverage_ena",
+    ".pos_fixed_pt_ena",
+];
+
+fn hw_stage(v: &Val) -> Option<HwStage> {
+    let reg_map = v.get(".user_data_reg_map")?.arr()?.iter().map(|v| v.int().map_or(u32::MAX, |x| x as u32)).collect();
+    Some(HwStage {
+        wave: v.get(".wavefront_size")?.int()? as u32,
+        user_sgprs: v.get(".user_sgprs")?.int()? as u32,
+        reg_map,
+        float_mode: v.get(".float_mode")?.int()? as u8,
+        ieee: v.get(".ieee_mode").and_then(Val::flag).unwrap_or(false),
+    })
+}
+
+/// Reads the NGG graphics metadata from the `.note` section of either stage's ELF (both carry the whole pipeline).
+pub fn graphics_meta(note: &[u8]) -> Option<GfxMeta> {
+    let root = root(note)?;
+    let pipe = root.get("amdpal.pipelines")?.first()?;
+    let hw = pipe.get(".hardware_stages")?;
+    let regs = pipe.get(".graphics_registers")?;
+    let addr = regs.get(".spi_ps_input_addr")?;
+    let mut ps_input_addr = 0u16;
+    for (i, name) in PS_INPUT_BITS.iter().enumerate() {
+        if addr.get(name).and_then(Val::flag).unwrap_or(false) {
+            ps_input_addr |= 1 << i;
+        }
+    }
+    let ps_inputs = match regs.get(".spi_ps_input_cntl") {
+        Some(v) => v
+            .arr()?
+            .iter()
+            .map(|e| {
+                Some(PsInput {
+                    offset: e.get(".offset")?.int()? as u8,
+                    flat: e.get(".flat_shade").and_then(Val::flag).unwrap_or(false),
+                    default_val: e.get(".default_val").and_then(Val::int).unwrap_or(0) as u8,
+                })
+            })
+            .collect::<Option<_>>()?,
+        None => Vec::new(),
+    };
+    let mut pos_format = [0u32; 4];
+    if let Some(a) = regs.get(".spi_shader_pos_format").and_then(Val::arr) {
+        for (slot, v) in pos_format.iter_mut().zip(a) {
+            *slot = v.int()? as u32;
+        }
+    }
+    let mut col_format = [0u32; 8];
+    let cols = regs.get(".spi_shader_col_format")?;
+    for (i, slot) in col_format.iter_mut().enumerate() {
+        *slot = cols.get(&format!(".col_{i}_export_format")).and_then(Val::int).unwrap_or(0) as u32;
+    }
+    Some(GfxMeta {
+        gs: hw_stage(hw.get(".gs")?)?,
+        ps: hw_stage(hw.get(".ps")?)?,
+        ps_input_addr,
+        ps_inputs,
+        es_vgpr_comp_cnt: regs.get(".es_vgpr_comp_cnt").and_then(Val::int).unwrap_or(0) as u32,
+        pos_format,
+        col_format,
     })
 }
 

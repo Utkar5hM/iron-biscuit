@@ -276,6 +276,9 @@ pub enum Builtin {
     Bary(BaryMode, u8),
     /// `HelperInvocation` at launch (fragment stage, Bool); the launch EXEC bit is its negation.
     HelperInvocation,
+    /// High dword of the code address (`s_getpc_b64`): an opaque value, only legal as the high half of a PAL 32-bit
+    /// table pointer whose low dword is a declared bank address ([`crate::passes::fold_pairs`] folds the pair).
+    CodeHi,
 }
 
 /// One `exp` instruction (spec 15 §3).
@@ -758,6 +761,7 @@ impl IrOp {
             Self::Deriv(_) => "derivative",
             Self::Wqm => "s_wqm",
             Self::Builtin(Builtin::Bary(..)) => "barycentric",
+            Self::Builtin(Builtin::CodeHi) => "s_getpc_b64 value used outside a code-constant load",
             Self::Builtin(_) => "entry builtin",
             _ => "ir op",
         }
@@ -1098,31 +1102,31 @@ impl Function {
         }
     }
 
-    /// Removes side-effect-free instructions whose results are never used, to a fixed point.
+    /// Removes side-effect-free instructions whose results nothing live reads.
     pub fn dce(&mut self) {
-        loop {
-            let mut used = vec![false; self.values.len()];
-            for b in &self.blocks {
-                for inst in &b.insts {
-                    for a in &inst.args {
-                        used[a.index()] = true;
-                    }
+        // Liveness from the roots (side effects, result-less instructions, terminator operands), so a dead phi
+        // cycle (a loop-carried value nothing outside the cycle reads) goes too.
+        let defs = self.defs();
+        let mut live = vec![false; self.values.len()];
+        let mut work = Vec::new();
+        for b in &self.blocks {
+            for i in &b.insts {
+                if i.op.has_side_effects() || i.result.is_none() {
+                    work.extend(&i.args);
                 }
-                if let Some(v) = b.term.uses() {
-                    used[v.index()] = true;
-                }
             }
-            let mut removed = false;
-            for b in &mut self.blocks {
-                b.insts.retain(|i| {
-                    let keep = i.op.has_side_effects() || i.result.is_none_or(|r| used[r.index()]);
-                    removed |= !keep;
-                    keep
-                });
+            work.extend(b.term.uses());
+        }
+        while let Some(v) = work.pop() {
+            if std::mem::replace(&mut live[v.index()], true) {
+                continue;
             }
-            if !removed {
-                return;
+            if let Some((b, i)) = defs[v.index()] {
+                work.extend(&self.blocks[b].insts[i].args);
             }
+        }
+        for b in &mut self.blocks {
+            b.insts.retain(|i| i.op.has_side_effects() || i.result.is_none_or(|r| live[r.index()]));
         }
     }
 }

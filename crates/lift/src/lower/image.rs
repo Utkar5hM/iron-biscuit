@@ -18,7 +18,7 @@
 
 use super::{Lowerer, R};
 use crate::config::{ImageDim, LiftError, Stage};
-use crate::ir::{AtomicOp, ImgRes, IntCmp, IrOp, Res, SampleLod, SampleOp, Scalar, Ty, Value};
+use crate::ir::{AtomicOp, FloatCmp, ImgRes, IntCmp, IrOp, Res, SampleLod, SampleOp, Scalar, Ty, Value};
 use biscuit_isa::{ImgOp, Inst, Modifiers, Opcode, Reg, RegRange, SrcOperand};
 
 /// Address dwords of one sample / gather, split by role.
@@ -346,6 +346,48 @@ impl Lowerer<'_> {
         self.op(IrOp::Const(u64::from(v.to_bits())), &[], Ty::F32)
     }
 
+    /// `v_cube{id,sc,tc,ma}_f32` of direction `(x, y, z)`: the major axis is z when `|z| >= |x|, |y|`, else y when
+    /// `|y| >= |x|`, else x. Per major axis (id, sc, tc, ma): z `(z<0 ? 5 : 4, z<0 ? -x : x, -y, 2z)`, y
+    /// `(y<0 ? 3 : 2, x, y<0 ? -z : z, 2y)`, x `(x<0 ? 1 : 0, x<0 ? z : -z, -y, 2x)` [A RDNA2 ISA VOP3; B LLVM
+    /// `ConstantFolding` amdgcn_cube*].
+    pub(super) fn cube_op(&mut self, m: &str, x: Value, y: Value, z: Value) -> Value {
+        let (ax, ay, az) = (self.op(IrOp::FAbs, &[x], Ty::F32), self.op(IrOp::FAbs, &[y], Ty::F32), self.op(IrOp::FAbs, &[z], Ty::F32));
+        let ge = |l: &mut Self, a, b| l.op(IrOp::FCmp(FloatCmp::OGe), &[a, b], Ty::Bool);
+        let (zx, zy) = (ge(self, az, ax), ge(self, az, ay));
+        let zmaj = self.op(IrOp::LogicalAnd, &[zx, zy], Ty::Bool);
+        let ymaj = ge(self, ay, ax);
+        let zero = self.fconst(0.0);
+        let neg = |l: &mut Self, v| l.op(IrOp::FCmp(FloatCmp::OLt), &[v, zero], Ty::Bool);
+        let (xn, yn, zn) = (neg(self, x), neg(self, y), neg(self, z));
+        let pick = |l: &mut Self, vz, vy, vx| {
+            let r = l.sel(ymaj, vy, vx);
+            l.sel(zmaj, vz, r)
+        };
+        let fneg = |l: &mut Self, v| l.op(IrOp::FNeg, &[v], Ty::F32);
+        match m {
+            "v_cubeid_f32" => {
+                let f: Vec<Value> = (0..6u8).map(|k| self.fconst(f32::from(k))).collect();
+                let (vz, vy, vx) = (self.sel(zn, f[5], f[4]), self.sel(yn, f[3], f[2]), self.sel(xn, f[1], f[0]));
+                pick(self, vz, vy, vx)
+            }
+            "v_cubesc_f32" => {
+                let (nx, nz) = (fneg(self, x), fneg(self, z));
+                let (vz, vx) = (self.sel(zn, nx, x), self.sel(xn, z, nz));
+                pick(self, vz, x, vx)
+            }
+            "v_cubetc_f32" => {
+                let (ny, nz) = (fneg(self, y), fneg(self, z));
+                let vy = self.sel(yn, nz, z);
+                pick(self, ny, vy, ny)
+            }
+            _ => {
+                let two = self.fconst(2.0);
+                let (vz, vy, vx) = (self.bin(IrOp::FMul, z, two), self.bin(IrOp::FMul, y, two), self.bin(IrOp::FMul, x, two));
+                pick(self, vz, vy, vx)
+            }
+        }
+    }
+
     /// `(face, layer)` of the guest's cube slice coordinate `f`: `face = RNE(f) mod 6` (U32) and
     /// `layer = RNE(f) / 6` (F32, the array layer of a cube-array view). NaN and negatives read slice 0.
     fn cube_face(&mut self, f: Value) -> (Value, Value) {
@@ -359,17 +401,19 @@ impl Lowerer<'_> {
         (face, self.op(IrOp::ConvUToF, &[layer], Ty::F32))
     }
 
-    /// Direction for face-relative `(s, t)` (`unit`: `(a, b) = (2s - 1, 2t - 1)`, major component 1), or the same
-    /// linear map applied to a gradient (`(a, b) = (2 ds, 2 dt)`, major component 0). Faces 0..=5 are
-    /// `(1,-b,-a), (-1,-b,a), (a,1,b), (a,-1,-b), (a,-b,1), (-a,-b,-1)`.
+    /// Direction for face-relative `(s, t)` (`unit`: `(a, b) = (2s - 3, 2t - 3)`, major component 1), or the same
+    /// linear map applied to a gradient (`(a, b) = (2 ds, 2 dt)`, major component 0). The hardware face coordinates
+    /// span [1, 2]: `s = sc / |cubema| + 1.5` with `cubema = 2 major` [B LLVM AMDGPU cube lowering; M iGPU
+    /// `oracle gfx-diff` cube_sample]. Faces 0..=5 are `(1,-b,-a), (-1,-b,a), (a,1,b), (a,-1,-b), (a,-b,1),
+    /// (-a,-b,-1)`.
     fn cube_map(&mut self, face: Value, s: Value, t: Value, unit: bool) -> [Value; 3] {
         let two = self.fconst(2.0);
         let (mut a, mut b) = (self.bin(IrOp::FMul, s, two), self.bin(IrOp::FMul, t, two));
         let (pm, nm) = if unit {
-            let one = self.fconst(1.0);
-            a = self.bin(IrOp::FSub, a, one);
-            b = self.bin(IrOp::FSub, b, one);
-            (one, self.fconst(-1.0))
+            let three = self.fconst(3.0);
+            a = self.bin(IrOp::FSub, a, three);
+            b = self.bin(IrOp::FSub, b, three);
+            (self.fconst(1.0), self.fconst(-1.0))
         } else {
             let z = self.fconst(0.0);
             (z, z)

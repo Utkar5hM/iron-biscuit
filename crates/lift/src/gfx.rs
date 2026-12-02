@@ -196,6 +196,7 @@ pub fn resolve_pixel(func: &mut Function, cfg: &LiftConfig) -> Result<(), LiftEr
         insts.splice(ii..ii, pre);
     }
     func.dce();
+    keep_written_over_bary(func);
     for i in func.blocks.iter().flat_map(|b| &b.insts) {
         match i.op {
             // A `p1` whose value reaches anything but its `p2`, and a barycentric read as a number.
@@ -207,6 +208,47 @@ pub fn resolve_pixel(func: &mut Function, cfg: &LiftConfig) -> Result<(), LiftEr
         }
     }
     Ok(())
+}
+
+/// Drops the else-arms no lane can take or observe, so the values they name (a resolved quad fetch, a barycentric)
+/// go dead:
+/// - a VGPR write under a constant-true lane bit (whole-quad mode after `s_wqm`) keeps nothing of the old register;
+/// - a VGPR write over an entry barycentric register under the EXEC bit (`v_interp_p1_f32 v0, v0, ..` or any later
+///   reuse of `v0` / `v1`) keeps the barycentric only on a lane outside EXEC, which in a pixel shader is a helper lane.
+///   No host can read a barycentric as a number, and only a quad derivative could observe a helper lane's register,
+///   which the host computes over every lane (spec 15 §3): the helper lane keeps the written value, as the host's own
+///   helper invocation does. A barycentric selected by a guest condition (not a lane bit) is left alone and refused.
+fn keep_written_over_bary(func: &mut Function) {
+    let defs = func.defs();
+    let mut fix = Vec::new();
+    for (bi, b) in func.blocks.iter().enumerate() {
+        for (ii, i) in b.insts.iter().enumerate() {
+            if i.op != IrOp::Select {
+                continue;
+            }
+            // The lane's EXEC bit: a mask test, or the launch bit `!HelperInvocation`.
+            let lane = match func.def_inst(&defs, i.args[0]) {
+                Some(d) if d.op == IrOp::LaneActive => true,
+                Some(d) if d.op == IrOp::LogicalNot => matches!(
+                    func.def_inst(&defs, d.args[0]).map(|h| &h.op),
+                    Some(IrOp::Builtin(Builtin::HelperInvocation))
+                ),
+                _ => false,
+            };
+            let bary = matches!(
+                func.def_inst(&defs, raw(func, &defs, i.args[2])).map(|d| &d.op),
+                Some(IrOp::Builtin(Builtin::Bary(..)))
+            );
+            if ((lane && bary) || is_true(func, &defs, i.args[0])) && func.ty(i.args[1]) == func.ty(i.args[2]) {
+                fix.push((bi, ii));
+            }
+        }
+    }
+    for (bi, ii) in fix {
+        let i = &mut func.blocks[bi].insts[ii];
+        i.args[2] = i.args[1];
+    }
+    func.dce();
 }
 
 /// Export class sharing one `done` (positions, parameters, pixel outputs, primitives).

@@ -40,7 +40,7 @@ fn schema_version_and_public_traits() {
     traits::<Dpp8Modifiers>();
     traits::<Opcode>();
     traits::<Modifiers>();
-    assert_eq!(SCHEMA_VERSION, 1);
+    assert_eq!(SCHEMA_VERSION, 2);
     assert_eq!(Opcode::Exp.mnemonic(), "exp");
     for raw in 0..64u8 {
         if let Some(t) = ExpTarget::from_raw(raw) {

@@ -175,7 +175,8 @@ impl<'a> Lowerer<'a> {
     fn read_reg(&mut self, r: Reg) -> Result<Value, LiftError> {
         Ok(match r {
             Reg::Sgpr(n) => {
-                if self.pc_sym.contains_key(&n) {
+                // A code-address low dword is only a code-constant base; the high dword reads as `CodeHi`.
+                if matches!(self.pc_sym.get(&n), Some(ext::PcSym::Lo(_))) {
                     return Err(self.err("s_getpc_b64 value used outside a code-constant load"));
                 }
                 let v = self.regs.sgpr(self.func, n);
@@ -978,6 +979,22 @@ impl<'a> Lowerer<'a> {
                     let r = self.op(if m == "v_cvt_f32_u32" { IrOp::ConvUToF } else { IrOp::ConvSToF }, &[a], Ty::F32);
                     self.fresult(inst, r)
                 }
+                "v_cubeid_f32" | "v_cubesc_f32" | "v_cubetc_f32" | "v_cubema_f32" => {
+                    let (x, y, z) = (self.fsrc(inst, 0)?, self.fsrc(inst, 1)?, self.fsrc(inst, 2)?);
+                    let r = self.cube_op(m, x, y, z);
+                    self.fresult(inst, r)
+                }
+                // Byte `n` of the source as an exact float in [0, 255] [A RDNA2 ISA VOP1].
+                "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => {
+                    let a = self.isrc(inst, 0)?;
+                    let n = u32::from(m.as_bytes()[m.len() - 1] - b'0');
+                    let sh = self.c32(8 * n);
+                    let x = self.bin(IrOp::LShr, a, sh);
+                    let ff = self.c32(0xFF);
+                    let x = self.bin(IrOp::And, x, ff);
+                    let r = self.op(IrOp::ConvUToF, &[x], Ty::F32);
+                    self.fresult(inst, r)
+                }
                 "v_cvt_u32_f32" | "v_cvt_i32_f32" => {
                     let a = self.fsrc(inst, 0)?;
                     let (lo, hi, op) = if m == "v_cvt_u32_f32" {
@@ -1124,6 +1141,15 @@ impl<'a> Lowerer<'a> {
                 let x = self.op(op.clone(), &[a, z, w], Ty::U32);
                 let y = self.op(op, &[b, z, w], Ty::U32);
                 self.bin(IrOp::IMul, x, y)
+            }
+            // `D = S0[23:0] * S1[23:0] + S2` (low 32 bits) [A RDNA2 ISA VOP3]; the NGG preamble's lane index.
+            "v_mad_u32_u24" | "v_mad_i32_i24" => {
+                let (z, w) = (self.c32(0), self.c32(24));
+                let op = if m == "v_mad_u32_u24" { IrOp::BitExtractU } else { IrOp::BitExtractS };
+                let x = self.op(op.clone(), &[a, z, w], Ty::U32);
+                let y = self.op(op, &[b, z, w], Ty::U32);
+                let p = self.bin(IrOp::IMul, x, y);
+                self.bin(IrOp::IAdd, p, c)
             }
             "v_mul_lo_u32" => self.bin(IrOp::IMul, a, b),
             "v_mul_hi_u32" => self.bin(IrOp::UMulHi, a, b),

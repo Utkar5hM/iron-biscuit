@@ -468,6 +468,224 @@ fn check_wqm(sc: &mut Sc<'_>, succs: &[Vec<usize>]) -> Result<(), LiftError> {
     Ok(())
 }
 
+/// True when every side effect of `blocks` is invisible on lanes outside `e`: predicated by a lane bit implying `e`
+/// (an export with a valid mask included), or a null export. An unpredicated side effect, or an export without a
+/// valid mask (it writes for every launched lane), fails.
+fn quiet_outside(sc: &Sc<'_>, blocks: &[bool], e: Node) -> bool {
+    sc.func.blocks.iter().enumerate().filter(|(b, _)| blocks[*b]).flat_map(|(_, x)| &x.insts).all(|i| {
+        if !i.op.has_side_effects() {
+            return true;
+        }
+        let masked = i.op.is_predicated()
+            && i.args.last().is_some_and(|p| sc.implies_bool(*p, e, &mut Proof::default()));
+        match i.op {
+            IrOp::Export(x) if x.target == ExpTarget::Null => true,
+            IrOp::Export(x) => x.vm && masked,
+            _ => masked,
+        }
+    })
+}
+
+/// Dead-wave exits (the AMD pixel-shader early-out after kills): a uniform `any(E)` / `none(E)` branch whose `none`
+/// side `D` never rejoins and does nothing when no lane has `E` (every side effect of `D` needs `E`: `exec = 0;
+/// exp mrt0 off .. done vm; s_endpgm`). Taking the other side `M` on every lane is then exact when every side effect
+/// reachable from `M` also needs `E`: with some lane in `E` the guest wave takes `M` too, and with none, `M` does as
+/// little as `D` did. Returns `(branch block, any)`: the branch condition becomes the constant `any` (always `M`).
+fn dead_wave_exits(sc: &mut Sc<'_>, succs: &[Vec<usize>], taken: &[(usize, Value, bool)]) -> Vec<(usize, bool)> {
+    let func = sc.func;
+    let reach = |from: usize| {
+        let mut seen = vec![false; func.blocks.len()];
+        let mut work = vec![from];
+        while let Some(b) = work.pop() {
+            if !std::mem::replace(&mut seen[b], true) {
+                work.extend(&succs[b]);
+            }
+        }
+        seen
+    };
+    let mut out = Vec::new();
+    for (a, blk) in func.blocks.iter().enumerate() {
+        let Terminator::CondBranch { cond, t, f } = blk.term else { continue };
+        if taken.iter().any(|c| c.0 == a) {
+            continue;
+        }
+        let Some((e, any)) = mask_test(sc, cond) else { continue };
+        let (enter, dead) = if any { (t.index(), f.index()) } else { (f.index(), t.index()) };
+        if enter == dead || !sc.analyze(Node::V(e)) {
+            continue;
+        }
+        let (rd, re) = (reach(dead), reach(enter));
+        if rd[a] || rd[enter] || re[a] || re[dead] {
+            continue;
+        }
+        let en = Node::V(e);
+        if quiet_outside(sc, &rd, en) && quiet_outside(sc, &re, en) {
+            out.push((a, any));
+        }
+    }
+    out
+}
+
+/// The lane Bools whose conjunction is `p` (a `LogicalAnd` tree).
+fn conjuncts(sc: &Sc<'_>, p: Value, out: &mut Vec<Value>) {
+    match sc.def(p) {
+        Some(d) if d.op == IrOp::LogicalAnd && out.len() < 16 => {
+            conjuncts(sc, d.args[0], out);
+            conjuncts(sc, d.args[1], out);
+        }
+        _ => out.push(p),
+    }
+}
+
+/// Proven waterfall loops: `(branch block, constant condition)` and `(Readfirstlane result, x)` pairs.
+type Waterfalls = (Vec<(usize, bool)>, Vec<(Value, Value)>);
+
+/// Waterfall loops (the AMD non-uniform descriptor idiom: `v_readfirstlane s, x; v_cmpx_eq s, x; <body>;
+/// s_andn2_wrexec P, P; s_cbranch_execnz`). The guest wave runs the body once per distinct `x` with EXEC `Q` = the
+/// remaining lanes holding the first one's `x`, then drops `Q` from the remaining set `P`. One guest lane per
+/// invocation (where `Readfirstlane(x)` is the lane's own `x`), the first trip has `bit(Q) = bit(M)` (the remaining
+/// mask, `rfl(x) == x` being true) and leaves `bit(P) && !bit(Q) = false`, so the loop runs once. That single trip
+/// equals the lane's own guest iteration when, over the loop blocks `L` (header `H`, one exit edge from block `a`):
+/// - `canon(E) = And(P, Not(Q))` with `P` a header phi whose entry value implies the entry value of every
+///   `LaneActive(M)` conjunct of `Q`, and every other conjunct is `Readfirstlane(x) == x`;
+/// - every `Readfirstlane` in `L` reads one of those `x`, and no op in `L` is quad-dependent (an implicit-derivative
+///   sample would read neighbour registers an earlier trip already overwrote);
+/// - every side effect in `L` is predicated by a mask implying `Q`;
+/// - every non-mask header phi keeps its value on lanes outside `Q` (a lane's registers change only on its own trip,
+///   so a remaining lane still holds its entry values), and values leaving `L` are those back-edge values or masks.
+///
+/// Returns `(branch block, constant)` per loop (the branch always leaves it) and the `Readfirstlane(x)` results to
+/// replace with `x`.
+fn waterfall_exits(
+    sc: &mut Sc<'_>,
+    succs: &[Vec<usize>],
+    preds: &[Vec<usize>],
+    taken: &[(usize, Value, bool)],
+) -> Waterfalls {
+    let func = sc.func;
+    let (mut out, mut own) = (Vec::new(), Vec::new());
+    for (a, blk) in func.blocks.iter().enumerate() {
+        let Terminator::CondBranch { cond, t, f } = blk.term else { continue };
+        if taken.iter().any(|c| c.0 == a) {
+            continue;
+        }
+        let Some((e, any)) = mask_test(sc, cond) else { continue };
+        let (cont, exit) = if any { (t.index(), f.index()) } else { (f.index(), t.index()) };
+        if cont == exit || !sc.analyze(Node::V(e)) {
+            continue;
+        }
+        let l = region(succs, cont, exit);
+        let closed = l.iter().all(|&b| succs[b].iter().all(|&s| l.contains(&s) || (s == exit && b == a)));
+        let heads: Vec<usize> = l.iter().copied().filter(|&b| preds[b].iter().any(|p| !l.contains(p))).collect();
+        let [h] = heads[..] else { continue };
+        let outside: Vec<usize> = preds[h].iter().copied().filter(|p| !l.contains(p)).collect();
+        if !l.contains(&a) || !closed || outside.len() != 1 {
+            continue;
+        }
+        if let Some(rfl) = waterfall_proof(sc, &l, h, outside[0], Node::V(e)) {
+            out.push((a, !any));
+            own.extend(rfl);
+        }
+    }
+    (out, own)
+}
+
+/// The [`waterfall_exits`] conditions for loop blocks `l` with header `h` entered from `entry`: the loop's
+/// `(Readfirstlane result, x)` pairs when they hold.
+fn waterfall_proof(
+    sc: &mut Sc<'_>,
+    l: &HashSet<usize>,
+    h: usize,
+    entry: usize,
+    e: Node,
+) -> Option<Vec<(Value, Value)>> {
+    let func = sc.func;
+    let entry_of = |sc: &Sc<'_>, n: Node| match sc.rules.get(&sc.canon(n)) {
+        Some(Some(Rule::Phi(b, ps, args))) if *b == h => ps.iter().position(|p| p.index() == entry).map(|k| args[k]),
+        _ => None,
+    };
+    let Some(Some(Rule::And(x, y))) = sc.rules.get(&sc.canon(e)).cloned() else { return None };
+    let not_q = |n: Node| match sc.rules.get(&sc.canon(n)) {
+        Some(Some(Rule::Not(q))) => Some(*q),
+        _ => None,
+    };
+    let (p, q) = match (not_q(x), not_q(y)) {
+        (None, Some(q)) => (x, q),
+        (Some(q), None) => (y, q),
+        _ => return None,
+    };
+    let p0 = entry_of(sc, p)?;
+    let Some(Some(Rule::Lane(qb))) = sc.rules.get(&sc.canon(q)).cloned() else { return None };
+    let mut terms = Vec::new();
+    conjuncts(sc, qb, &mut terms);
+    let mut xs = Vec::new();
+    for t in terms {
+        let d = sc.def(t)?;
+        match d.op {
+            IrOp::LaneActive => {
+                let m0 = entry_of(sc, Node::V(d.args[0]))?;
+                if !sc.implies(p0, m0, &mut Proof::default()) {
+                    return None;
+                }
+            }
+            IrOp::ICmp(IntCmp::Eq) => {
+                let rfl = |v: Value| sc.def(v).filter(|r| r.op == IrOp::Readfirstlane).map(|r| r.args[0]);
+                let (u, v) = (d.args[0], d.args[1]);
+                match (rfl(u), rfl(v)) {
+                    (Some(s), _) if s == v => xs.push(v),
+                    (_, Some(s)) if s == u => xs.push(u),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+    let insts = || l.iter().flat_map(|&b| &func.blocks[b].insts);
+    let body_ok = insts().all(|i| {
+        if i.op.needs_quad_uniform() || matches!(i.op, IrOp::QuadFetch(_)) {
+            return false;
+        }
+        if i.op == IrOp::Readfirstlane && !xs.contains(&i.args[0]) {
+            return false;
+        }
+        if i.op.is_predicated() {
+            return i.args.last().is_some_and(|p| sc.implies_bool(*p, q, &mut Proof::default()));
+        }
+        !i.op.has_side_effects()
+    });
+    if !body_ok {
+        return None;
+    }
+    let mut carried = HashSet::new();
+    for i in func.blocks[h].insts.iter().take_while(|i| matches!(i.op, IrOp::Phi(_))) {
+        let (IrOp::Phi(ps), Some(r)) = (&i.op, i.result) else { return None };
+        if sc.wide(r) && sc.analyze(Node::V(r)) {
+            continue;
+        }
+        for (pb, &v) in ps.iter().zip(&i.args) {
+            if l.contains(&pb.index()) {
+                if !sc.keeps(v, r, q, l, &mut HashSet::new()) {
+                    return None;
+                }
+                carried.insert(v);
+            }
+        }
+    }
+    let defined: HashSet<Value> = insts().filter_map(|i| i.result).collect();
+    let leaks = func.blocks.iter().enumerate().filter(|(b, _)| !l.contains(b)).any(|(_, b)| {
+        let cond = match b.term {
+            Terminator::CondBranch { cond, .. } => Some(cond),
+            Terminator::Switch { sel, .. } => Some(sel),
+            _ => None,
+        };
+        b.insts.iter().flat_map(|i| &i.args).chain(cond.iter()).any(|v| {
+            defined.contains(v) && !carried.contains(v) && !(sc.wide(*v) && sc.analyze(Node::V(*v)))
+        })
+    });
+    let rfl = insts().filter(|i| i.op == IrOp::Readfirstlane).filter_map(|i| Some((i.result?, i.args[0])));
+    (!leaks).then(|| rfl.collect())
+}
+
 /// Applies Pattern 0 to `func` (a graphics stage lifted one guest lane per invocation).
 pub fn scalarize(func: &mut Function, cfg: &LiftConfig) -> Result<(), LiftError> {
     let succs = func.succs();
@@ -561,7 +779,15 @@ pub fn scalarize(func: &mut Function, cfg: &LiftConfig) -> Result<(), LiftError>
             conds.push((a, e, any));
         }
     }
+    let mut fixed = dead_wave_exits(&mut sc, &succs, &conds);
+    let (loops, own) = waterfall_exits(&mut sc, &succs, &preds, &conds);
+    fixed.extend(loops);
+    alias.extend(own);
     let mut new_conds = Vec::new();
+    for (a, any) in fixed {
+        let k = sc.konst(any);
+        new_conds.push((a, k));
+    }
     for (a, e, any) in conds {
         let bit = sc.bit(Node::V(e));
         let c = if any {

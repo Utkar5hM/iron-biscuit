@@ -294,7 +294,7 @@ impl Lowerer<'_> {
         let sym = match m {
             "s_getpc_b64" => {
                 self.pc_sym.insert(d, PcSym::Lo(i64::from(inst.offset + 4 * u32::from(inst.dwords))));
-                self.pc_sym.insert(d.wrapping_add(1), PcSym::Hi);
+                self.code_hi(d.wrapping_add(1));
                 return Some(Ok(()));
             }
             "s_mov_b32" => self.sym(s0?)?,
@@ -312,8 +312,23 @@ impl Lowerer<'_> {
             let u = self.op(IrOp::Undef, &[], Ty::Bool);
             self.set_scc(u);
         }
-        self.pc_sym.insert(d, sym);
+        match sym {
+            PcSym::Hi => self.code_hi(d),
+            lo => {
+                self.pc_sym.insert(d, lo);
+            }
+        }
         Some(Ok(()))
+    }
+
+    /// SGPR `n` holds the high dword of the code address: tracked symbolically for code-constant loads, and stored as
+    /// [`Builtin::CodeHi`] so a later read (another block, or the high half of a PAL 32-bit table pointer, see
+    /// [`crate::passes::fold_pairs`]) sees it; any other use is refused at emission.
+    fn code_hi(&mut self, n: u8) {
+        self.pc_sym.insert(n, PcSym::Hi);
+        let v = self.op(IrOp::Builtin(Builtin::CodeHi), &[], Ty::U32);
+        let var = self.regs.sgpr(self.func, n);
+        self.store(var, v);
     }
 
     /// Code byte offset addressed by an SGPR pair holding a symbolic PC (`None` if it is not one).

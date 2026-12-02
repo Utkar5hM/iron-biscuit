@@ -311,7 +311,7 @@ fn render(inst: &Inst, wave: MaskWidth) -> (String, Vec<String>, String) {
         }
         (Encoding::Sopp, Modifiers::Simm16(s)) => {
             if let Opcode::Sopp(op) = inst.op {
-                if op.sig().imm {
+                if op.sig().imm || (op == SoppOp::SEndpgm && *s != 0) {
                     ops.push(match op {
                         SoppOp::SWaitcnt => waitcnt(*s),
                         SoppOp::SWaitcntDepctr | SoppOp::SSendmsg | SoppOp::SSendmsghalt | SoppOp::SClause => {

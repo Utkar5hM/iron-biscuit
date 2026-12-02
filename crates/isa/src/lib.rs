@@ -52,7 +52,7 @@ pub use operand::{
 
 /// Version of the decoder's observable output: bumped by any change to an [`Inst`] produced from the same words or to its
 /// printed text (spec 15 §2). Caches keyed on decoded or printed programs include it.
-pub const SCHEMA_VERSION: u16 = 1;
+pub const SCHEMA_VERSION: u16 = 2;
 
 /// A target-specific instruction decoder.
 pub trait Decoder {

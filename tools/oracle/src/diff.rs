@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// The RTX 5070 of the development machine.
-const RTX: &str = "cab05e3803d3f2ee3d8ecb0d8d8a3adf";
+pub(crate) const RTX: &str = "cab05e3803d3f2ee3d8ecb0d8d8a3adf";
 /// Push words of the corpus block (user-data entries `1..=8` hold push dwords `0..8` [M]).
 const PUSH_WORDS: u32 = 8;
 
@@ -77,7 +77,7 @@ pub struct Target {
     run: Option<RunOut>,
 }
 
-fn host_caps(c: &Caps) -> HostFloatCaps {
+pub(crate) fn host_caps(c: &Caps) -> HostFloatCaps {
     HostFloatCaps {
         denorm_preserve_f32: c.denorm_preserve,
         denorm_flush_to_zero_f32: c.denorm_ftz,
@@ -276,7 +276,7 @@ enum Outcome {
 /// `oracle diff`.
 pub fn diff(args: &[String]) -> Res<bool> {
     if args.iter().any(|a| a == "--validate") && std::env::var_os("BISCUIT_ORACLE_VALIDATING").is_none() {
-        return validated(args);
+        return validated(args, 2);
     }
     let waves: Vec<u32> = match opt(args, "--wave").unwrap_or("both") {
         "32" => vec![32],
@@ -359,8 +359,9 @@ pub fn diff(args: &[String]) -> Res<bool> {
     Ok(failed == 0)
 }
 
-/// Reruns the command under the Khronos validation layer with synchronization validation and counts its reports.
-fn validated(args: &[String]) -> Res<bool> {
+/// Reruns the command under the Khronos validation layer with synchronization validation and counts its reports;
+/// `instances` is the number of Vulkan instances the command creates (one per device it opens).
+pub(crate) fn validated(args: &[String], instances: usize) -> Res<bool> {
     let exe = std::env::current_exe()?;
     let out = std::process::Command::new(exe)
         .args(args)
@@ -393,5 +394,5 @@ fn validated(args: &[String]) -> Res<bool> {
         println!("{line}");
     }
     println!("validation: layer instances={loaded} VUID={vuid} SYNC-HAZARD={hazard} other={other}");
-    Ok(out.status.success() && loaded >= 2 && vuid == 0 && hazard == 0 && other == 0)
+    Ok(out.status.success() && loaded >= instances && vuid == 0 && hazard == 0 && other == 0)
 }

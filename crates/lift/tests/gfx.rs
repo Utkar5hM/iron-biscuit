@@ -461,6 +461,56 @@ fn pixel_kill_and_wqm() -> R {
     Ok(())
 }
 
+/// AMD driver pixel idioms met by `oracle gfx-diff` on the iGPU:
+/// - the kill early-out (`s_cbranch_scc1` past `exec = 0; exp mrt0 off done vm; s_endpgm 1`) takes the live side on
+///   every lane, and the live side may overwrite a barycentric register under its `s_wqm` EXEC;
+/// - a waterfall loop (`v_readfirstlane` / `v_cmpx_eq` / `s_andn2_wrexec` / `s_cbranch_execnz`) runs once per lane
+///   with the lane's own value; one that reads another value's first lane is refused.
+#[test]
+fn pixel_driver_idioms() -> R {
+    let c = pixel();
+    let mut a = Asm::default();
+    a.sop1(Sop1Op::SMovB32, 20, EXEC)
+        .vop1(Vop1Op::VCvtU32F32, 5, v(4))
+        .vop2(Vop2Op::VAndB32, 5, ic(1), 5)
+        .vopc(VopcOp::VCmpEqU32, ic(0), 5)
+        .sop2(Sop2Op::SAndn2B32, 20, 20, VCC)
+        .br(SoppOp::SCbranchScc1, "live")
+        .sop1(Sop1Op::SMovB32, EXEC, ic(0))
+        .exp(MRT0, 0, [0; 4], DONE | VM)
+        // `s_endpgm 1`.
+        .lit(0xBF81_0001)
+        .label("live")
+        .sop1(Sop1Op::SWqmB32, 22, 20)
+        .sop2(Sop2Op::SAndB32, EXEC, EXEC, 22);
+    let early = interp(&mut a, 0, 0, 0, 0).sop1(Sop1Op::SMovB32, EXEC, 20).exp(MRT0, 0xF, [0; 4], DONE | VM).done()?;
+    let o = lift("ps_kill_early_out", &early, &c)?;
+    assert_eq!(count(&o.spirv, OP_BALLOT), 0);
+
+    let waterfall = |first: u32| {
+        Asm::default()
+            .vop1(Vop1Op::VCvtU32F32, 5, v(4))
+            .vop2(Vop2Op::VAndB32, 5, ic(3), 5)
+            .sop1(Sop1Op::SMovB32, 20, EXEC)
+            .sop1(Sop1Op::SMovB32, 21, EXEC)
+            .label("loop")
+            .vop1(Vop1Op::VReadfirstlaneB32, 8, v(5))
+            .vopc(VopcOp::VCmpxEqU32, 8, 5)
+            .vop1(Vop1Op::VReadfirstlaneB32, 9, first)
+            .vop1(Vop1Op::VMovB32, 6, 9)
+            .sop1(Sop1Op::SAndn2WrexecB32, 21, 21)
+            .br(SoppOp::SCbranchExecnz, "loop")
+            .sop1(Sop1Op::SMovB32, EXEC, 20)
+            .vop1(Vop1Op::VCvtF32U32, 6, v(6))
+            .exp(MRT0, 0xF, [6; 4], DONE | VM)
+            .done()
+    };
+    let o = lift("ps_waterfall", &waterfall(v(5))?, &c)?;
+    assert_eq!(count(&o.spirv, OP_BALLOT), 0);
+    wave_refused(&waterfall(v(4))?, &c, "waterfall reading another value's first lane");
+    Ok(())
+}
+
 /// Tessellation control: `v0` = invocation id, `s4` a push dword, 64 bytes of patch LDS.
 fn hull() -> LiftConfig {
     LiftConfig {

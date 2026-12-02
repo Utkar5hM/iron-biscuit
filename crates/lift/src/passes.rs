@@ -6,7 +6,7 @@ use crate::config::{
     BankBinding, BdaRange, BufferBinding, ConstantPath, DescSource, DescTable, ImageBinding, ImageDim, ImageKind,
     LiftConfig, LiftError, PushField, SamplerBinding, WINDOW_RECORD_BYTES,
 };
-use crate::ir::{Function, ImgRes, Inst, IntCmp, IrOp, Res, Ty, Value};
+use crate::ir::{Builtin, Function, ImgRes, Inst, IntCmp, IrOp, Res, Ty, Value};
 use crate::ssa;
 use std::collections::HashMap;
 
@@ -52,6 +52,14 @@ pub fn fold_pairs(func: &mut Function) {
                 IrOp::MakeU64 => {
                     if let (Some(lo), Some(hi)) = (def(inst.args[0]), def(inst.args[1])) {
                         if lo.op == IrOp::U64Lo && hi.op == IrOp::U64Hi && lo.args == hi.args {
+                            alias.insert(r, lo.args[0]);
+                        }
+                        // A PAL 32-bit table pointer: the low dword of a declared bank address with the code
+                        // address's high dword (`s_getpc_b64`; the caller declares that bank as that table) [B LLVM
+                        // `AMDGPUUsage` PAL user data; M].
+                        let bank = lo.op == IrOp::U64Lo
+                            && matches!(def(lo.args[0]).map(|b| &b.op), Some(IrOp::BankAddress(_)));
+                        if bank && hi.op == IrOp::Builtin(Builtin::CodeHi) {
                             alias.insert(r, lo.args[0]);
                         }
                     }
@@ -213,7 +221,9 @@ fn trace_desc(func: &Function, defs: &[Option<(usize, usize)>], v: Value) -> Opt
         }
         IrOp::ScalarLoad => {
             let (bank, k) = scalar_base(func, defs, d.args[0])?;
-            let offset = u32::try_from(k.checked_add(func.const_of(defs, d.args[1])?)?).ok()?;
+            // The SMEM byte offset is `imm + 4 i` per dword; a fully constant chain is a static slot.
+            let (None, off) = split_const(func, defs, d.args[1]) else { return None };
+            let offset = u32::try_from(k.checked_add(off)?).ok()?;
             Some(DescSource::Bank { bank, offset })
         }
         IrOp::PushLoad(offset) => Some(DescSource::Push { offset }),
@@ -924,6 +934,8 @@ pub fn discover(func: &mut Function, cfg: &LiftConfig) -> Result<Resources, Lift
     for (bi, ii, rw) in plan.into_iter().rev() {
         apply(func, bi, ii, rw);
     }
+    func.dce();
+    prune_banks(func, &mut st.res);
     st.res.push.sort();
     st.res.banks.sort_by_key(|b| b.bank);
     let mut next = st.res.banks.iter().filter_map(|b| b.binding).max().map_or(0, |m| m + 1);
@@ -939,8 +951,22 @@ pub fn discover(func: &mut Function, cfg: &LiftConfig) -> Result<Resources, Lift
         b.binding = next;
         next += 1;
     }
-    func.dce();
     Ok(st.res)
+}
+
+/// Drops the banks whose every use was resolved away (a descriptor table read only to fetch T#/S#/V# words that
+/// became binding slots), with the push field that carried their address unless guest code still reads it.
+fn prune_banks(func: &Function, res: &mut Resources) {
+    let insts = || func.blocks.iter().flat_map(|b| &b.insts);
+    let used = |bank: u32| insts().any(|i| matches!(i.op, IrOp::UboLoad(b) | IrOp::BankAddress(b) if b == bank));
+    let read = |o: u32| insts().any(|i| i.op == IrOp::PushLoad(o));
+    let (keep, dead): (Vec<_>, Vec<_>) = res.banks.drain(..).partition(|b| used(b.bank));
+    res.banks = keep;
+    for o in dead.iter().filter_map(|b| b.push_offset) {
+        if !read(o) {
+            res.push.retain(|f| f.offset != o);
+        }
+    }
 }
 
 #[cfg(test)]

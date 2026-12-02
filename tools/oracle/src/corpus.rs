@@ -107,10 +107,15 @@ pub(crate) fn words(bytes: &[u8]) -> Vec<u32> {
 
 /// Compiles GLSL to SPIR-V 1.6 in `dir` (adding `OpCapability <capability>` when non-empty) and runs `spirv-val` over it.
 pub(crate) fn compile(dir: &Path, name: &str, glsl: &str, capability: &str) -> Res<Vec<u32>> {
-    let (src, spv) = (dir.join(format!("{name}.comp")), dir.join(format!("{name}.spv")));
+    compile_stage(dir, name, glsl, capability, "comp")
+}
+
+/// [`compile`] for any `glslangValidator -S` stage (`comp`, `vert`, `frag`).
+pub(crate) fn compile_stage(dir: &Path, name: &str, glsl: &str, capability: &str, stage: &str) -> Res<Vec<u32>> {
+    let (src, spv) = (dir.join(format!("{name}.{stage}")), dir.join(format!("{name}.{stage}.spv")));
     std::fs::write(&src, glsl)?;
     let (src, spv) = (src.to_string_lossy().into_owned(), spv.to_string_lossy().into_owned());
-    let (ok, log) = capture(&tool("GLSLANG_VALIDATOR", "glslangValidator"), &["-V", "--target-env", "vulkan1.3", "-S", "comp", "-o", &spv, &src])?;
+    let (ok, log) = capture(&tool("GLSLANG_VALIDATOR", "glslangValidator"), &["-V", "--target-env", "vulkan1.3", "-S", stage, "-o", &spv, &src])?;
     if !ok {
         return Err(format!("glslangValidator failed for {name}:\n{log}").into());
     }

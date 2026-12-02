@@ -37,6 +37,24 @@ pub struct Caps {
     pub max_push: u32,
     /// `VK_AMD_shader_info` enabled.
     pub amd_info: bool,
+    /// Graphics features enabled for `gfx-diff` (spec 15 §3 `TargetCaps`).
+    pub gfx: GfxCaps,
+}
+
+/// Graphics features of the device, enabled when supported (the lifter's `TargetCaps` mirror these).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GfxCaps {
+    /// The queue family supports graphics, `dynamicRendering`, `synchronization2` and
+    /// `shaderDemoteToHelperInvocation` are on.
+    pub graphics: bool,
+    /// `shaderFloat16`.
+    pub float16: bool,
+    /// `shaderSignedZeroInfNanPreserveFloat16`, `shaderDenormPreserveFloat16` and independent 16-bit denormals.
+    pub float16_controls: bool,
+    /// Sampled and storage image array dynamic and non-uniform indexing.
+    pub nonuniform: bool,
+    /// `imageCubeArray`.
+    pub cube_array: bool,
 }
 
 /// An open device with one compute queue.
@@ -54,6 +72,28 @@ pub struct Ctx {
     pub name: String,
     /// Capabilities.
     pub caps: Caps,
+}
+
+impl Ctx {
+    /// The logical device.
+    pub(crate) fn dev(&self) -> &ash::Device {
+        &self.device
+    }
+
+    /// The queue and its family.
+    pub(crate) fn queue(&self) -> (vk::Queue, u32) {
+        (self.queue, self.family)
+    }
+
+    /// Memory properties.
+    pub(crate) fn mem_props(&self) -> &vk::PhysicalDeviceMemoryProperties {
+        &self.mem
+    }
+
+    /// `VK_AMD_shader_info` functions, when enabled.
+    pub(crate) fn amd_info(&self) -> Option<&amd::shader_info::Device> {
+        self.amd.as_ref()
+    }
 }
 
 /// One push-constant item, resolved to 32-bit words when the buffers exist.
@@ -175,7 +215,13 @@ fn build(inst: &ash::Instance, uuid: [u8; vk::UUID_SIZE]) -> Res<Parts> {
     let (ucf_ext, fma_ext) = (has(ash::khr::shader_subgroup_uniform_control_flow::NAME), has(ext::SHADER_FMA));
     // SAFETY: as above.
     let families = unsafe { inst.get_physical_device_queue_family_properties(pd) };
-    let family = families.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE)).ok_or("no compute queue family")? as u32;
+    let gc = vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE;
+    let family = families
+        .iter()
+        .position(|q| q.queue_flags.contains(gc))
+        .or_else(|| families.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE)))
+        .ok_or("no compute queue family")? as u32;
+    let graphics_family = families.get(family as usize).is_some_and(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS));
     let ts_bits = families.get(family as usize).map_or(0, |q| q.timestamp_valid_bits);
     let (mut h12, mut h13) = (vk::PhysicalDeviceVulkan12Features::default(), vk::PhysicalDeviceVulkan13Features::default());
     let (mut h_ucf, mut h_fma) = (vk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR::default(), ext::ShaderFmaFeatures::default());
@@ -189,6 +235,14 @@ fn build(inst: &ash::Instance, uuid: [u8; vk::UUID_SIZE]) -> Res<Parts> {
     // SAFETY: as above.
     unsafe { inst.get_physical_device_features2(pd, &mut f2) };
     let int64 = f2.features.shader_int64 != 0;
+    let core = f2.features;
+    let graphics = graphics_family && h13.dynamic_rendering != 0 && h13.synchronization2 != 0 && h13.shader_demote_to_helper_invocation != 0;
+    let float16 = h12.shader_float16 != 0;
+    let nonuniform = core.shader_sampled_image_array_dynamic_indexing != 0
+        && core.shader_storage_image_array_dynamic_indexing != 0
+        && h12.shader_sampled_image_array_non_uniform_indexing != 0
+        && h12.shader_storage_image_array_non_uniform_indexing != 0;
+    let cube_array = core.image_cube_array != 0;
     let (ucf, fma_f32) = (ucf_ext && h_ucf.shader_subgroup_uniform_control_flow != 0, fma_ext && h_fma.shader_fma_float32 != 0);
     let bda = h12.buffer_device_address != 0;
     let mm = h12.vulkan_memory_model != 0;
@@ -199,9 +253,24 @@ fn build(inst: &ash::Instance, uuid: [u8; vk::UUID_SIZE]) -> Res<Parts> {
         .buffer_device_address(bda)
         .vulkan_memory_model(mm)
         .vulkan_memory_model_device_scope(mm_dev)
-        .subgroup_broadcast_dynamic_id(broadcast_dyn);
-    let mut f13 = vk::PhysicalDeviceVulkan13Features::default().subgroup_size_control(size_control).compute_full_subgroups(full_subgroups);
-    let mut feats = vk::PhysicalDeviceFeatures2::default().features(vk::PhysicalDeviceFeatures::default().shader_int64(int64)).push_next(&mut f12).push_next(&mut f13);
+        .subgroup_broadcast_dynamic_id(broadcast_dyn)
+        .shader_float16(float16)
+        .shader_sampled_image_array_non_uniform_indexing(nonuniform)
+        .shader_storage_image_array_non_uniform_indexing(nonuniform);
+    let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
+        .subgroup_size_control(size_control)
+        .compute_full_subgroups(full_subgroups)
+        .dynamic_rendering(graphics)
+        .synchronization2(graphics)
+        .shader_demote_to_helper_invocation(graphics);
+    let f10 = vk::PhysicalDeviceFeatures::default()
+        .shader_int64(int64)
+        // Native goldens (the fp16 corpus PS uses 16-bit integers); lifted modules never declare `Int16`.
+        .shader_int16(core.shader_int16 != 0)
+        .image_cube_array(cube_array)
+        .shader_sampled_image_array_dynamic_indexing(nonuniform)
+        .shader_storage_image_array_dynamic_indexing(nonuniform);
+    let mut feats = vk::PhysicalDeviceFeatures2::default().features(f10).push_next(&mut f12).push_next(&mut f13);
     let mut on_ucf = vk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR::default().shader_subgroup_uniform_control_flow(true);
     let mut on_fma = ext::ShaderFmaFeatures { shader_fma_float32: vk::TRUE, ..Default::default() };
     let mut enabled = Vec::new();
@@ -240,6 +309,15 @@ fn build(inst: &ash::Instance, uuid: [u8; vk::UUID_SIZE]) -> Res<Parts> {
         fma_f32,
         max_push: props.limits.max_push_constants_size,
         amd_info,
+        gfx: GfxCaps {
+            graphics,
+            float16,
+            float16_controls: p12.shader_signed_zero_inf_nan_preserve_float16 != 0
+                && p12.shader_denorm_preserve_float16 != 0
+                && p12.denorm_behavior_independence != vk::ShaderFloatControlsIndependence::NONE,
+            nonuniform,
+            cube_array,
+        },
     };
     let amd = amd_info.then(|| amd::shader_info::Device::new(inst, &device));
     Ok(Parts { device, queue, family, mem, ts_period: props.limits.timestamp_period, ts_bits, amd, name, caps })

@@ -61,6 +61,9 @@ fn sop1_sop2_sopc_sopk() {
     assert_eq!(text(&W32, &[sop1(Sop1Op::SMovB32, 0, 255), 0x1234_5678]), "s_mov_b32 s0, 0x12345678");
     assert_eq!(dec(&W32, &[sop1(Sop1Op::SMovB32, 0, 255), 7]).map(|i| i.dwords), Ok(2));
     assert_eq!(text(&W32, &[sop1(Sop1Op::SMovB32, 0, 255)]), "ERR 0x0: truncated, needs 2 dwords");
+    // An unused source field may hold inline 0 (128): the driver encodes `s_getpc_b64` so [M].
+    assert_eq!(text(&W32, &[sop1(Sop1Op::SGetpcB64, 6, 128)]), "s_getpc_b64 s[6:7]");
+    assert!(matches!(dec(&W32, &[sop1(Sop1Op::SGetpcB64, 6, 129)]), Err(DecodeError::ReservedField { .. })));
     // Inline constants.
     assert_eq!(text(&W32, &[sop1(Sop1Op::SMovB32, 0, 128 + 64)]), "s_mov_b32 s0, 64");
     assert_eq!(text(&W32, &[sop1(Sop1Op::SMovB32, 0, 192 + 16)]), "s_mov_b32 s0, -16");
@@ -118,8 +121,11 @@ fn sopp_ops() {
     assert!(dec(&W32, &[sopp(SoppOp::SCbranchScc1, 0), 0]).is_ok_and(|i| i.implicit == Implicit::READ_SCC));
     assert!(dec(&W32, &[sopp(SoppOp::SCbranchExecnz, 0), 0]).is_ok_and(|i| i.implicit == Implicit::READ_EXEC));
     assert_eq!(dec(&W32, &[sopp(SoppOp::SCodeEnd, 0)]).map(|i| i.flow), Ok(ControlFlow::Indirect));
-    // Ops without an immediate must carry zero.
-    assert!(matches!(dec(&W32, &[sopp(SoppOp::SEndpgm, 1)]), Err(DecodeError::ReservedField { .. })));
+    // `s_endpgm` takes an optional immediate (driver pixel-shader early-out `s_endpgm 1` [M; B LLVM]).
+    assert_eq!(dec(&W32, &[sopp(SoppOp::SEndpgm, 1)]).map(|i| i.flow), Ok(ControlFlow::End));
+    assert_eq!(text(&W32, &[sopp(SoppOp::SEndpgm, 1)]), "s_endpgm 1");
+    // Other ops without an immediate must carry zero.
+    assert!(matches!(dec(&W32, &[sopp(SoppOp::SBarrier, 1)]), Err(DecodeError::ReservedField { .. })));
 }
 
 #[test]
