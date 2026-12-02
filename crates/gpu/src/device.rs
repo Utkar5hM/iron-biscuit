@@ -112,12 +112,14 @@ struct Opened {
     queue_count: u32,
     image_caps: ImageCaps,
     swapchain: bool,
+    swapchain_maintenance1: bool,
 }
 
 /// The surface a presenting device must reach (spec 15 §5 qualification).
 struct PresentTarget<'a> {
     fns: &'a ash::khr::surface::Instance,
     surface: vk::SurfaceKHR,
+    surface_maint1: bool,
 }
 
 impl PresentTarget<'_> {
@@ -289,14 +291,20 @@ impl Device {
         let (entry, api) = Self::loader()?;
         // SAFETY: `entry` is loaded.
         let have = unsafe { entry.enumerate_instance_extension_properties(None)? };
+        let has_inst = |w: &CStr| have.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == w));
         let wanted = [ash::khr::surface::NAME, ash::khr::win32_surface::NAME];
-        if !wanted.iter().all(|w| have.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == *w))) {
+        if !wanted.iter().all(|w| has_inst(w)) {
             return Err(Error::NoDevice);
         }
-        let names = wanted.map(CStr::as_ptr);
+        let surface_maint1 = has_inst(ash::khr::get_surface_capabilities2::NAME) && has_inst(ash::ext::surface_maintenance1::NAME);
+        let mut names = vec![ash::khr::surface::NAME.as_ptr(), ash::khr::win32_surface::NAME.as_ptr()];
+        if surface_maint1 {
+            names.push(ash::khr::get_surface_capabilities2::NAME.as_ptr());
+            names.push(ash::ext::surface_maintenance1::NAME.as_ptr());
+        }
         let app = vk::ApplicationInfo::default().application_name(c"iron-biscuit").api_version(api);
         let info = vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&names);
-        // SAFETY: valid create info; both extensions are listed by the loader; destroyed in `Drop` or below.
+        // SAFETY: valid create info; every requested extension is listed by the loader; destroyed in `Drop` or below.
         let instance = unsafe { entry.create_instance(&info, None)? };
         let fns = ash::khr::surface::Instance::new(&entry, &instance);
         // SAFETY: caller contract on `window`; the instance enables `VK_KHR_win32_surface`.
@@ -308,7 +316,7 @@ impl Device {
                 return Err(e);
             }
         };
-        match Self::open(&instance, choice, api, Some(&PresentTarget { fns: &fns, surface })) {
+        match Self::open(&instance, choice, api, Some(&PresentTarget { fns: &fns, surface, surface_maint1 })) {
             Ok(parts) => Ok(Self::assemble(entry, instance, parts, Some((fns, surface)))),
             Err(e) => {
                 // SAFETY: no child objects survive a failed `open`; the surface goes before its instance.
@@ -361,7 +369,9 @@ impl Device {
         let has = |name: &CStr| exts.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == name));
         let import = has(ash::ext::external_memory_host::NAME);
         let budget = has(ash::ext::memory_budget::NAME);
-        let swapchain = has(ash::khr::swapchain::NAME);
+        // `VK_KHR_swapchain` requires `VK_KHR_surface` (VUID-vkCreateDevice-ppEnabledExtensionNames-01387): enable only when presenting.
+        let swapchain = present.is_some() && has(ash::khr::swapchain::NAME);
+        let sc_maint1_ext = present.is_some_and(|p| p.surface_maint1) && swapchain && has(ash::ext::swapchain_maintenance1::NAME);
         let mut enabled: Vec<*const c_char> = Vec::new();
         if import {
             enabled.push(ash::ext::external_memory_host::NAME.as_ptr());
@@ -386,6 +396,7 @@ impl Device {
         let (ucf_ext, fma_ext) = (has(ash::khr::shader_subgroup_uniform_control_flow::NAME), has(ext::SHADER_FMA));
         let (mut have_ucf, mut have_fma) = (vk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR::default(), ext::ShaderFmaFeatures::default());
         let (mut have_heap, mut have_unified) = (ext::DescriptorHeapFeatures::default(), ext::UnifiedImageLayoutsFeatures::default());
+        let mut have_sc_maint1 = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default();
         let (mut have12, mut have13) = (vk::PhysicalDeviceVulkan12Features::default(), vk::PhysicalDeviceVulkan13Features::default());
         let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut have12).push_next(&mut have13);
         if heap_ext {
@@ -400,6 +411,9 @@ impl Device {
         if fma_ext {
             f2 = f2.push_next(&mut have_fma);
         }
+        if sc_maint1_ext {
+            f2 = f2.push_next(&mut have_sc_maint1);
+        }
         // SAFETY: as above; the chained structs outlive the call.
         unsafe { inst.get_physical_device_features2(pd, &mut f2) };
         let (aliased, int64, int16) = (f2.features.sparse_residency_aliased != 0, f2.features.shader_int64 != 0, f2.features.shader_int16 != 0);
@@ -410,6 +424,7 @@ impl Device {
             clip_distance: fc.shader_clip_distance != 0,
             cull_distance: fc.shader_cull_distance != 0,
             sample_rate_shading: fc.sample_rate_shading != 0,
+            independent_blend: fc.independent_blend != 0,
             sampled_image_dynamic_indexing: fc.shader_sampled_image_array_dynamic_indexing != 0,
             storage_image_dynamic_indexing: fc.shader_storage_image_array_dynamic_indexing != 0,
             image_cube_array: fc.image_cube_array != 0,
@@ -443,6 +458,10 @@ impl Device {
         };
         let heap = heap_ext && have_heap.descriptor_heap != 0;
         let unified = unified_ext && have_unified.unified_image_layouts != 0;
+        let swapchain_maintenance1 = sc_maint1_ext && have_sc_maint1.swapchain_maintenance1 != 0;
+        if swapchain_maintenance1 {
+            enabled.push(ash::ext::swapchain_maintenance1::NAME.as_ptr());
+        }
         if push {
             enabled.push(ash::khr::push_descriptor::NAME.as_ptr());
         }
@@ -474,6 +493,7 @@ impl Device {
             .shader_clip_distance(graphics.clip_distance)
             .shader_cull_distance(graphics.cull_distance)
             .sample_rate_shading(graphics.sample_rate_shading)
+            .independent_blend(graphics.independent_blend)
             .shader_sampled_image_array_dynamic_indexing(graphics.sampled_image_dynamic_indexing)
             .shader_storage_image_array_dynamic_indexing(graphics.storage_image_dynamic_indexing);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
@@ -509,11 +529,15 @@ impl Device {
         }
         let mut on_ucf = vk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR::default().shader_subgroup_uniform_control_flow(true);
         let mut on_fma = ext::ShaderFmaFeatures { shader_fma_float32: vk::TRUE, ..Default::default() };
+        let mut on_sc_maint1 = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default().swapchain_maintenance1(true);
         if ucf {
             feats = feats.push_next(&mut on_ucf);
         }
         if fma {
             feats = feats.push_next(&mut on_fma);
+        }
+        if swapchain_maintenance1 {
+            feats = feats.push_next(&mut on_sc_maint1);
         }
         // Main family: 0 = work, 1 = binds, 2 = async stream (`image_caps::main_queue_count`). Dedicated compute and
         // transfer families (never the main family: it has graphics): queue 0 each.
@@ -545,7 +569,7 @@ impl Device {
                 };
                 // `imageCubeArray` is enabled by the image probe's decision (same feature bit).
                 let graphics = GraphicsCaps { image_cube_array: s4.image_cube_array, ..graphics };
-                Ok(Opened { physical: pd, family, device, props, caps, binding, shader, graphics, import, queue_count: count, image_caps: s4, swapchain })
+                Ok(Opened { physical: pd, family, device, props, caps, binding, shader, graphics, import, queue_count: count, image_caps: s4, swapchain, swapchain_maintenance1 })
             }
             Err(e) => {
                 // SAFETY: no child objects exist.
@@ -670,7 +694,7 @@ impl Device {
     }
 
     fn assemble(entry: ash::Entry, instance: ash::Instance, parts: Opened, surface: Option<(ash::khr::surface::Instance, vk::SurfaceKHR)>) -> Self {
-        let Opened { physical, family, device, props, caps, binding, shader, graphics, import, queue_count, image_caps, swapchain } = parts;
+        let Opened { physical, family, device, props, caps, binding, shader, graphics, import, queue_count, image_caps, swapchain, swapchain_maintenance1 } = parts;
         // SAFETY: queue 0 of `family` was requested at device creation.
         let queue = unsafe { device.get_device_queue(family, 0) };
         // SAFETY: queue 1 of `family` was requested when `queue_count` ≥ 2.
@@ -694,7 +718,12 @@ impl Device {
         // SAFETY: `device` was created from `instance`.
         let heap_fns = if binding.heap.is_some() { unsafe { ext::DescriptorHeapFns::load(&instance, &device) } } else { None };
         // A presenting device always has `VK_KHR_swapchain` (required by `PresentTarget::qualifies`).
-        let wsi = surface.as_ref().map(|(fns, surface)| Wsi { surface: *surface, surface_fns: fns.clone(), swapchain_fns: ash::khr::swapchain::Device::new(&instance, &device) });
+        let wsi = surface.as_ref().map(|(fns, surface)| Wsi {
+            surface: *surface,
+            surface_fns: fns.clone(),
+            swapchain_fns: ash::khr::swapchain::Device::new(&instance, &device),
+            swapchain_maintenance1,
+        });
         let owner = Arc::new(DeviceOwner { _entry: entry, instance: instance.clone(), device: device.clone(), surface });
         Self {
             owner,

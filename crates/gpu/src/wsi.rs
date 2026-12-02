@@ -55,6 +55,8 @@ pub struct Wsi {
     pub surface_fns: ash::khr::surface::Instance,
     /// `VK_KHR_swapchain` device functions.
     pub swapchain_fns: ash::khr::swapchain::Device,
+    /// `VK_EXT_swapchain_maintenance1` enabled: `Swapchain` tracks present completion with non-blocking present fences.
+    pub swapchain_maintenance1: bool,
 }
 
 /// The two binary semaphores of one frame submit (`Submitter::submit_frame`): wait `acquire` at `acquire_stage` (the
@@ -76,8 +78,8 @@ enum Slot {
     Free,
     /// Handed to `vkAcquireNextImageKHR` and returned in a frame; the frame's submit has not been recorded yet.
     Acquired,
-    /// Waited by the submit at this condition; free once it is retired.
-    Waited(RetireAt),
+    /// Waited by the submit at this condition; free once both presented and retired.
+    Waited { at: RetireAt, presented: bool },
 }
 
 /// Acquire-semaphore slots of one swapchain generation (`image_count + 1` of them). A slot is handed out only when it
@@ -108,7 +110,7 @@ impl AcquireSlots {
     pub fn find_free(&mut self, done: &Completed) -> Option<usize> {
         self.slots.iter_mut().position(|s| match *s {
             Slot::Free => true,
-            Slot::Waited(r) if r.is_retired(done) => {
+            Slot::Waited { at, presented: true } if at.is_retired(done) => {
                 *s = Slot::Free;
                 true
             }
@@ -128,20 +130,27 @@ impl AcquireSlots {
     pub fn submitted(&mut self, i: usize, point: Point) -> bool {
         match self.slots.get_mut(i) {
             Some(s @ Slot::Acquired) => {
-                *s = Slot::Waited(RetireAt::NOW.after(point));
+                *s = Slot::Waited { at: RetireAt::NOW.after(point), presented: false };
                 true
             }
-            Some(Slot::Waited(r)) => {
-                *r = r.after(point);
+            Some(Slot::Waited { at, .. }) => {
+                *at = at.after(point);
                 true
             }
             _ => false,
         }
     }
 
-    /// Slot `i` was acquired and its submit recorded.
+    /// Marks slot `i`'s frame as handed to `vkQueuePresentKHR`, so it may recycle once its submit also retires.
+    pub fn presented(&mut self, i: usize) {
+        if let Some(Slot::Waited { presented, .. }) = self.slots.get_mut(i) {
+            *presented = true;
+        }
+    }
+
+    /// Slot `i` was acquired and its submit recorded (and not yet presented).
     pub fn is_waited(&self, i: usize) -> bool {
-        matches!(self.slots.get(i), Some(Slot::Waited(_)))
+        matches!(self.slots.get(i), Some(Slot::Waited { presented: false, .. }))
     }
 }
 
@@ -174,11 +183,16 @@ impl<T> RetiredList<T> {
     }
 
     /// Hands every item whose condition `done` has reached to `destroy`, in parking order; returns how many.
-    pub fn collect(&mut self, done: &Completed, mut destroy: impl FnMut(T)) -> usize {
+    pub fn collect(&mut self, done: &Completed, destroy: impl FnMut(T)) -> usize {
+        self.collect_if(done, |_| true, destroy)
+    }
+
+    /// Like [`RetiredList::collect`], requiring an additional non-blocking `ready(&item)` predicate (present fences).
+    pub fn collect_if(&mut self, done: &Completed, mut ready: impl FnMut(&T) -> bool, mut destroy: impl FnMut(T)) -> usize {
         let mut n = 0;
         let mut i = 0;
         while i < self.items.len() {
-            if self.items[i].0.is_retired(done) {
+            if self.items[i].0.is_retired(done) && ready(&self.items[i].1) {
                 destroy(self.items.remove(i).1);
                 n += 1;
             } else {
@@ -219,6 +233,10 @@ mod tests {
             s.acquired(i);
             assert!(s.submitted(i, at(v)));
         }
+        assert_eq!(s.find_free(&done(9)), None, "submitted but not yet presented: must not recycle before present");
+        for i in 0..3 {
+            s.presented(i);
+        }
         assert_eq!(s.find_free(&done(0)), None, "all four waited, nothing completed: Busy");
         assert_eq!(s.find_free(&done(2)), Some(0), "point 1 completed");
         s.acquired(0);
@@ -226,6 +244,7 @@ mod tests {
         s.acquired(1);
         assert_eq!(s.find_free(&done(2)), None, "slot 0 and 1 acquired, not yet submitted");
         assert!(s.submitted(3, at(9)) && s.is_waited(3), "a second submit of one frame keeps the larger point");
+        s.presented(3);
         assert_eq!(s.find_free(&done(8)), Some(2));
         s.acquired(2);
         assert_eq!(s.find_free(&done(8)), None, "slot 3 now waits point 9");

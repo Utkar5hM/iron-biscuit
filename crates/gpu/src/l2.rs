@@ -152,13 +152,24 @@ pub fn load_l2(path: &Path, id: &DeviceIdentity) -> (Option<Vec<u8>>, L2Status) 
     }
 }
 
-/// Writes `payload` to `path` through `<name>.<pid>.<n>.tmp` and a rename; the temp file is removed on failure.
+/// Writes `payload` to `path` through `<name>.<pid>.<seq>.<n>.tmp` (exclusive create) and a rename; the temp file is
+/// removed on failure.
 pub fn store_l2(path: &Path, id: &DeviceIdentity, payload: &[u8], n: u64) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
     std::fs::create_dir_all(dir)?;
     let name = path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?.to_string_lossy();
-    let tmp = dir.join(format!("{name}.{}.{n}.tmp", std::process::id()));
-    let r = std::fs::write(&tmp, encode_l2(id, payload)).and_then(|()| std::fs::rename(&tmp, path));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{name}.{}.{seq}.{n}.tmp", std::process::id()));
+    let bytes = encode_l2(id, payload);
+    let r = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(&bytes))
+        .and_then(|()| std::fs::rename(&tmp, path));
     if r.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }

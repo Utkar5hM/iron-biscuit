@@ -548,14 +548,28 @@ fn tess_control_lds() -> R {
         assert!(has_builtin(&o.spirv, 8), "InvocationId");
         assert_eq!(o.binding.lds_bytes, 64);
     }
-    // The value read is stored again, so the read is live.
-    let read_back = |a: &mut Asm, addr: u32| {
-        a.ds(DsOp::DsReadB32, 2, addr, [0, 0], [0, 0]).ds(DsOp::DsWriteB32, 0, 1, [2, 0], [32, 0]).done()
-    };
+    // The value read is stored back to this invocation's own slot so the read is live and race-free.
     let mut own = Asm::default();
-    lift("tcs_lds_own_read", &read_back(hull_write(&mut own), 1)?, &c)?;
+    let own_code = hull_write(&mut own)
+        .ds(DsOp::DsReadB32, 2, 1, [0, 0], [0, 0])
+        .ds(DsOp::DsWriteB32, 0, 1, [2, 0], [0, 0])
+        .done()?;
+    lift("tcs_lds_own_read", &own_code, &c)?;
+    // A later may-aliasing store in the same barrier phase can race with an earlier read from another invocation.
+    let mut war = Asm::default();
+    let war_code = war
+        .vop2(Vop2Op::VLshlrevB32, 1, ic(2), 0)
+        .vop1(Vop1Op::VMovB32, 3, ic(0))
+        .ds(DsOp::DsReadB32, 2, 3, [0, 0], [0, 0])
+        .ds(DsOp::DsWriteB32, 0, 1, [2, 0], [0, 0])
+        .done()?;
+    unsupported(&war_code, &c, "read before may-aliasing write without a barrier");
     let mut other = Asm::default();
-    let cross = read_back(hull_write(&mut other).vop1(Vop1Op::VMovB32, 3, ic(0)), 3)?;
+    let cross = hull_write(&mut other)
+        .vop1(Vop1Op::VMovB32, 3, ic(0))
+        .ds(DsOp::DsReadB32, 2, 3, [0, 0], [0, 0])
+        .ds(DsOp::DsWriteB32, 0, 1, [2, 0], [32, 0])
+        .done()?;
     unsupported(&cross, &c, "cross-lane read without a barrier");
     let mut atomic = Asm::default();
     unsupported(&hull_write(&mut atomic).ds(DsOp::DsAddU32, 0, 1, [0, 0], [0, 0]).done()?, &c, "LDS atomic");

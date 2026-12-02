@@ -220,14 +220,13 @@ impl<'a> Ctx<'a> {
 
     /// Walks an operand signature: decodes each slot, collects `dst`/`src`, reads the trailing literal if any.
     /// Returns the operands and the number of literal dwords (0 or 1).
-    fn operands(&self, sig: &Sig, f: &Fields, base: usize) -> Res<(DstList, SrcList, u8)> {
-        // Fields no slot uses must be zero; an unused scalar or vector source may also hold 128, the inline constant
-        // 0 (the AMD driver encodes `s_getpc_b64` with SSRC0 = 128; LLVM gfx1030 decodes it [B]).
+    fn operands(&self, op: Opcode, sig: &Sig, f: &Fields, base: usize) -> Res<(DstList, SrcList, u8)> {
+        // Fields no slot uses must be zero; `s_getpc_b64` is emitted with SSRC0 = 128 (inline 0) by the AMD driver [B].
         for slot in [F::Sdst, F::Ssrc0, F::Ssrc1, F::Vdst, F::Vsrc1, F::Src0, F::Src1, F::Src2, F::Sdst3] {
             let used =
                 sig.opds.iter().any(|o| o.f == slot || (slot == F::Vdst && matches!(o.f, F::Vsdst | F::Cmpx)));
             let value = field_of(f, slot).unwrap_or(0);
-            let zero_src = value == 128 && matches!(slot, F::Ssrc0 | F::Ssrc1 | F::Src0 | F::Src1 | F::Src2);
+            let zero_src = value == 128 && matches!((op, slot), (Opcode::Sop1(Sop1Op::SGetpcB64), F::Ssrc0));
             if !used && !zero_src {
                 self.zero(value)?;
             }
@@ -280,7 +279,7 @@ impl<'a> Ctx<'a> {
         if !sig.imm && !matches!(op, Opcode::Sopp(SoppOp::SEndpgm)) {
             self.zero(simm16)?;
         }
-        let (dst, src, lit) = self.operands(&sig, f, usize::from(bits::base_dwords(self.enc)))?;
+        let (dst, src, lit) = self.operands(op, &sig, f, usize::from(bits::base_dwords(self.enc)))?;
         let flow = match sig.flow {
             Flow::Next => ControlFlow::Next,
             Flow::End => ControlFlow::End,
@@ -310,7 +309,7 @@ impl<'a> Ctx<'a> {
 
     /// VOP1/VOP2/VOPC in the 32-bit encoding.
     fn vop32(&self, op: Opcode, sig: Sig, f: &Fields) -> Res<Inst> {
-        let (dst, src, lit) = self.operands(&sig, f, 1)?;
+        let (dst, src, lit) = self.operands(op, &sig, f, 1)?;
         Ok(Inst {
             offset: self.offset,
             dwords: 1 + lit,
@@ -366,7 +365,7 @@ impl<'a> Ctx<'a> {
         if (u32::from(abs) | u32::from(neg)) >> nsrc != 0 {
             return Err(self.reserved());
         }
-        let (dst, src, lit) = self.operands(&sig, &f, 2)?;
+        let (dst, src, lit) = self.operands(op, &sig, &f, 2)?;
         Ok(Inst {
             offset: self.offset,
             dwords: 2 + lit,
@@ -428,7 +427,7 @@ impl<'a> Ctx<'a> {
             return Err(self.bad_operand(src0));
         }
         f.src0 = if s0 { src0 } else { 256 + src0 };
-        let (mut dst, mut src, _) = self.operands(&sig, &f, 2)?;
+        let (mut dst, mut src, _) = self.operands(op, &sig, &f, 2)?;
         let mut implicit = sig.imp;
         let uses_src1 = sig.opds.iter().any(|o| o.f == F::Vsrc1);
         if s1 {

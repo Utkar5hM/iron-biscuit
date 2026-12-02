@@ -115,19 +115,27 @@ pub struct FloatMode {
     /// FP_DENORM for 16- and 64-bit (RSRC1 `FLOAT_MODE` bits 7:6), same encoding as `denorm32`. Only 3 (no flush)
     /// can be expressed on a host (`DenormPreserve 16`); any other value marks 16-bit float code host-divergent.
     pub denorm16: u8,
+    /// FP_ROUND for 16- and 64-bit (RSRC1 `FLOAT_MODE` bits 3:2): 0 = RTE, 3 = RTZ; 1 (RTP) and 2 (RTN) are refused.
+    pub round16: u8,
 }
 
 impl FloatMode {
-    /// Builds the mode from the 8-bit RSRC1 `FLOAT_MODE` field (`denorm32` = bits 5:4, `denorm16` = bits 7:6) and
-    /// the two flags.
+    /// Builds the mode from the 8-bit RSRC1 `FLOAT_MODE` field (`round16` = bits 3:2, `denorm32` = bits 5:4,
+    /// `denorm16` = bits 7:6) and the two flags.
     pub const fn from_rsrc1(float_mode: u8, ieee: bool, dx10_clamp: bool) -> Self {
-        Self { denorm32: (float_mode >> 4) & 3, ieee, dx10_clamp, denorm16: (float_mode >> 6) & 3 }
+        Self {
+            denorm32: (float_mode >> 4) & 3,
+            ieee,
+            dx10_clamp,
+            denorm16: (float_mode >> 6) & 3,
+            round16: (float_mode >> 2) & 3,
+        }
     }
 }
 
 impl Default for FloatMode {
     fn default() -> Self {
-        Self { denorm32: 3, ieee: true, dx10_clamp: true, denorm16: 3 }
+        Self { denorm32: 3, ieee: true, dx10_clamp: true, denorm16: 3, round16: 0 }
     }
 }
 

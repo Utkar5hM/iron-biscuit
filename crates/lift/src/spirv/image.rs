@@ -25,7 +25,7 @@ pub(super) fn sampled_type(func: &Function, cfg: &LiftConfig, b: &ImageBinding, 
     }
     let int_texels = func.blocks.iter().flat_map(|bl| &bl.insts).any(|i| match &i.op {
         IrOp::ImageLoad(r) if r.image.0 == slot => i.result.is_some_and(|v| func.ty(v).elem() != Ty::F32),
-        IrOp::ImageStore(r) if r.image.0 == slot => func.ty(i.args[1]).elem() != Ty::F32,
+        IrOp::ImageStore(r) if r.image.0 == slot => func.ty(i.args[r.index_args() + 1]).elem() != Ty::F32,
         _ => false,
     });
     if int_texels { ImageSampledType::Uint } else { ImageSampledType::Float }
@@ -129,7 +129,7 @@ impl Emitter<'_> {
             None
         };
         let data_ty = match i.op {
-            IrOp::ImageStore(_) => Some(self.vty(i.args[1])),
+            IrOp::ImageStore(r) => Some(self.vty(i.args[r.index_args() + 1])),
             _ => None,
         };
         let body = |e: &mut Self| -> Result<Option<u32>, LiftError> {
@@ -237,6 +237,9 @@ impl Emitter<'_> {
                     let (coord, sample) = e.ms_coord(ir.dim, a[0]);
                     let sample = sample.unwrap_or_else(|| e.m.const_u32(0));
                     let p = e.emit(op::IMAGE_TEXEL_POINTER, pt, &[var, coord, sample]);
+                    if image_idx.is_some() {
+                        e.m.decorate(p, deco::NON_UNIFORM, &[]);
+                    }
                     Some(e.atomic(k, p, scope::QUEUE_FAMILY, &a[1..a.len() - 1]))
                 }
                 _ => None,

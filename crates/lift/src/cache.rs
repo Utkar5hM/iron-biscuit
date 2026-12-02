@@ -248,11 +248,12 @@ fn enc_config(e: &mut Enc, cfg: &LiftConfig) {
         WaveStrategy::Native64 => 1,
         WaveStrategy::Paired64 => 2,
     });
-    let FloatMode { denorm32, ieee, dx10_clamp, denorm16 } = *float;
+    let FloatMode { denorm32, ieee, dx10_clamp, denorm16, round16 } = *float;
     e.u8(denorm32);
     e.flag(ieee);
     e.flag(dx10_clamp);
     e.u8(denorm16);
+    e.u8(round16);
     let HostFloatCaps {
         denorm_preserve_f32,
         denorm_flush_to_zero_f32,
@@ -747,7 +748,6 @@ pub struct L1Cache {
     dir: PathBuf,
     mem: Mutex<HashMap<u64, Bucket>>,
     stats: Counters,
-    seq: AtomicU64,
     /// `BISCUIT_REQUIRE_SPIRV_VAL` was set when the cache was opened: disk hits are re-validated before use.
     revalidate: bool,
 }
@@ -765,7 +765,7 @@ impl L1Cache {
         fs::create_dir_all(&dir)?;
         let revalidate =
             std::env::var("BISCUIT_REQUIRE_SPIRV_VAL").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-        Ok(Self { dir, mem: Mutex::default(), stats: Counters::default(), seq: AtomicU64::new(0), revalidate })
+        Ok(Self { dir, mem: Mutex::default(), stats: Counters::default(), revalidate })
     }
 
     fn path(&self, key: &ShaderKey) -> PathBuf {
@@ -773,8 +773,14 @@ impl L1Cache {
     }
 
     fn scratch(&self, key: &ShaderKey, what: &str) -> PathBuf {
-        let n = self.seq.fetch_add(1, Ordering::Relaxed);
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         self.dir.join(format!("{:016x}.l1.{}.{n}.{what}", key.hash, std::process::id()))
+    }
+
+    fn write_exclusive(tmp: &Path, bytes: &[u8]) -> io::Result<()> {
+        use io::Write;
+        fs::OpenOptions::new().write(true).create_new(true).open(tmp).and_then(|mut f| f.write_all(bytes))
     }
 
     fn remember(&self, key: &ShaderKey, out: &Arc<LiftOutput>) {
@@ -795,7 +801,7 @@ impl L1Cache {
         let tmp = self.scratch(key, "val.tmp");
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let tool = std::env::var_os("SPIRV_VAL").unwrap_or_else(|| "spirv-val".into());
-        let ok = fs::write(&tmp, bytes).is_ok()
+        let ok = Self::write_exclusive(&tmp, &bytes).is_ok()
             && ["vulkan1.3", "vulkan1.4"].iter().all(|env| {
                 let run = std::process::Command::new(&tool).args(["--target-env", env]).arg(&tmp).output();
                 run.is_ok_and(|o| o.status.success())
@@ -830,7 +836,8 @@ impl L1Cache {
     /// replace). No `fsync`: a torn file fails its checksum. A failure removes the temporary file and is only counted.
     fn store(&self, key: &ShaderKey, out: &LiftOutput) {
         let tmp = self.scratch(key, "tmp");
-        let written = fs::write(&tmp, encode_file(key, out)).and_then(|()| fs::rename(&tmp, self.path(key)));
+        let bytes = encode_file(key, out);
+        let written = Self::write_exclusive(&tmp, &bytes).and_then(|()| fs::rename(&tmp, self.path(key)));
         if written.is_err() {
             let _ = fs::remove_file(&tmp);
             self.stats.write_errors.fetch_add(1, Ordering::Relaxed);

@@ -211,7 +211,18 @@ impl Lowerer<'_> {
                 "v_cvt_f16_f32" => {
                     no_sel(self, 1)?;
                     let a = self.fsrc(inst, 0)?;
-                    self.op(IrOp::FConvert, &[a], Ty::F16)
+                    match self.cfg.float.round16 {
+                        0 => self.op(IrOp::FConvert, &[a], Ty::F16),
+                        3 => {
+                            let (r, step) = self.rtz16(a);
+                            let w = self.pack_f(r, r);
+                            let (zero, one) = (self.c32(0), self.c32(1));
+                            let d = self.sel(step, one, zero);
+                            let w = self.bin(IrOp::ISub, w, d);
+                            self.half_f(w, false)
+                        }
+                        _ => return Err(self.err("v_cvt_f16_f32 rounding mode")),
+                    }
                 }
                 "v_cvt_f16_u16" | "v_cvt_f16_i16" => {
                     let signed = m == "v_cvt_f16_i16";

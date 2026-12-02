@@ -347,6 +347,8 @@ pub struct GraphicsCaps {
     pub cull_distance: bool,
     /// `sampleRateShading`: `Sample` interpolation and `SampleId`.
     pub sample_rate_shading: bool,
+    /// `independentBlend`: distinct per-target blend states across MRT color attachments.
+    pub independent_blend: bool,
     /// `shaderSampledImageArrayDynamicIndexing`.
     pub sampled_image_dynamic_indexing: bool,
     /// `shaderStorageImageArrayDynamicIndexing`.

@@ -305,82 +305,93 @@ impl Emitter<'_> {
             })?;
         }
         let s = &a[..4];
-        let io = &self.cfg.io;
-        match e.target {
-            ExpTarget::Null => {}
-            ExpTarget::Pos(k) => match io.pos.get(usize::from(k)).copied().unwrap_or_default() {
-                PosSlot::Unused => return Err(unsupported(i)),
-                PosSlot::Position => {
-                    let v = self.vec4_of(s, ImageSampledType::Float);
-                    self.store_out(Out::Position, v);
-                }
-                PosSlot::PointSize => {
-                    if e.en & 1 != 0 {
-                        let v = self.as_f32(s[0]);
-                        self.store_out(Out::PointSize, v);
-                    }
-                }
-                PosSlot::ClipCull { first } => {
-                    let (clip, cull) = (io.clip_mask, io.cull_mask & !io.clip_mask);
-                    for c in 0..4u8 {
-                        let d = first.saturating_add(c);
-                        if d > 7 {
-                            break;
-                        }
-                        let (o, mask) = if clip >> d & 1 == 1 {
-                            (Out::Clip, clip)
-                        } else if cull >> d & 1 == 1 {
-                            (Out::Cull, cull)
-                        } else {
-                            continue;
-                        };
-                        let rank = (mask & ((1u8 << d) - 1)).count_ones();
-                        let (var, _) = self.out(o);
-                        let f = self.m.float(32);
-                        let pt = self.m.ptr(class::OUTPUT, f);
-                        let k = self.m.const_u32(rank);
-                        let p = self.emit(op::ACCESS_CHAIN, pt, &[var, k]);
-                        let v = self.as_f32(s[usize::from(c)]);
-                        inst(&mut self.body, op::STORE, &[p, v]);
-                    }
-                }
-            },
-            ExpTarget::Param(n) => {
-                let t = if io.flat_slot(n) { ImageSampledType::Uint } else { ImageSampledType::Float };
-                let v = self.vec4_of(s, t);
-                self.store_out(Out::Param(n), v);
-            }
-            ExpTarget::Mrt(n) => {
-                let t = io.mrt.get(usize::from(n)).copied().flatten().ok_or_else(|| unsupported(i))?;
-                let v = if e.compr {
-                    let parts = self.compr_dwords(s, e.en, t);
-                    self.vec4_of(&parts, t)
-                } else {
-                    self.vec4_of(s, t)
-                };
-                self.store_out(Out::Mrt(n), v);
-            }
-            ExpTarget::Mrtz => {
-                if e.en & 1 != 0 {
-                    let v = self.as_f32(s[0]);
-                    self.store_out(Out::Depth, v);
-                }
-                if e.en & 2 != 0 {
-                    let st = self.m.sint32();
-                    let v = self.emit(op::BITCAST, st, &[s[1]]);
-                    self.store_out(Out::Stencil, v);
-                }
-                if e.en & 4 != 0 {
-                    let (var, _) = self.out(Out::SampleMask);
-                    let u = self.m.uint(32);
-                    let pt = self.m.ptr(class::OUTPUT, u);
-                    let zero = self.m.const_u32(0);
-                    let p = self.emit(op::ACCESS_CHAIN, pt, &[var, zero]);
-                    inst(&mut self.body, op::STORE, &[p, s[2]]);
-                }
-            }
-            ExpTarget::Prim => return Err(unsupported(i)),
+        if e.target == ExpTarget::Null {
+            return Ok(());
         }
+        let target = e.target;
+        let en = e.en;
+        let compr = e.compr;
+        let off = i.offset;
+        self.predicated(pred, None, |this| {
+            let io = &this.cfg.io;
+            let bad = || LiftError::UnsupportedOp { offset: off, op: "exp" };
+            match target {
+                ExpTarget::Null => {}
+                ExpTarget::Pos(k) => match io.pos.get(usize::from(k)).copied().unwrap_or_default() {
+                    PosSlot::Unused => return Err(bad()),
+                    PosSlot::Position => {
+                        let v = this.vec4_of(s, ImageSampledType::Float);
+                        this.store_out(Out::Position, v);
+                    }
+                    PosSlot::PointSize => {
+                        if en & 1 != 0 {
+                            let v = this.as_f32(s[0]);
+                            this.store_out(Out::PointSize, v);
+                        }
+                    }
+                    PosSlot::ClipCull { first } => {
+                        let (clip, cull) = (io.clip_mask, io.cull_mask & !io.clip_mask);
+                        for c in 0..4u8 {
+                            let d = first.saturating_add(c);
+                            if d > 7 {
+                                break;
+                            }
+                            let (o, mask) = if clip >> d & 1 == 1 {
+                                (Out::Clip, clip)
+                            } else if cull >> d & 1 == 1 {
+                                (Out::Cull, cull)
+                            } else {
+                                continue;
+                            };
+                            let rank = (mask & ((1u8 << d) - 1)).count_ones();
+                            let (var, _) = this.out(o);
+                            let f = this.m.float(32);
+                            let pt = this.m.ptr(class::OUTPUT, f);
+                            let k = this.m.const_u32(rank);
+                            let p = this.emit(op::ACCESS_CHAIN, pt, &[var, k]);
+                            let v = this.as_f32(s[usize::from(c)]);
+                            inst(&mut this.body, op::STORE, &[p, v]);
+                        }
+                    }
+                },
+                ExpTarget::Param(n) => {
+                    let t = if io.flat_slot(n) { ImageSampledType::Uint } else { ImageSampledType::Float };
+                    let v = this.vec4_of(s, t);
+                    this.store_out(Out::Param(n), v);
+                }
+                ExpTarget::Mrt(n) => {
+                    let t = io.mrt.get(usize::from(n)).copied().flatten().ok_or_else(bad)?;
+                    let v = if compr {
+                        let parts = this.compr_dwords(s, en, t);
+                        this.vec4_of(&parts, t)
+                    } else {
+                        this.vec4_of(s, t)
+                    };
+                    this.store_out(Out::Mrt(n), v);
+                }
+                ExpTarget::Mrtz => {
+                    if en & 1 != 0 {
+                        let v = this.as_f32(s[0]);
+                        this.store_out(Out::Depth, v);
+                    }
+                    if en & 2 != 0 {
+                        let st = this.m.sint32();
+                        let v = this.emit(op::BITCAST, st, &[s[1]]);
+                        this.store_out(Out::Stencil, v);
+                    }
+                    if en & 4 != 0 {
+                        let (var, _) = this.out(Out::SampleMask);
+                        let u = this.m.uint(32);
+                        let pt = this.m.ptr(class::OUTPUT, u);
+                        let zero = this.m.const_u32(0);
+                        let p = this.emit(op::ACCESS_CHAIN, pt, &[var, zero]);
+                        inst(&mut this.body, op::STORE, &[p, s[2]]);
+                    }
+                }
+                ExpTarget::Prim => return Err(bad()),
+            }
+            Ok(None)
+        })?;
         Ok(())
     }
 

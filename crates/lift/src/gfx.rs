@@ -299,8 +299,9 @@ fn exports(func: &mut Function, cfg: &LiftConfig) -> Result<(), LiftError> {
         });
     }
     let vertex = matches!(cfg.stage, Stage::Vertex | Stage::TessEval);
-    // Per block: targets exported (bit = raw target) and classes done on some path reaching its end.
-    let step = |b: usize, mut seen: u64, mut done: u8, check: bool| -> Result<(u64, u8), LiftError> {
+    let defs = func.defs();
+    // Per block: targets exported (bit = raw target), classes done, and `vm` export predicates seen on reaching paths.
+    let step = |b: usize, mut seen: u64, mut done: u8, mut vm_preds: Vec<Value>, check: bool| -> Result<(u64, u8, Vec<Value>), LiftError> {
         for i in &func.blocks[b].insts {
             let IrOp::Export(e) = i.op else { continue };
             let (bit, c) = (1u64 << e.target.raw(), 1u8 << class(e.target));
@@ -312,26 +313,42 @@ fn exports(func: &mut Function, cfg: &LiftConfig) -> Result<(), LiftError> {
                     return Err(LiftError::UnsupportedOp { offset: i.offset, op: "repeated export or export after done" });
                 }
             }
+            if e.vm {
+                if let Some(&pred) = i.args.last() {
+                    if check && vm_preds.iter().any(|&prev| !same_pred(func, &defs, prev, pred)) {
+                        return Err(LiftError::UnsupportedOp { offset: i.offset, op: "changing vm export mask" });
+                    }
+                    if !vm_preds.iter().any(|&prev| same_pred(func, &defs, prev, pred)) {
+                        vm_preds.push(pred);
+                    }
+                }
+            }
             seen |= bit;
             if e.done {
                 done |= c;
             }
         }
-        Ok((seen, done))
+        Ok((seen, done, vm_preds))
     };
     let order = cfg::rpo(&succs, 0);
-    let mut out = vec![(0u64, 0u8); n];
-    let mut inn = vec![(0u64, 0u8); n];
+    let mut out: Vec<(u64, u8, Vec<Value>)> = vec![(0u64, 0u8, Vec::new()); n];
+    let mut inn: Vec<(u64, u8, Vec<Value>)> = vec![(0u64, 0u8, Vec::new()); n];
     loop {
         let mut changed = false;
         for &b in &order {
-            let o = step(b, inn[b].0, inn[b].1, false)?;
+            let o = step(b, inn[b].0, inn[b].1, inn[b].2.clone(), false)?;
             if o != out[b] {
                 out[b] = o;
                 changed = true;
             }
             for &s in &succs[b] {
-                let merged = (inn[s].0 | o.0, inn[s].1 | o.1);
+                let mut merged_preds = inn[s].2.clone();
+                for &p in &out[b].2 {
+                    if !merged_preds.iter().any(|&prev| same_pred(func, &defs, prev, p)) {
+                        merged_preds.push(p);
+                    }
+                }
+                let merged = (inn[s].0 | out[b].0, inn[s].1 | out[b].1, merged_preds);
                 if merged != inn[s] {
                     inn[s] = merged;
                     changed = true;
@@ -343,7 +360,7 @@ fn exports(func: &mut Function, cfg: &LiftConfig) -> Result<(), LiftError> {
         }
     }
     for &b in &order {
-        step(b, inn[b].0, inn[b].1, true)?;
+        step(b, inn[b].0, inn[b].1, inn[b].2.clone(), true)?;
     }
     Ok(())
 }
@@ -378,7 +395,26 @@ fn tcs_lds(func: &mut Function, cfg: &LiftConfig) -> Result<(), LiftError> {
         }
     }
     let defs = func.defs();
-    let key = |v: Value| -> Key { split_const(func, &defs, v) };
+    let key = |mut v: Value| -> Key {
+        let mut off = 0u64;
+        for _ in 0..16 {
+            while let Some(d) = func.def_inst(&defs, v) {
+                match d.op {
+                    IrOp::Bitcast => v = d.args[0],
+                    IrOp::Select if is_true(func, &defs, d.args[0]) => v = d.args[1],
+                    _ => break,
+                }
+            }
+            let (root, k) = split_const(func, &defs, v);
+            off = off.wrapping_add(k);
+            match root {
+                None => return (None, off),
+                Some(r) if r == v => return (Some(r), off),
+                Some(r) => v = r,
+            }
+        }
+        (Some(v), off)
+    };
     // Per block: (a write since the last barrier on some path, addresses written on every path since it).
     let step = |b: usize, mut dirty: bool, mut own: BTreeSet<Key>, check: bool| {
         for i in &func.blocks[b].insts {
@@ -427,6 +463,92 @@ fn tcs_lds(func: &mut Function, cfg: &LiftConfig) -> Result<(), LiftError> {
     for &b in &order {
         let (d, own) = entry_of(&out, b);
         step(b, d, own, true)?;
+    }
+    // Backward pass within each barrier phase: a later `ds_write` by another invocation in the same phase can race
+    // with an earlier `ds_read` unless every store reachable in the phase writes only this invocation's own address.
+    let mut after_in: Vec<BTreeSet<Option<Key>>> = vec![BTreeSet::new(); n];
+    let mut after_out: Vec<BTreeSet<Option<Key>>> = vec![BTreeSet::new(); n];
+    loop {
+        let mut changed = false;
+        for &b in order.iter().rev() {
+            let mut st = BTreeSet::new();
+            for &s in &succs[b] {
+                st.extend(after_in[s].iter().copied());
+            }
+            if st != after_out[b] {
+                after_out[b] = st.clone();
+                changed = true;
+            }
+            for i in func.blocks[b].insts.iter().rev() {
+                match i.op {
+                    IrOp::Barrier => st.clear(),
+                    IrOp::LdsStore => {
+                        let k = i.args.last().is_some_and(|p| is_true(func, &defs, *p)).then(|| key(i.args[0]));
+                        st.insert(k);
+                    }
+                    _ => {}
+                }
+            }
+            if st != after_in[b] {
+                after_in[b] = st;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // True when `r` is a small non-wrapping unsigned expression built from `InvocationId` (`r + off` cannot wrap `u32`,
+    // so any constant address `< off` is provably disjoint from `r + off`).
+    fn non_wrapping(func: &Function, defs: &Defs, mut r: Value, depth: u8) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        loop {
+            match func.def_inst(defs, r) {
+                Some(i) if i.op == IrOp::Builtin(Builtin::InvocationId) => return true,
+                Some(i) if i.op == IrOp::Bitcast => r = i.args[0],
+                Some(i) if i.op == IrOp::Select && is_true(func, defs, i.args[0]) => r = i.args[1],
+                Some(i) if i.op == IrOp::Shl => {
+                    let sh = func.const_of(defs, i.args[1]).or_else(|| {
+                        let a = func.def_inst(defs, i.args[1]).filter(|x| x.op == IrOp::And)?;
+                        Some(func.const_of(defs, a.args[0])? & func.const_of(defs, a.args[1])?)
+                    });
+                    return non_wrapping(func, defs, i.args[0], depth - 1) && sh.is_some_and(|s| s <= 4);
+                }
+                _ => return false,
+            }
+        }
+    }
+    let may_alias = |a: Key, b: Key| -> bool {
+        match (a, b) {
+            ((None, oa), (None, ob)) => oa == ob,
+            ((None, oa), (Some(rb), ob)) if oa < ob && non_wrapping(func, &defs, rb, 8) => false,
+            ((Some(ra), oa), (None, ob)) if ob < oa && non_wrapping(func, &defs, ra, 8) => false,
+            _ => true,
+        }
+    };
+    for &b in &order {
+        let mut st = after_out[b].clone();
+        for i in func.blocks[b].insts.iter().rev() {
+            match i.op {
+                IrOp::Barrier => st.clear(),
+                IrOp::LdsStore => {
+                    let k = i.args.last().is_some_and(|p| is_true(func, &defs, *p)).then(|| key(i.args[0]));
+                    st.insert(k);
+                }
+                IrOp::LdsLoad => {
+                    let k = key(i.args[0]);
+                    if st.iter().any(|s| match s {
+                        None => true,
+                        Some(sk) => *sk != k && may_alias(k, *sk),
+                    }) {
+                        return Err(LiftError::UnsupportedOp { offset: i.offset, op: "ds_read before ds_write without s_barrier" });
+                    }
+                }
+                _ => {}
+            }
+        }
     }
     // Guards: `addr % 4 == 0 && addr + 4 <= bytes`.
     for b in 0..n {

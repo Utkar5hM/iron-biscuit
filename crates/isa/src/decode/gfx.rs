@@ -128,7 +128,7 @@ impl Ctx<'_> {
         if op.is_mix() && [f.src0, f.src1, f.src2].contains(&literal) {
             return Err(self.bad_operand(literal));
         }
-        let (dst, src, lit) = self.operands(&sig, &f, 2)?;
+        let (dst, src, lit) = self.operands(Opcode::Vop3p(op), &sig, &f, 2)?;
         // The 16-bit mixed results replace one half of `vdst` and keep the other.
         let implicit = if matches!(op, Vop3pOp::VFmaMixloF16 | Vop3pOp::VFmaMixhiF16) {
             Implicit::READS_DST

@@ -469,8 +469,8 @@ fn check_wqm(sc: &mut Sc<'_>, succs: &[Vec<usize>]) -> Result<(), LiftError> {
 }
 
 /// True when every side effect of `blocks` is invisible on lanes outside `e`: predicated by a lane bit implying `e`
-/// (an export with a valid mask included), or a null export. An unpredicated side effect, or an export without a
-/// valid mask (it writes for every launched lane), fails.
+/// (an export with a valid mask included), or a non-`vm` null export. An unpredicated side effect, or an export without
+/// a valid mask (it writes for every launched lane), fails.
 fn quiet_outside(sc: &Sc<'_>, blocks: &[bool], e: Node) -> bool {
     sc.func.blocks.iter().enumerate().filter(|(b, _)| blocks[*b]).flat_map(|(_, x)| &x.insts).all(|i| {
         if !i.op.has_side_effects() {
@@ -479,18 +479,53 @@ fn quiet_outside(sc: &Sc<'_>, blocks: &[bool], e: Node) -> bool {
         let masked = i.op.is_predicated()
             && i.args.last().is_some_and(|p| sc.implies_bool(*p, e, &mut Proof::default()));
         match i.op {
-            IrOp::Export(x) if x.target == ExpTarget::Null => true,
+            IrOp::Export(x) if x.target == ExpTarget::Null && !x.vm => true,
             IrOp::Export(x) => x.vm && masked,
             _ => masked,
         }
     })
 }
 
+/// True when every path from `start` to an exit block executes a `vm` export whose predicate implies `e` (so folding
+/// past a dead-wave branch that had a `vm` export still demotes every lane outside `e`, cancelling depth/stencil).
+fn must_demote_outside(sc: &Sc<'_>, succs: &[Vec<usize>], start: usize, e: Node) -> bool {
+    let n = sc.func.blocks.len();
+    let demotes_block = |b: usize| {
+        sc.func.blocks[b].insts.iter().any(|i| {
+            matches!(i.op, IrOp::Export(x) if x.vm)
+                && i.args.last().is_some_and(|p| sc.implies_bool(*p, e, &mut Proof::default()))
+        })
+    };
+    let mut bad = vec![false; n];
+    let mut work = Vec::new();
+    for b in 0..n {
+        if succs[b].is_empty() && !demotes_block(b) {
+            bad[b] = true;
+            work.push(b);
+        }
+    }
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (u, ss) in succs.iter().enumerate() {
+        for &v in ss {
+            preds[v].push(u);
+        }
+    }
+    while let Some(b) = work.pop() {
+        for &p in &preds[b] {
+            if !bad[p] && !demotes_block(p) {
+                bad[p] = true;
+                work.push(p);
+            }
+        }
+    }
+    !bad[start]
+}
+
 /// Dead-wave exits (the AMD pixel-shader early-out after kills): a uniform `any(E)` / `none(E)` branch whose `none`
 /// side `D` never rejoins and does nothing when no lane has `E` (every side effect of `D` needs `E`: `exec = 0;
 /// exp mrt0 off .. done vm; s_endpgm`). Taking the other side `M` on every lane is then exact when every side effect
-/// reachable from `M` also needs `E`: with some lane in `E` the guest wave takes `M` too, and with none, `M` does as
-/// little as `D` did. Returns `(branch block, any)`: the branch condition becomes the constant `any` (always `M`).
+/// reachable from `M` also needs `E`, and when `D` had any `vm` export (including `exp null vm`), every path from `M`
+/// also demotes lanes outside `E`. Returns `(branch block, any)`: the branch condition becomes the constant `any`.
 fn dead_wave_exits(sc: &mut Sc<'_>, succs: &[Vec<usize>], taken: &[(usize, Value, bool)]) -> Vec<(usize, bool)> {
     let func = sc.func;
     let reach = |from: usize| {
@@ -519,7 +554,17 @@ fn dead_wave_exits(sc: &mut Sc<'_>, succs: &[Vec<usize>], taken: &[(usize, Value
             continue;
         }
         let en = Node::V(e);
-        if quiet_outside(sc, &rd, en) && quiet_outside(sc, &re, en) {
+        let dead_has_vm = func
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(b, _)| rd[*b])
+            .flat_map(|(_, x)| &x.insts)
+            .any(|i| matches!(i.op, IrOp::Export(x) if x.vm));
+        if quiet_outside(sc, &rd, en)
+            && quiet_outside(sc, &re, en)
+            && (!dead_has_vm || must_demote_outside(sc, succs, enter, en))
+        {
             out.push((a, any));
         }
     }

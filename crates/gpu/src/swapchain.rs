@@ -113,6 +113,10 @@ struct Generation {
     /// `images.len() + 1` slots.
     acquire: Vec<vk::Semaphore>,
     slots: AcquireSlots,
+    /// Present fences (`VK_EXT_swapchain_maintenance1`): `(fence, in_flight)`. Empty when the extension is absent.
+    present_fences: Vec<(vk::Fence, bool)>,
+    /// True when a present ran without a guaranteed present fence (no `swapchain_maintenance1` or `OUT_OF_DATE`).
+    needs_idle: bool,
     /// Merged points of every `submitted` frame of this generation.
     uses: RetireAt,
     extent: vk::Extent2D,
@@ -308,33 +312,93 @@ impl Swapchain {
             self.dirty = true;
             return Err(Error::Invalid("present must use the device's main queue"));
         }
-        let Some(g) = self.live.as_ref().filter(|_| frame.generation == self.generation) else {
+        let Some(g) = self.live.as_mut().filter(|_| frame.generation == self.generation) else {
             return Err(Error::Invalid("frame of a retired swapchain generation"));
         };
-        if !g.acquire.iter().position(|s| *s == frame.acquire).is_some_and(|i| g.slots.is_waited(i)) {
+        let Some(slot) = g.acquire.iter().position(|s| *s == frame.acquire).filter(|&i| g.slots.is_waited(i)) else {
             self.dirty = true;
             return Err(Error::Invalid("frame presented before its submit was recorded"));
-        }
+        };
+        g.slots.presented(slot);
+        let fence_slot = if self.wsi.swapchain_maintenance1 {
+            let mut found = None;
+            for (i, (f, armed)) in g.present_fences.iter_mut().enumerate() {
+                if !*armed {
+                    found = Some(i);
+                    break;
+                }
+                // SAFETY: live fence of this device.
+                if unsafe { self.device.get_fence_status(*f) } == Ok(true) {
+                    // SAFETY: fence is signalled and no longer in use.
+                    unsafe { self.device.reset_fences(&[*f])? };
+                    *armed = false;
+                    found = Some(i);
+                    break;
+                }
+            }
+            match found {
+                Some(i) => Some(i),
+                None => {
+                    // SAFETY: valid unsignalled fence; destroyed by `destroy_generation`.
+                    let f = unsafe { self.device.create_fence(&vk::FenceCreateInfo::default(), None)? };
+                    g.present_fences.push((f, false));
+                    Some(g.present_fences.len() - 1)
+                }
+            }
+        } else {
+            None
+        };
         let (waits, swapchains, indices) = ([frame.present], [g.swapchain], [frame.index]);
-        let info = vk::PresentInfoKHR::default().wait_semaphores(&waits).swapchains(&swapchains).image_indices(&indices);
+        let fences = [fence_slot.map_or(vk::Fence::null(), |i| g.present_fences[i].0)];
+        let mut fence_info = vk::SwapchainPresentFenceInfoEXT::default().fences(&fences);
+        let mut info = vk::PresentInfoKHR::default().wait_semaphores(&waits).swapchains(&swapchains).image_indices(&indices);
+        if fence_slot.is_some() {
+            info = info.push_next(&mut fence_info);
+        }
         // SAFETY: `&mut Submitter` externally synchronizes the queue; the image was acquired and its present semaphore
         // is signalled by a submitted batch.
         match unsafe { self.wsi.swapchain_fns.queue_present(self.queue, &info) } {
-            Ok(false) => Ok(true),
-            Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+            Ok(false) => {
+                if let Some(i) = fence_slot {
+                    g.present_fences[i].1 = true;
+                } else {
+                    g.needs_idle = true;
+                }
+                Ok(true)
+            }
+            Ok(true) => {
+                if let Some(i) = fence_slot {
+                    g.present_fences[i].1 = true;
+                } else {
+                    g.needs_idle = true;
+                }
                 self.dirty = true;
                 Ok(false)
             }
-            Err(e) => Err(Error::Vk(e)),
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                // `OUT_OF_DATE` is not guaranteed to signal a present fence, while the semaphore wait may still run.
+                g.needs_idle = true;
+                self.dirty = true;
+                Ok(false)
+            }
+            Err(e) => {
+                g.needs_idle = true;
+                Err(Error::Vk(e))
+            }
         }
     }
 
-    /// Destroys every retired generation whose submits `done` has reached: views, `vkDestroySwapchainKHR`, then the
-    /// semaphores. Returns how many.
+    /// Destroys every retired generation whose submits `done` has reached and whose presents have finished: views,
+    /// `vkDestroySwapchainKHR`, then the semaphores and fences. Returns how many.
     pub fn collect(&mut self, done: &Completed) -> usize {
         let (device, fns) = (&self.device, &self.wsi.swapchain_fns);
-        // SAFETY: each collected generation is retired (a newer one replaced it) and its submits have completed.
-        self.retired.collect(done, |g| unsafe { destroy_generation(device, fns, g) })
+        // SAFETY: each collected generation is retired, its submits have completed, and either every present fence has
+        // signalled (`VK_EXT_swapchain_maintenance1`) or the present queue was idled on recreate.
+        self.retired.collect_if(
+            done,
+            |g| !g.needs_idle && g.present_fences.iter().all(|&(f, armed)| !armed || unsafe { device.get_fence_status(f) } == Ok(true)),
+            |g| unsafe { destroy_generation(device, fns, g) },
+        )
     }
 
     /// Teardown: `vkQueueWaitIdle` on `sub`'s queue, then destroys every generation.
@@ -382,19 +446,29 @@ impl Swapchain {
             .old_swapchain(old);
         let sc_fns = &self.wsi.swapchain_fns;
         // SAFETY: valid create info (extent nonzero and within limits, usage supported, FIFO always present [A]); `old`
-        // has no outstanding frame. Destroyed by `destroy_generation`. The surface changing again between the query
-        // and the create (a resize race) is retried at the next acquire.
-        let swapchain = match unsafe { sc_fns.create_swapchain(&info, None) } {
+        // has no outstanding frame. Destroyed by `destroy_generation`. Passing non-null `oldSwapchain` permanently
+        // retires `old` regardless of whether `create_swapchain` succeeds or fails (VUID 01933).
+        let created = unsafe { sc_fns.create_swapchain(&info, None) };
+        if let Some(mut old) = self.live.take() {
+            if old.needs_idle {
+                // Fallback when `VK_EXT_swapchain_maintenance1` is absent (or `OUT_OF_DATE` present): idle the present
+                // queue on resize so retired swapchains and present semaphores can be destroyed cleanly (VUID 01282/05149).
+                // SAFETY: `Swapchain` owns the present queue during `acquire` (no frame outstanding).
+                let _ = unsafe { self.device.queue_wait_idle(self.queue) };
+                old.needs_idle = false;
+                for (_, armed) in &mut old.present_fences {
+                    *armed = false;
+                }
+            }
+            self.retired.push(old.uses, old);
+        }
+        self.dirty = true;
+        let swapchain = match created {
             Ok(s) => s,
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => return Ok(Recreated::Retry),
             Err(e) => return Err(Error::Vk(e)),
         };
-        // `vkCreateSwapchainKHR` with `oldSwapchain` permanently retires `old` on success (VUID 01933), even if `fill` fails.
-        if let Some(old) = self.live.take() {
-            self.retired.push(old.uses, old);
-        }
-        self.dirty = true;
-        let mut g = Generation { swapchain, images: Vec::new(), views: Vec::new(), present: Vec::new(), acquire: Vec::new(), slots: AcquireSlots::new(0), uses: RetireAt::NOW, extent };
+        let mut g = Generation { swapchain, images: Vec::new(), views: Vec::new(), present: Vec::new(), acquire: Vec::new(), slots: AcquireSlots::new(0), present_fences: Vec::new(), needs_idle: false, uses: RetireAt::NOW, extent };
         if let Err(e) = self.fill(&mut g) {
             // SAFETY: nothing was submitted against the new generation.
             unsafe { destroy_generation(&self.device, sc_fns, g) };
@@ -444,6 +518,9 @@ unsafe fn destroy_generation(device: &ash::Device, fns: &ash::khr::swapchain::De
         fns.destroy_swapchain(g.swapchain, None);
         for s in g.present.into_iter().chain(g.acquire) {
             device.destroy_semaphore(s, None);
+        }
+        for (f, _) in g.present_fences {
+            device.destroy_fence(f, None);
         }
     }
 }

@@ -300,6 +300,7 @@ struct Ctx {
     sampled_update_after_bind: bool,
     max_update_after_bind_sampled_per_stage: u32,
     max_push_constants: u32,
+    independent_blend: bool,
     subgroup: SubgroupCtx,
 }
 
@@ -336,6 +337,9 @@ impl LayoutPlan {
 fn plan(desc: &GraphicsDesc, ctx: &Ctx) -> Result<LayoutPlan> {
     if desc.color_formats.len() > 8 || desc.blend.len() != desc.color_formats.len() {
         return Err(Error::Invalid("up to 8 color targets, one blend state each"));
+    }
+    if !ctx.independent_blend && desc.blend.windows(2).any(|w| w[0] != w[1]) {
+        return Err(Error::Invalid("distinct per-target blend states need independentBlend"));
     }
     if desc.samples.as_raw().count_ones() != 1 {
         return Err(Error::Invalid("sample count must be exactly one bit"));
@@ -729,8 +733,7 @@ fn worker<B: Backend>(s: &Shared<B>) {
         c.stats.total_compile_ns.fetch_add(ns, Ordering::Relaxed);
         let ready = matches!(built.state, PipelineState::Ready(_));
         c.finish(id, built);
-        if ready && c.stats.since_save.fetch_add(1, Ordering::Relaxed) + 1 >= SAVE_EVERY {
-            c.stats.since_save.store(0, Ordering::Relaxed);
+        if ready && (c.stats.since_save.fetch_add(1, Ordering::Relaxed) + 1) % SAVE_EVERY == 0 {
             let _ = s.save_counted();
         }
     }
@@ -1051,6 +1054,7 @@ impl PipelineCompiler {
             sampled_update_after_bind: b.indexing.sampled_image_update_after_bind,
             max_update_after_bind_sampled_per_stage: b.indexing.max_per_stage_update_after_bind_sampled_images,
             max_push_constants: b.max_push_constants,
+            independent_blend: dev.graphics.independent_blend,
             subgroup: SubgroupCtx::from_caps(&dev.shader),
         };
         let backend = VkBackend {
