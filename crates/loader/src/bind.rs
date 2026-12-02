@@ -23,6 +23,9 @@ use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 /// Longest guest string the shims read (characters), NUL included.
 const MAX_GUEST_STR: usize = 32 * 1024;
 
+/// Trampoline slot ids `(first, count)` owned by one image.
+pub(crate) type SlotRange = (u32, u32);
+
 impl Process {
     /// Dynamic lookup of `dll!key` through the registry (N1 to N4). `None` means not covered; no slot is made.
     pub fn resolve(&self, dll: &str, key: &ExportKey) -> Option<usize> {
@@ -90,8 +93,8 @@ impl Process {
 
     /// Binds every static and delay import of the mapped image `mem` (N5): covered imports get their address, the
     /// rest get trampoline slots, emitted and sealed before any IAT entry is written. Returns the trampoline run,
-    /// the import count and the slot count.
-    pub(crate) fn bind_image(&self, mem: &mut [u8], hdr: &Headers) -> Result<(Option<Region>, u64, u64), LoadError> {
+    /// the import count and the slot ids `(first, count)`, which the caller owns until it releases them.
+    pub(crate) fn bind_image(&self, mem: &mut [u8], hdr: &Headers) -> Result<(Option<Region>, u64, SlotRange), LoadError> {
         let (imports, handles) = pe::imports(&Mapped(mem), hdr)?;
         let mut uncovered: Vec<(Box<str>, ExportKey)> = Vec::new();
         let mut index: HashMap<(Box<str>, ExportKey), usize> = HashMap::new();
@@ -112,7 +115,8 @@ impl Process {
             });
         }
         let first = self.add_slots(&uncovered)?;
-        let run = trap::emit(first, uncovered.len())?;
+        let slots = (first, uncovered.len() as u32);
+        let run = trap::emit(first, uncovered.len()).inspect_err(|_| self.release_slots(slots.0, slots.1))?;
         let run_base = run.as_ref().map_or(0, Region::ptr);
         for (imp, b) in imports.iter().zip(bound) {
             let v = b.unwrap_or_else(|slot| trap::slot_address(run_base, slot)) as u64;
@@ -122,7 +126,7 @@ impl Process {
             let v = self.reg.canonical(&h.dll).map_or(0, |c| self.module_handle(&c)) as u64;
             mem[h.slot as usize..h.slot as usize + 8].copy_from_slice(&v.to_le_bytes());
         }
-        Ok((run, imports.len() as u64, uncovered.len() as u64))
+        Ok((run, imports.len() as u64, slots))
     }
 
     /// N6: `LoadLibrary*` / `GetModuleHandle*` by guest name (`None` = the primary guest image).

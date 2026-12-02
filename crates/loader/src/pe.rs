@@ -20,6 +20,11 @@ const MAX_THUNKS: usize = 1 << 16;
 /// Imports across every static and delay descriptor: descriptors that share one thunk table cannot multiply it.
 const MAX_TOTAL_IMPORTS: usize = 1 << 16;
 const MAX_CALLBACKS: usize = 1 << 12;
+/// Longest chain of indirect or chained unwind entries followed from one `.pdata` entry.
+const MAX_UNWIND_CHAIN: usize = 32;
+const UNW_FLAG_EHANDLER: u8 = 1;
+const UNW_FLAG_UHANDLER: u8 = 2;
+const UNW_FLAG_CHAININFO: u8 = 4;
 
 /// One section header, `VirtualSize = 0` already replaced by `SizeOfRawData`.
 #[derive(Clone, Copy, Debug)]
@@ -239,13 +244,19 @@ fn thunks(v: &impl View, dll: &str, delay: bool, lookup: u32, iat: u32, out: &mu
     Err(LoadError::BadImport(lookup))
 }
 
+/// Descriptors that fit in a directory of `size` bytes, capped at `MAX_DESCRIPTORS`: the walk never reads past the
+/// declared size, even when the zero terminator is missing.
+fn descriptors(size: u32, each: u32) -> u32 {
+    (size / each).min(MAX_DESCRIPTORS as u32)
+}
+
 /// N5: static imports (directory 1, 20-byte descriptors) and RVA-form delay imports (directory 13, 32 bytes).
 pub(crate) fn imports(v: &impl View, hdr: &Headers) -> Result<(Vec<Import>, Vec<DelayHandle>), LoadError> {
     let mut out = Vec::new();
     let mut handles = Vec::new();
-    let (rva, _) = hdr.dirs[DIR_IMPORT];
+    let (rva, size) = hdr.dirs[DIR_IMPORT];
     if rva != 0 {
-        for i in 0..MAX_DESCRIPTORS as u32 {
+        for i in 0..descriptors(size, 20) {
             let at = rva + 20 * i;
             let d = v.at(at, 20)?;
             if d.iter().all(|c| *c == 0) {
@@ -262,9 +273,9 @@ pub(crate) fn imports(v: &impl View, hdr: &Headers) -> Result<(Vec<Import>, Vec<
             }
         }
     }
-    let (rva, _) = hdr.dirs[DIR_DELAY];
+    let (rva, size) = hdr.dirs[DIR_DELAY];
     if rva != 0 {
-        for i in 0..MAX_DESCRIPTORS as u32 {
+        for i in 0..descriptors(size, 32) {
             let at = rva + 32 * i;
             let d = v.at(at, 32)?;
             if d.iter().all(|c| *c == 0) {
@@ -331,26 +342,75 @@ pub(crate) fn relocate(img: &mut [u8], hdr: &Headers, delta: u64) -> Result<u64,
     Ok(count)
 }
 
-/// Step 5: validates `.pdata`; returns `(rva, entries)` of the table, or `None` when absent.
-pub(crate) fn pdata(img: &[u8], hdr: &Headers) -> Result<Option<(u32, u32)>, LoadError> {
+/// Step 5: validates `.pdata` against the final section protections (`readable(rva, len)`: the range lies in one
+/// region that is readable once protected); returns `(rva, entries)` of the table, or `None` when absent.
+pub(crate) fn pdata(img: &[u8], hdr: &Headers, readable: impl Fn(u32, u32) -> bool) -> Result<Option<(u32, u32)>, LoadError> {
     let (rva, size) = hdr.dirs[DIR_EXCEPTION];
     if rva == 0 || size == 0 {
         return Ok(None);
     }
     let n = (size / 12) as usize;
-    if size % 12 != 0 {
+    if size % 12 != 0 || rva % 4 != 0 || !readable(rva, size) {
         return Err(LoadError::BadPdata(n));
     }
     let mut prev_end = 0u32;
     for i in 0..n {
-        let at = rva as usize + 12 * i;
-        let (begin, end, unwind) = (u32_at(img, at)?, u32_at(img, at + 4)?, u32_at(img, at + 8)?);
-        if begin < prev_end || begin >= end || end > hdr.size_of_image || (unwind & !1) >= hdr.size_of_image {
+        let at = rva + 12 * i as u32;
+        let (begin, end) = (u32_at(img, at as usize)?, u32_at(img, at as usize + 4)?);
+        if begin < prev_end || runtime_function(img, hdr, &readable, at).is_none() {
             return Err(LoadError::BadPdata(i));
         }
         prev_end = end;
     }
     Ok(Some((rva, n as u32)))
+}
+
+/// Validates the `RUNTIME_FUNCTION` at `at` and its `UNWIND_INFO` [A Microsoft x64 exception handling], following
+/// indirect entries (`UnwindData` bit 0) and chained ones (`UNW_FLAG_CHAININFO`). `None` on any violation.
+fn runtime_function(img: &[u8], hdr: &Headers, readable: &impl Fn(u32, u32) -> bool, mut at: u32) -> Option<()> {
+    let in_image = |rva: u32, len: u32| u64::from(rva) + u64::from(len) <= u64::from(hdr.size_of_image);
+    for _ in 0..MAX_UNWIND_CHAIN {
+        if at % 4 != 0 || !in_image(at, 12) || !readable(at, 12) {
+            return None;
+        }
+        let (begin, end, unwind) = (u32_at(img, at as usize).ok()?, u32_at(img, at as usize + 4).ok()?, u32_at(img, at as usize + 8).ok()?);
+        // Only the table and `UNWIND_INFO` are DWORD-aligned by the format; function bounds are byte addresses (a
+        // source-built guest has 214 of 301 `EndAddress` values and 4 chained `BeginAddress` values off 4 bytes) [M].
+        let info = unwind & !1;
+        if info % 4 != 0 || begin >= end || end > hdr.size_of_image {
+            return None;
+        }
+        if unwind & 1 != 0 {
+            at = info; // indirect: `UnwindData` names another `RUNTIME_FUNCTION`
+            continue;
+        }
+        if !in_image(info, 4) || !readable(info, 4) {
+            return None;
+        }
+        let (head, count) = (img[info as usize], u32::from(img[info as usize + 2]));
+        let (version, flags) = (head & 7, head >> 3);
+        if version != 1 && version != 2 {
+            return None;
+        }
+        // The code array always holds an even number of 2-byte slots; a handler RVA or a chained entry follows it.
+        let codes = 4 + 2 * count.next_multiple_of(2);
+        let tail = if flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER) != 0 {
+            4
+        } else if flags & UNW_FLAG_CHAININFO != 0 {
+            12
+        } else {
+            0
+        };
+        if !in_image(info, codes + tail) || !readable(info, codes + tail) {
+            return None;
+        }
+        match tail {
+            4 => return (u32_at(img, (info + codes) as usize).ok()? < hdr.size_of_image).then_some(()),
+            12 => at = info + codes,
+            _ => return Some(()),
+        }
+    }
+    None
 }
 
 /// A validated TLS directory, VAs turned into RVAs of the image at `base`.

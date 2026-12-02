@@ -172,7 +172,9 @@ fn run_device(a: &Args, c: &Candidate, process: &'static Process, guest: &[u8]) 
 
     let wrong_somewhere = wrong1 + parity1 + wrong2 + parity2 > 0 || report.tiles_wrong > 0;
     if planted {
-        v.detected = if a.plant_drop_epoch { !probe_ok || overtook } else { wrong_somewhere };
+        // The plant is detected only when both signs agree: the readback ran while the bind was held (`overtook`) AND
+        // it missed the pattern. Timing alone (a slow bind, a fast copy) never counts.
+        v.detected = if a.plant_drop_epoch { overtook && !probe_ok } else { wrong_somewhere };
         println!("{}: {}", if a.plant_drop_epoch { "plant-drop-epoch" } else { "plant-drop-publish" }, if v.detected { "PLANT DETECTED" } else { "PLANT NOT DETECTED" });
         return Ok((v.detected, v));
     }

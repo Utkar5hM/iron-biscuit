@@ -344,19 +344,23 @@ fn u32_at(b: &[u8], at: usize) -> usize {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]) as usize
 }
 
-/// File offset of the first `IMAGE_REL_BASED_DIR64` entry of the relocation directory.
-fn first_dir64_entry(b: &[u8]) -> usize {
+/// File offset of data directory `i`'s `(rva, size)` header entry, and of the directory's first byte.
+fn dir_at(b: &[u8], i: usize) -> (usize, usize) {
     let nt = u32_at(b, 0x3C);
     let (sections, opt) = (u16_at(b, nt + 6), u16_at(b, nt + 20));
-    let dir = u32_at(b, nt + 24 + 112 + 5 * 8);
+    let entry = nt + 24 + 112 + i * 8;
+    let rva = u32_at(b, entry);
     let table = nt + 24 + opt;
-    let rva_to_file = |rva: usize| {
-        (0..sections).map(|i| table + i * 40).find_map(|s| {
-            let (va, raw, ptr) = (u32_at(b, s + 12), u32_at(b, s + 16), u32_at(b, s + 20));
-            (rva >= va && rva < va + raw).then(|| rva - va + ptr)
-        })
-    };
-    let start = rva_to_file(dir).expect("relocation directory in a section");
+    let file = (0..sections).map(|k| table + k * 40).find_map(|s| {
+        let (va, raw, ptr) = (u32_at(b, s + 12), u32_at(b, s + 16), u32_at(b, s + 20));
+        (rva >= va && rva < va + raw).then(|| rva - va + ptr)
+    });
+    (entry, file.expect("directory in a section"))
+}
+
+/// File offset of the first `IMAGE_REL_BASED_DIR64` entry of the relocation directory.
+fn first_dir64_entry(b: &[u8]) -> usize {
+    let start = dir_at(b, 5).1;
     let block = u32_at(b, start + 4);
     (start + 8..start + block).step_by(2).find(|&e| u16_at(b, e) >> 12 == 10).expect("a DIR64 entry")
 }
@@ -384,6 +388,19 @@ fn planted_pe_mutations_fail_closed_with_typed_errors_and_no_leaks() {
     let chars = u16_at(&stripped, nt + 22) | 1; // IMAGE_FILE_RELOCS_STRIPPED
     stripped[nt + 22..nt + 24].copy_from_slice(&(chars as u16).to_le_bytes());
     assert!(matches!(w.process.load(&stripped, "guest1.exe", &force), Err(LoadError::NotRelocatable)));
+
+    // A present but empty relocation directory cannot move the image either.
+    let mut empty_reloc = clean.clone();
+    let reloc_size = dir_at(&empty_reloc, 5).0 + 4;
+    empty_reloc[reloc_size..reloc_size + 4].copy_from_slice(&0u32.to_le_bytes());
+    assert!(matches!(w.process.load(&empty_reloc, "guest1.exe", &force), Err(LoadError::NotRelocatable)));
+
+    // `.pdata` entry 0 whose `UNWIND_INFO` is not DWORD-aligned never reaches `RtlAddFunctionTable`.
+    let mut pdata = clean.clone();
+    let unwind = dir_at(&pdata, 3).1 + 8;
+    let moved = u32_at(&pdata, unwind) as u32 + 2;
+    pdata[unwind..unwind + 4].copy_from_slice(&moved.to_le_bytes());
+    assert!(matches!(w.process.load(&pdata, "guest1.exe", &force), Err(LoadError::BadPdata(0))));
 
     assert!(matches!(w.process.load(&clean[..clean.len() / 2], "guest1.exe", &force), Err(LoadError::Truncated(_) | LoadError::BadSection(_) | LoadError::BadHeader(_))));
 

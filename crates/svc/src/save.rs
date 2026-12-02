@@ -229,7 +229,7 @@ unsafe extern "system" fn XGameSaveReadBlobDataAsync(
 
 unsafe extern "system" fn XGameSaveReadBlobDataResult(
     block: *mut XAsyncBlock,
-    size: u32,
+    size: usize,
     blobs: *mut XGameSaveBlob,
     count: *mut u32,
 ) -> Hresult {
@@ -242,13 +242,13 @@ unsafe extern "system" fn XGameSaveReadBlobDataResult(
     if hr < 0 {
         return hr;
     }
-    if need > size as usize {
+    if need > size {
         return E_GS_PROVIDED_BUFFER_TOO_SMALL;
     }
     let mut used = 0usize;
     let id = std::ptr::from_ref(&ID_READ).cast::<c_void>();
     // SAFETY: `blobs` is writable for `size >= need` bytes per the guest's contract; the engine checks the identity.
-    let hr = unsafe { t::XAsyncGetResult(block, id, size as usize, blobs.cast(), &mut used) };
+    let hr = unsafe { t::XAsyncGetResult(block, id, size, blobs.cast(), &mut used) };
     if hr < 0 {
         return hr;
     }

@@ -168,7 +168,7 @@ fn read(container: usize, names: &[*const c_char]) -> (i32, u32) {
     let mut size = 0usize;
     check!(XAsyncGetResultSize(b, &mut size) == 0 && size <= size_of::<[u64; 640]>());
     let mut count = 0u32;
-    check!(XGameSaveReadBlobDataResult(b, size as u32, RESULT.get().cast(), &mut count) == 0);
+    check!(XGameSaveReadBlobDataResult(b, size, RESULT.get().cast(), &mut count) == 0);
     (0, count)
 }
 

@@ -200,7 +200,12 @@ pub(crate) fn commit(dir: &Path, display: Option<&str>, ops: &[Op]) -> io::Resul
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    sweep(dir, &next)
+    // Committed: the new manifest is in place. A failed sweep only leaves unreferenced files, which the next open
+    // or commit sweeps, so it must not report the committed update as failed.
+    if let Err(e) = sweep(dir, &next) {
+        eprintln!("biscuit-svc: post-commit sweep of {} failed: {e}", dir.display());
+    }
+    Ok(())
 }
 
 /// Reads the named blobs (every blob, by name order, when `names` is `None`). A missing name is

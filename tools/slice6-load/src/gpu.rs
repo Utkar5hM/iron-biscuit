@@ -15,7 +15,7 @@ use biscuit_gpu::{BoundBuffer, Device, Slab, SparseBinder, SparseWindow, Submitt
 use biscuit_mem::page::{GuestPage, PageTable};
 use biscuit_mem::pool::PagePool;
 use biscuit_mem::remap::{Remap, RemapError, RemapOp, Target};
-use biscuit_mem::ring::Ring;
+use biscuit_mem::ring::{Ring, RingError};
 use biscuit_mem::timeline::{Completed, Point, QueueId, RetireAt};
 use biscuit_os::Xmem;
 use std::collections::BTreeSet;
@@ -226,6 +226,9 @@ impl<'d> Gpu<'d> {
     }
 
     /// One visibility boundary (V1): binds, then uploads, then one submission that waits the pages' bind epochs (I3).
+    /// Uploads are acknowledged only once the submission that reads them was accepted: on a full ring the rest stays
+    /// un-acked (the boundary marks it dirty again for the next one), and a failed recording or submit releases the
+    /// unsubmitted ring spans and acknowledges nothing.
     pub fn boundary(&mut self, xmem: &Xmem) -> Res<BoundaryStats> {
         let mut b = xmem.boundary(64);
         let mut stats = BoundaryStats { batches: b.binds().len(), ..BoundaryStats::default() };
@@ -234,41 +237,65 @@ impl<'d> Gpu<'d> {
             self.apply(&ops, true)?;
             b.ack_binds(1);
         }
-        let point = Point { queue: QueueId::MAIN, value: self.tl.peek_next() };
         let cb = self.cb()?;
         let (mut regions, mut waits) = (Vec::new(), RetireAt::NOW);
+        let mut recorded = 0;
         for i in 0..b.uploads().len() {
             let u = b.uploads()[i];
             let len = u64::from(u.pages) * PAGE;
-            let span = self.ring.reserve(len, 256).map_err(|e| format!("ring: {e}"))?;
+            let span = match self.ring.reserve(len, 256) {
+                Ok(span) => span,
+                Err(RingError::Full(_) | RingError::FullOpen) if recorded > 0 => break,
+                Err(e) => return Err(self.abort_ring(format!("ring: {e}").into())),
+            };
             // SAFETY: `u.src` is readable for `len` bytes while the boundary lives; the span was just reserved from the
             // ring, which hands it out only after every earlier GPU use of those bytes retired (`refresh`).
             let bytes = unsafe { std::slice::from_raw_parts(u.src, len as usize) };
             // SAFETY: the span lies inside the mapped ring memory; only this thread writes it.
-            unsafe { self.ring_mem.write(span.offset, bytes)? };
+            if let Err(e) = unsafe { self.ring_mem.write(span.offset, bytes) } {
+                return Err(self.abort_ring(e.into()));
+            }
             regions.push(vk::BufferCopy::default().src_offset(span.offset).dst_offset((u64::from(u.page.number()) - u64::from(self.first_page)) * PAGE).size(len));
             waits = waits.merge(self.epoch(u.page.number(), u.pages));
+            recorded += 1;
+        }
+        let point = match self.record_copy(cb, &regions, &waits) {
+            Ok(point) => point,
+            Err(e) => return Err(self.abort_ring(e)),
+        };
+        self.ring.close(RetireAt::NOW.after(point));
+        for u in &b.uploads()[..recorded] {
             for k in 0..u.pages {
                 if let Some(page) = GuestPage::new(u.page.number() + k) {
                     self.table.entry(page).written_at(point);
                 }
+                stats.pages += 1;
             }
-            b.ack_uploads(1);
-            stats.uploads += 1;
-            stats.pages += u.pages;
         }
+        b.ack_uploads(recorded);
+        stats.uploads = recorded;
         drop(b);
+        self.wait(point)?;
+        Ok(stats)
+    }
+
+    /// Ends `cb` with the ring-to-window copies and submits it behind `waits`.
+    fn record_copy(&mut self, cb: vk::CommandBuffer, regions: &[vk::BufferCopy], waits: &RetireAt) -> Res<Point> {
         // SAFETY: recording; the regions lie inside the ring buffer and inside the sparse window.
         unsafe {
             if !regions.is_empty() {
-                self.dev.device.cmd_copy_buffer(cb, self.ring_mem.buffer, self.window.buffer, &regions);
+                self.dev.device.cmd_copy_buffer(cb, self.ring_mem.buffer, self.window.buffer, regions);
             }
             self.dev.device.end_command_buffer(cb)?;
         }
-        let point = self.submit(cb, &waits)?;
-        self.ring.close(RetireAt::NOW.after(point));
-        self.wait(point)?;
-        Ok(stats)
+        self.submit(cb, waits)
+    }
+
+    /// Releases the ring spans reserved since the last close (nothing on the GPU reads them) and passes `e` on.
+    fn abort_ring(&mut self, e: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+        self.ring.close(RetireAt::NOW);
+        self.ring.retire(&self.done);
+        e
     }
 
     /// The I3 probe (spec 17 §5.1 V1 step 4): a harness-owned page of the window is bound by a bind that waits for a

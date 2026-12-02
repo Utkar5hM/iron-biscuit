@@ -5,6 +5,7 @@ use crate::{LoadError, ProcessOptions, TrapRecord};
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::Write as _;
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
@@ -14,6 +15,14 @@ const DLL_THREAD_DETACH: u32 = 3;
 
 static PROCESS: OnceLock<Process> = OnceLock::new();
 
+thread_local! {
+    /// Ids of the images whose `DLL_THREAD_ATTACH` (or `DLL_PROCESS_ATTACH`) already ran on this thread.
+    static ATTACHED: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+
+/// One slot-table entry: the module and export a trampoline slot stands for.
+type SlotMeta = (Box<str>, ExportKey);
+
 /// A shim module's opaque handle is the address of its record (never an image or a host module).
 #[derive(Debug)]
 pub(crate) struct ShimRecord {
@@ -22,6 +31,7 @@ pub(crate) struct ShimRecord {
 
 #[derive(Debug)]
 struct ImageRec {
+    id: u64,
     name: Box<str>,
     base: u64,
     size: u64,
@@ -39,10 +49,12 @@ pub struct Process {
     traps: AtomicU64,
     probes: AtomicU64,
     last: Mutex<Option<TrapRecord>>,
-    slots: Mutex<Vec<(Box<str>, ExportKey)>>,
+    /// Indexed by slot id; `None` entries belong to no loaded image and are reused by later loads.
+    slots: Mutex<Vec<Option<SlotMeta>>>,
     pub(crate) shims: Box<[ShimRecord]>,
     pub(crate) hosts: Mutex<Vec<(Box<str>, usize)>>,
     images: Mutex<Vec<ImageRec>>,
+    next_image: AtomicU64,
     donors: AtomicU32,
 }
 
@@ -80,6 +92,7 @@ pub fn install(registry: Registry, opts: ProcessOptions) -> Result<&'static Proc
         shims,
         hosts: Mutex::new(Vec::new()),
         images: Mutex::new(Vec::new()),
+        next_image: AtomicU64::new(1),
         donors: AtomicU32::new(0),
         reg: registry,
     };
@@ -93,34 +106,43 @@ pub fn installed() -> Option<&'static Process> {
 }
 
 impl Process {
-    /// Runs `DLL_THREAD_ATTACH` TLS callbacks of every attached image, in load order. Call it on every thread that
-    /// runs guest code (other than the primary one) before it does.
+    /// Runs the `DLL_THREAD_ATTACH` TLS callbacks of every attached image this thread has not attached to yet, in
+    /// load order. Idempotent per (thread, image): call it on every thread that runs guest code (other than the
+    /// primary one) before each dispatch, so a thread started before an image loaded still attaches to it.
     pub fn thread_attach(&self) {
-        self.notify(DLL_THREAD_ATTACH);
+        let mut calls = Vec::new();
+        {
+            let images = lock(&self.images);
+            ATTACHED.with_borrow_mut(|done| {
+                done.retain(|id| images.iter().any(|i| i.id == *id));
+                for i in images.iter().filter(|i| i.attached) {
+                    if !done.contains(&i.id) {
+                        done.push(i.id);
+                        calls.extend(i.callbacks.iter().map(|cb| (i.base, *cb)));
+                    }
+                }
+            });
+        }
+        run_callbacks(&calls, DLL_THREAD_ATTACH);
     }
 
-    /// Runs `DLL_THREAD_DETACH` TLS callbacks of every attached image, in reverse load order, after the thread's
-    /// last guest code.
+    /// Runs `DLL_THREAD_DETACH` TLS callbacks of the attached images this thread attached to, in reverse load order,
+    /// after the thread's last guest code. The thread attaches afresh on its next [`Process::thread_attach`].
     pub fn thread_detach(&self) {
-        self.notify(DLL_THREAD_DETACH);
-    }
-
-    fn notify(&self, reason: u32) {
-        let mut calls: Vec<(u64, u64)> = lock(&self.images)
-            .iter()
-            .filter(|i| i.attached)
-            .flat_map(|i| i.callbacks.iter().map(move |cb| (i.base, *cb)))
-            .collect();
-        if reason == DLL_THREAD_DETACH {
-            calls.reverse();
-        }
-        for (base, cb) in calls {
-            // SAFETY: `cb` is a relocated TLS callback validated inside a loaded image whose `process_attach` (an
-            // `unsafe` call that vouches for running its code) already ran; no lock is held across the call.
-            let f: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) = unsafe { std::mem::transmute(cb as usize) };
-            // SAFETY: as above; TLS callback signature `fn(base, reason, reserved)` [A PE/COFF].
-            unsafe { f(base as *mut c_void, reason, std::ptr::null_mut()) };
-        }
+        let mut calls: Vec<(u64, u64)> = {
+            let images = lock(&self.images);
+            ATTACHED.with_borrow_mut(|done| {
+                let calls = images
+                    .iter()
+                    .filter(|i| i.attached && done.contains(&i.id))
+                    .flat_map(|i| i.callbacks.iter().map(move |cb| (i.base, *cb)))
+                    .collect();
+                done.clear();
+                calls
+            })
+        };
+        calls.reverse();
+        run_callbacks(&calls, DLL_THREAD_DETACH);
     }
 
     /// Calls that reached a trampoline (at most one per process in practice: the first one ends it).
@@ -175,22 +197,36 @@ impl Process {
         self.log_line(&format!("biscuit-probe n={n} {dll}!{key} result=null error=ERROR_PROC_NOT_FOUND"));
     }
 
-    /// Appends slot metadata; returns the first new slot id.
-    pub(crate) fn add_slots(&self, new: &[(Box<str>, ExportKey)]) -> Result<u32, LoadError> {
-        let mut slots = lock(&self.slots);
-        let first = u32::try_from(slots.len()).map_err(|_| LoadError::Thunks(0))?;
-        u32::try_from(slots.len() + new.len()).map_err(|_| LoadError::Thunks(0))?;
-        slots.extend_from_slice(new);
-        Ok(first)
+    /// Stores slot metadata in the first run of free ids long enough (or at the end); returns the first slot id.
+    /// The caller owns `[first, first + new.len())` until [`Process::release_slots`].
+    pub(crate) fn add_slots(&self, new: &[SlotMeta]) -> Result<u32, LoadError> {
+        alloc_slots(&mut lock(&self.slots), new)
     }
 
-    pub(crate) fn slot(&self, id: u32) -> Option<(Box<str>, ExportKey)> {
-        lock(&self.slots).get(id as usize).cloned()
+    /// Frees the slot ids `[first, first + n)` of an unloaded (or failed) image and trims the table's free tail.
+    pub(crate) fn release_slots(&self, first: u32, n: u32) {
+        free_slots(&mut lock(&self.slots), first, n);
     }
 
-    pub(crate) fn register(&self, name: &str, base: u64, size: u64, callbacks: Vec<u64>) {
+    pub(crate) fn slot(&self, id: u32) -> Option<SlotMeta> {
+        lock(&self.slots).get(id as usize).cloned().flatten()
+    }
+
+    /// Records a loaded image; returns its process-unique id.
+    pub(crate) fn register(&self, name: &str, base: u64, size: u64, callbacks: Vec<u64>) -> u64 {
         let name = self.reg.canonical(name).unwrap_or_else(|| name.into());
-        lock(&self.images).push(ImageRec { name, base, size, callbacks, attached: false });
+        let id = self.next_image.fetch_add(1, Ordering::SeqCst);
+        lock(&self.images).push(ImageRec { id, name, base, size, callbacks, attached: false });
+        id
+    }
+
+    /// Marks image `id` as attached on the calling thread (the one that ran its `DLL_PROCESS_ATTACH`).
+    pub(crate) fn mark_thread_attached(id: u64) {
+        ATTACHED.with_borrow_mut(|done| {
+            if !done.contains(&id) {
+                done.push(id);
+            }
+        });
     }
 
     pub(crate) fn unregister(&self, base: u64) {
@@ -215,5 +251,77 @@ impl Process {
     /// Base of the loaded guest image containing `addr`.
     pub(crate) fn guest_containing(&self, addr: u64) -> Option<u64> {
         lock(&self.images).iter().find(|i| addr >= i.base && addr - i.base < i.size).map(|i| i.base)
+    }
+}
+
+/// Calls each `(base, callback)` with `reason`, holding no loader lock.
+fn run_callbacks(calls: &[(u64, u64)], reason: u32) {
+    for &(base, cb) in calls {
+        // SAFETY: `cb` is a relocated TLS callback validated inside a loaded image whose `process_attach` (an
+        // `unsafe` call that vouches for running its code) already ran; no lock is held across the call.
+        let f: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) = unsafe { std::mem::transmute(cb as usize) };
+        // SAFETY: as above; TLS callback signature `fn(base, reason, reserved)` [A PE/COFF].
+        unsafe { f(base as *mut c_void, reason, std::ptr::null_mut()) };
+    }
+}
+
+fn alloc_slots(slots: &mut Vec<Option<SlotMeta>>, new: &[SlotMeta]) -> Result<u32, LoadError> {
+    let n = new.len();
+    if n == 0 {
+        return Ok(0);
+    }
+    let mut run = 0;
+    let mut start = None;
+    for (i, s) in slots.iter().enumerate() {
+        run = if s.is_none() { run + 1 } else { 0 };
+        if run == n {
+            start = Some(i + 1 - n);
+            break;
+        }
+    }
+    // No hole fits: extend the table, reusing its trailing free run.
+    let start = start.unwrap_or(slots.len() - run);
+    let first = u32::try_from(start).map_err(|_| LoadError::Thunks(0))?;
+    u32::try_from(start + n).map_err(|_| LoadError::Thunks(0))?;
+    if slots.len() < start + n {
+        slots.resize(start + n, None);
+    }
+    for (s, m) in slots[start..start + n].iter_mut().zip(new) {
+        *s = Some(m.clone());
+    }
+    Ok(first)
+}
+
+fn free_slots(slots: &mut Vec<Option<SlotMeta>>, first: u32, n: u32) {
+    if let Some(run) = slots.get_mut(first as usize..first as usize + n as usize) {
+        run.fill(None);
+    }
+    while slots.last().is_some_and(Option::is_none) {
+        slots.pop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slot_ids_are_reused_after_release() -> Result<(), LoadError> {
+        let meta = |k: u16| (Box::<str>::from("x.dll"), ExportKey::Ordinal(k));
+        let mut t = Vec::new();
+        let a = alloc_slots(&mut t, &[meta(1), meta(2)])?;
+        let b = alloc_slots(&mut t, &[meta(3)])?;
+        assert_eq!((a, b), (0, 2));
+        free_slots(&mut t, a, 2);
+        assert_eq!(alloc_slots(&mut t, &[meta(4)])?, 0, "a freed hole is reused");
+        for _ in 0..100 {
+            let c = alloc_slots(&mut t, &[meta(5), meta(6), meta(7)])?;
+            free_slots(&mut t, c, 3);
+        }
+        assert_eq!(t.len(), 3, "repeated load and unload never grows the table");
+        free_slots(&mut t, 0, 1);
+        free_slots(&mut t, b, 1);
+        assert!(t.is_empty());
+        Ok(())
     }
 }

@@ -3,6 +3,7 @@
 //! [`Image`] owns everything a load takes: the image reservation, the trampoline page run, the TLS donor and the
 //! registered function table. A failed load drops the partly built `Image`, which releases all of it.
 
+use crate::bind::SlotRange;
 use crate::pe::{self, Headers};
 use crate::process::{Process, installed};
 use crate::tls::Donor;
@@ -94,7 +95,10 @@ pub struct Image {
     thunks: Option<Region>,
     donor: Option<Donor>,
     table: usize,
-    registered: bool,
+    /// Process-unique id given at registration (0 before).
+    id: u64,
+    /// Trampoline slot ids `(first, count)` this image owns in the process slot table.
+    slots: SlotRange,
 }
 
 fn protection(chars: u32) -> PAGE_PROTECTION_FLAGS {
@@ -109,6 +113,21 @@ fn protection(chars: u32) -> PAGE_PROTECTION_FLAGS {
         (false, true, false) => PAGE_READONLY,
         (false, false, false) => PAGE_NOACCESS,
     }
+}
+
+/// Whether `[rva, rva + len)` lies inside one region that is readable under the protections the load applies.
+fn readable(hdr: &Headers, rva: u32, len: u32) -> bool {
+    let end = u64::from(rva) + u64::from(len);
+    let first = hdr.sections.first().map_or(hdr.size_of_image, |s| s.va);
+    if end <= u64::from(first) {
+        return true; // the headers, mapped `PAGE_READONLY`
+    }
+    hdr.sections.iter().any(|s| {
+        let limit = u64::from(s.va) + pe::align_up(u64::from(s.vsize), u64::from(hdr.section_alignment));
+        rva >= s.va
+            && end <= limit
+            && matches!(protection(s.chars), PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)
+    })
 }
 
 fn reserve(hdr: &Headers, policy: BasePolicy) -> Result<Region, LoadError> {
@@ -168,6 +187,8 @@ impl Image {
         // SAFETY: forwarded caller contract.
         unsafe { self.run_callbacks(DLL_PROCESS_ATTACH) };
         if let Some(p) = installed() {
+            // This thread got `DLL_PROCESS_ATTACH`; `thread_attach` on it must not add `DLL_THREAD_ATTACH`.
+            Process::mark_thread_attached(self.id);
             p.set_attached(self.base(), true);
         }
     }
@@ -195,12 +216,15 @@ impl Image {
 
     fn release(&mut self) -> Result<(), LoadError> {
         let mut first: Option<LoadError> = None;
-        if self.registered {
-            if let Some(p) = installed() {
+        if let Some(p) = installed() {
+            if self.id != 0 {
                 p.unregister(self.base());
             }
-            self.registered = false;
+            if self.slots.1 != 0 {
+                p.release_slots(self.slots.0, self.slots.1);
+            }
         }
+        (self.id, self.slots) = (0, (0, 0));
         if self.table != 0 {
             // SAFETY: the table pointer we registered with `RtlAddFunctionTable` and still own.
             let ok = unsafe { RtlDeleteFunctionTable(self.table as *const IMAGE_RUNTIME_FUNCTION_ENTRY) };
@@ -257,7 +281,8 @@ impl Process {
             thunks: None,
             donor: None,
             table: 0,
-            registered: false,
+            id: 0,
+            slots: (0, 0),
         };
         // SAFETY: the region is ours, committed read-write, `SizeOfImage` bytes long, and nothing else refers to it
         // until the load returns; `mem` is not used after the protection step below.
@@ -271,15 +296,16 @@ impl Process {
         img.stats.map = lap();
 
         let delta = base.wrapping_sub(hdr.image_base);
-        if delta != 0 && (hdr.characteristics & pe::RELOCS_STRIPPED != 0 || hdr.dirs[pe::DIR_RELOC].0 == 0) {
+        // A displaced image needs a non-empty relocation directory (absent and empty both mean "cannot move").
+        if delta != 0 && (hdr.characteristics & pe::RELOCS_STRIPPED != 0 || hdr.dirs[pe::DIR_RELOC].1 == 0) {
             return Err(LoadError::NotRelocatable);
         }
         img.stats.relocs = pe::relocate(mem, &hdr, delta)?;
         img.stats.reloc = lap();
 
         let (thunks, imports, slots) = self.bind_image(mem, &hdr)?;
-        img.thunks = thunks;
-        (img.stats.imports, img.stats.trampolines) = (imports, slots);
+        (img.thunks, img.slots) = (thunks, slots);
+        (img.stats.imports, img.stats.trampolines) = (imports, u64::from(slots.1));
         img.stats.bind = lap();
 
         if let Some(tls) = pe::tls(mem, &hdr, base)? {
@@ -292,7 +318,7 @@ impl Process {
             }
         }
         img.stats.tls = lap();
-        let pdata = pe::pdata(mem, &hdr)?;
+        let pdata = pe::pdata(mem, &hdr, |rva, len| readable(&hdr, rva, len))?;
         img.stats.unwind = lap();
 
         let mut old: PAGE_PROTECTION_FLAGS = 0;
@@ -322,8 +348,7 @@ impl Process {
         }
         img.stats.unwind += lap();
 
-        self.register(name, base, img.size(), img.callbacks.clone());
-        img.registered = true;
+        img.id = self.register(name, base, img.size(), img.callbacks.clone());
         Ok(img)
     }
 }
