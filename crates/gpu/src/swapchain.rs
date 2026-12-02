@@ -389,15 +389,18 @@ impl Swapchain {
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => return Ok(Recreated::Retry),
             Err(e) => return Err(Error::Vk(e)),
         };
+        // `vkCreateSwapchainKHR` with `oldSwapchain` permanently retires `old` on success (VUID 01933), even if `fill` fails.
+        if let Some(old) = self.live.take() {
+            self.retired.push(old.uses, old);
+        }
+        self.dirty = true;
         let mut g = Generation { swapchain, images: Vec::new(), views: Vec::new(), present: Vec::new(), acquire: Vec::new(), slots: AcquireSlots::new(0), uses: RetireAt::NOW, extent };
         if let Err(e) = self.fill(&mut g) {
             // SAFETY: nothing was submitted against the new generation.
             unsafe { destroy_generation(&self.device, sc_fns, g) };
             return Err(e);
         }
-        if let Some(old) = self.live.replace(g) {
-            self.retired.push(old.uses, old);
-        }
+        self.live = Some(g);
         self.generation = self.generation.wrapping_add(1);
         self.dirty = false;
         Ok(Recreated::Created)

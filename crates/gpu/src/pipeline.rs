@@ -615,8 +615,20 @@ impl<B: Backend> Engine<B> {
             r.map.insert(desc.clone(), id);
             id
         };
-        lock(&c.queue).jobs.push_back(id);
-        c.work.notify_one();
+        let stopped = {
+            let mut q = lock(&c.queue);
+            if q.stop {
+                true
+            } else {
+                q.jobs.push_back(id);
+                false
+            }
+        };
+        if stopped {
+            c.finish(id, Built::failed(CANCELLED));
+        } else {
+            c.work.notify_one();
+        }
         Ok(PipelineId(id))
     }
 

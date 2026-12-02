@@ -26,12 +26,14 @@ mod shaders;
 mod stats;
 mod tex;
 mod verify;
+#[allow(dead_code)]
 #[path = "../../oracle/src/elf.rs"]
 mod elf;
 // Shared with the oracle; this harness uses only its code-object path, not every result field it reports.
 #[allow(dead_code)]
 #[path = "../../oracle/src/gpu.rs"]
 mod oracle_gpu;
+#[allow(dead_code)]
 #[path = "../../oracle/src/pal.rs"]
 mod pal;
 
