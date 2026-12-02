@@ -1,6 +1,7 @@
-//! `biscuit_mem::remap::BindQueue` over `vkQueueBindSparse`.
+//! `biscuit_mem::remap::BindQueue` over `vkQueueBindSparse`, plus sparse texture binds ([`SparseBinder::bind_image`],
+//! spec 12 §8) from the same slab registry and bind timeline.
 //!
-//! One binder serves one sparse window. It submits on the device's work queue by default. Binds are ordered against
+//! One binder serves one sparse window (and any number of sparse texture images). It submits on the device's work queue by default. Binds are ordered against
 //! work and against each other only through timeline waits, on any queue (`vkQueueBindSparse` has no implicit order
 //! with `vkQueueSubmit` or other binds), so binds signal a dedicated bind timeline (`set_bind_timeline`) that no submit
 //! signals, and `Remap` chains each bind to the previous one. A separate queue (`Device::bind_queue`, via
@@ -11,8 +12,9 @@
 
 use crate::device::{Device, DeviceOwner};
 use crate::memory::{SparseWindow, WINDOW_PAGE};
+use crate::texture::{ImageTile, ResidentImage, TailPage};
 use ash::vk;
-use biscuit_mem::page::GuestPage;
+use biscuit_mem::page::{GuestPage, Slot};
 use biscuit_mem::remap::{BindBatch, BindError, BindQueue};
 use biscuit_mem::timeline::{MAX_QUEUES, Point, QueueId, RetireAt};
 use std::sync::Arc;
@@ -70,6 +72,87 @@ impl SparseBinder {
         self.set_timeline(queue, semaphore);
         self.bind_timeline = Some(queue);
     }
+
+    /// Memory and offset of `size` bytes at `slot` in its registered slab.
+    fn slab_range(&self, slot: Slot, size: u64) -> Result<(vk::DeviceMemory, u64), BindError> {
+        let (memory, bytes) = self.slabs.get(usize::from(slot.slab())).copied().filter(|(m, _)| *m != vk::DeviceMemory::null()).ok_or(BindError::Invalid("slab not registered"))?;
+        if slot.offset().checked_add(size).is_none_or(|end| end > bytes) {
+            return Err(BindError::Invalid("range beyond the slab"));
+        }
+        Ok((memory, slot.offset()))
+    }
+
+    /// Wait semaphores and values for `waits`, and the signal semaphore of `signal` (which must be the bind timeline).
+    fn semaphores(&self, waits: &RetireAt, signal: Point) -> Result<(Vec<vk::Semaphore>, Vec<u64>, vk::Semaphore), BindError> {
+        if Some(signal.queue) != self.bind_timeline {
+            return Err(BindError::Invalid("signal not on the bind timeline"));
+        }
+        let (mut sems, mut vals) = (Vec::new(), Vec::new());
+        for (q, sem) in self.timelines.iter().enumerate() {
+            let Some(id) = u8::try_from(q).ok().and_then(QueueId::new) else { continue };
+            let v = waits.value(id);
+            if v > 0 {
+                if *sem == vk::Semaphore::null() {
+                    return Err(BindError::Invalid("wait on a queue with no timeline"));
+                }
+                sems.push(*sem);
+                vals.push(v);
+            }
+        }
+        let signal_sem = self.timelines[signal.queue.index()];
+        if signal_sem == vk::Semaphore::null() {
+            return Err(BindError::Invalid("signal on a queue with no timeline"));
+        }
+        Ok((sems, vals, signal_sem))
+    }
+
+    /// Binds (`slot`) or unbinds (`None`) 64 KiB `tiles` of non-tail mips and `tail` pages of the Vulkan mip tail of a
+    /// sparse `image`, waiting for `waits` (an unbind waits the image's last-use `RetireAt`) and signalling `signal` on
+    /// the bind timeline (I2). Work that copies into or samples the image waits that point (I3). Never blocks.
+    pub fn bind_image(&mut self, image: &ResidentImage, tiles: &[ImageTile], tail: &[TailPage], waits: &RetireAt, signal: Point) -> Result<(), BindError> {
+        if image.sparse().is_none() {
+            return Err(BindError::Invalid("image is not sparse-resident"));
+        }
+        let mut image_binds = Vec::with_capacity(tiles.len());
+        for t in tiles {
+            let b = image.tile_bind(t).ok_or(BindError::Invalid("tile outside the image's tiled mips"))?;
+            image_binds.push(match t.slot {
+                Some(s) => {
+                    let (memory, offset) = self.slab_range(s, WINDOW_PAGE)?;
+                    b.memory(memory).memory_offset(offset)
+                }
+                None => b,
+            });
+        }
+        let mut opaque_binds = Vec::with_capacity(tail.len());
+        for p in tail {
+            let off = image.tail_offset(p).ok_or(BindError::Invalid("page outside the image's mip tail"))?;
+            let b = vk::SparseMemoryBind::default().resource_offset(off).size(WINDOW_PAGE);
+            opaque_binds.push(match p.slot {
+                Some(s) => {
+                    let (memory, offset) = self.slab_range(s, WINDOW_PAGE)?;
+                    b.memory(memory).memory_offset(offset)
+                }
+                None => b,
+            });
+        }
+        let (wait_sems, wait_vals, signal_sem) = self.semaphores(waits, signal)?;
+        let (sig_sems, sig_vals) = ([signal_sem], [signal.value]);
+        let img = [vk::SparseImageMemoryBindInfo::default().image(image.image).binds(&image_binds)];
+        let opaque = [vk::SparseImageOpaqueMemoryBindInfo::default().image(image.image).binds(&opaque_binds)];
+        let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wait_vals).signal_semaphore_values(&sig_vals);
+        let mut info = vk::BindSparseInfo::default().wait_semaphores(&wait_sems).signal_semaphores(&sig_sems).push_next(&mut tl);
+        if !image_binds.is_empty() {
+            info = info.image_binds(&img);
+        }
+        if !opaque_binds.is_empty() {
+            info = info.image_opaque_binds(&opaque);
+        }
+        // SAFETY: the queue supports sparse binding; the image is a live sparse-resident image (checked above); slab
+        // memories and semaphores are live and owned by the caller; tile offsets/extents are granularity-aligned or
+        // reach the mip edge, tail offsets are 64 KiB pages inside the tail, memory offsets inside their slab (checked).
+        unsafe { self.device.queue_bind_sparse(self.queue, &[info], vk::Fence::null()) }.map_err(map_err)
+    }
 }
 
 fn map_err(e: vk::Result) -> BindError {
@@ -82,9 +165,6 @@ fn map_err(e: vk::Result) -> BindError {
 impl BindQueue for SparseBinder {
     fn enqueue(&mut self, batch: &BindBatch, waits: &RetireAt, signal: Point) -> Result<(), BindError> {
         let mut binds = Vec::with_capacity(batch.ranges.len());
-        if Some(signal.queue) != self.bind_timeline {
-            return Err(BindError::Invalid("signal not on the bind timeline"));
-        }
         for r in &batch.ranges {
             if r.pages == 0 {
                 return Err(BindError::Invalid("empty range"));
@@ -98,31 +178,13 @@ impl BindQueue for SparseBinder {
             let b = vk::SparseMemoryBind::default().resource_offset(u64::from(first) * WINDOW_PAGE).size(size);
             binds.push(match r.slot {
                 Some(s) => {
-                    let (memory, bytes) = self.slabs.get(usize::from(s.slab())).copied().filter(|(m, _)| *m != vk::DeviceMemory::null()).ok_or(BindError::Invalid("slab not registered"))?;
-                    if s.offset().checked_add(size).is_none_or(|end| end > bytes) {
-                        return Err(BindError::Invalid("range beyond the slab"));
-                    }
-                    b.memory(memory).memory_offset(s.offset())
+                    let (memory, offset) = self.slab_range(s, size)?;
+                    b.memory(memory).memory_offset(offset)
                 }
                 None => b,
             });
         }
-        let (mut wait_sems, mut wait_vals) = (Vec::new(), Vec::new());
-        for (q, sem) in self.timelines.iter().enumerate() {
-            let Some(id) = u8::try_from(q).ok().and_then(QueueId::new) else { continue };
-            let v = waits.value(id);
-            if v > 0 {
-                if *sem == vk::Semaphore::null() {
-                    return Err(BindError::Invalid("wait on a queue with no timeline"));
-                }
-                wait_sems.push(*sem);
-                wait_vals.push(v);
-            }
-        }
-        let signal_sem = self.timelines[signal.queue.index()];
-        if signal_sem == vk::Semaphore::null() {
-            return Err(BindError::Invalid("signal on a queue with no timeline"));
-        }
+        let (wait_sems, wait_vals, signal_sem) = self.semaphores(waits, signal)?;
         let (sig_sems, sig_vals) = ([signal_sem], [signal.value]);
         let buffer_binds = [vk::SparseBufferMemoryBindInfo::default().buffer(self.window).binds(&binds)];
         let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wait_vals).signal_semaphore_values(&sig_vals);

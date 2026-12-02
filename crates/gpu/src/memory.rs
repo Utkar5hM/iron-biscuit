@@ -10,12 +10,17 @@ use ash::vk;
 pub const WINDOW_PAGE: u64 = 64 * 1024;
 
 /// Usage of the window and ring buffers. `UNIFORM_BUFFER`: guest constant buffers are read from the window as UBOs,
-/// by push descriptor or by heap push address (VUID-vkCmdDraw-None-11438).
+/// by push descriptor or by heap push address (VUID-vkCmdDraw-None-11438). `VERTEX_BUFFER | INDEX_BUFFER |
+/// INDIRECT_BUFFER`: W pages back vertex, index, instance and indirect-draw buffers (spec 12 §8); `TRANSFER_SRC`:
+/// detile outputs are copied from W into texture slots (spec 12 §7).
 pub(crate) fn usage() -> vk::BufferUsageFlags {
     vk::BufferUsageFlags::TRANSFER_SRC
         | vk::BufferUsageFlags::TRANSFER_DST
         | vk::BufferUsageFlags::STORAGE_BUFFER
         | vk::BufferUsageFlags::UNIFORM_BUFFER
+        | vk::BufferUsageFlags::VERTEX_BUFFER
+        | vk::BufferUsageFlags::INDEX_BUFFER
+        | vk::BufferUsageFlags::INDIRECT_BUFFER
         | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
 }
 

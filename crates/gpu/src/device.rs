@@ -282,6 +282,9 @@ impl Device {
             have12.shader_subgroup_extended_types != 0,
             have12.subgroup_broadcast_dynamic_id != 0,
         );
+        // Lifted SPIR-V (Slice 3) declares the `VulkanMemoryModel` capability (VUID-VkShaderModuleCreateInfo-pCode-08740).
+        let mm = have12.vulkan_memory_model != 0;
+        let mm_device = mm && have12.vulkan_memory_model_device_scope != 0;
         let heap = heap_ext && have_heap.descriptor_heap != 0;
         let unified = unified_ext && have_unified.unified_image_layouts != 0;
         if push {
@@ -313,7 +316,9 @@ impl Device {
             .buffer_device_address(true)
             .timeline_semaphore(true)
             .shader_subgroup_extended_types(extended_types)
-            .subgroup_broadcast_dynamic_id(broadcast_dyn);
+            .subgroup_broadcast_dynamic_id(broadcast_dyn)
+            .vulkan_memory_model(mm)
+            .vulkan_memory_model_device_scope(mm_device);
         // Required by `qualify`: every Slice 2 draw records into `vkCmdBeginRendering`
         // (VUID-vkCmdBeginRendering-dynamicRendering-06446); every Slice 4 barrier and submit is sync2 (spec 12 §7).
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default()

@@ -1,0 +1,63 @@
+#version 460
+// GFX10.3 64KB-block / linear detile (spec 12 §3 E1/E2/E4/E5, §5 ABI). Built by `cargo xtask shaders` into
+// `detile.comp.spv` (glslc, SDK 1.4.363), validated with spirv-val vulkan1.3 and vulkan1.4.
+// One invocation per destination element; no subgroup ops, LDS or barriers (wave-size independent).
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer E4 { uint v; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer E8 { uvec2 v; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer E16 { uvec4 v; };
+
+// 128 bytes, std430 offsets as in spec 12 §5.
+layout(push_constant, std430) uniform Push {
+    uint64_t src;           // 0: BDA of the staging span of one (mip, slice) region
+    uint64_t dst;           // 8: BDA of the W linear output
+    uint base;              // 16: region-relative offset (0, or the tail block in its span)
+    uint dst_row_pitch;     // 20: bytes
+    uint extent;            // 24: ex | ey << 16 (elements)
+    uint tail;              // 28: tail_x | tail_y << 16 (0 unless a tail mip)
+    uint row;               // 32: row_blocks (64KB) or pitch in elements (linear)
+    uint xor_mask;          // 36: pre-shifted into address bits [8, 16)
+    uint shape;             // 40: bpe_log2 [3:0], bw_log2 [7:4], bh_log2 [11:8], linear [12]
+    uint reserved[5];       // 44..64
+    uint eq[16];            // 64..128: eq_x[k] | eq_y[k] << 16
+} pc;
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (x >= (pc.extent & 0xFFFFu) || y >= (pc.extent >> 16)) {
+        return;
+    }
+    uint bpe_log2 = pc.shape & 0xFu;
+    uint64_t addr;
+    if ((pc.shape & 0x1000u) != 0u) {
+        // E5: linear, pitch in elements.
+        addr = uint64_t(pc.base) + ((uint64_t(y) * uint64_t(pc.row) + uint64_t(x)) << bpe_log2);
+    } else {
+        // E1/E2/E4: 64 KiB blocks; tail mips offset the coordinate inside the tail block (blk = 0 there).
+        uvec2 c = uvec2(x + (pc.tail & 0xFFFFu), y + (pc.tail >> 16));
+        uint blk_x = c.x >> ((pc.shape >> 4) & 0xFu);
+        uint blk_y = c.y >> ((pc.shape >> 8) & 0xFu);
+        uint in_blk = 0u;
+        for (uint k = bpe_log2; k < 16u; ++k) {
+            uint e = pc.eq[k];
+            uint bit = uint(bitCount(c.x & (e & 0xFFFFu)) ^ bitCount(c.y & (e >> 16))) & 1u;
+            in_blk |= bit << k;
+        }
+        in_blk ^= pc.xor_mask;
+        addr = uint64_t(pc.base) + ((uint64_t(blk_y) * uint64_t(pc.row) + uint64_t(blk_x)) << 16) + uint64_t(in_blk);
+    }
+    uint64_t from = pc.src + addr;
+    uint64_t to = pc.dst + uint64_t(y) * uint64_t(pc.dst_row_pitch) + (uint64_t(x) << bpe_log2);
+    if (bpe_log2 == 4u) {
+        E16(to).v = E16(from).v;
+    } else if (bpe_log2 == 3u) {
+        E8(to).v = E8(from).v;
+    } else {
+        E4(to).v = E4(from).v;
+    }
+}

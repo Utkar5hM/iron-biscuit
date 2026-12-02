@@ -1,0 +1,24 @@
+[package]
+name = "biscuit-slice4-load"
+description = "Slice 4 gate harness (Stage 4C): GPU detile parity (T1), end-to-end streamed frames against a reference path, planted faults and benchmarks. Not part of the runtime."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "slice4-load"
+path = "src/main.rs"
+
+[dependencies]
+ash.workspace = true
+biscuit-frame = { path = "../../crates/frame" }
+biscuit-gpu = { path = "../../crates/gpu" }
+biscuit-isa = { path = "../../crates/isa" }
+biscuit-lift = { path = "../../crates/lift" }
+biscuit-mem = { path = "../../crates/mem" }
+biscuit-stream = { path = "../../crates/stream" }
+
+[lints]
+workspace = true

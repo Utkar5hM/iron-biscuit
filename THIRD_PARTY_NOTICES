@@ -33,3 +33,34 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
 COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+================================================================================================================
+AMD AddrLib (Mesa, src/amd/addrlib), GFX10.3 64 KiB swizzle equation tables
+================================================================================================================
+
+Used by:     crates/stream/src/tile/eq_gfx1030.rs (equation masks, pipe/bank and slice XOR patterns, mip-tail slot
+             tables for SW_64KB_S / SW_64KB_D / SW_64KB_R_X at 4, 8 and 16 bytes per element).
+Source:      Mesa, https://gitlab.freedesktop.org/mesa/mesa, commit 027a31ca1897149e4a999e5fd5f2dc0b61bfc1b7,
+             directory src/amd/addrlib (not vendored; compiled only by tools/addrlib-sys).
+Generated:   `cargo run --release -p biscuit-addrlib-sys -- --emit-equations`, by unit-vector address probes of the
+             public AddrLib interface on chip family 0x8f, revision 0x28, gb_addr_config 0x444 (Navi21, RB+). No
+             AddrLib source is transcribed; the table values are probe outputs.
+SHA-256:     844388ca2ae61b445ef04a2b9b1c0eba112022755b07a47ffb115aaa63cb8352 (body of the generated file, below its
+             header, as recorded in that header).
+Provenance:  tier [B] (independent open source with synthetic inputs), confirmed by the Stage 4A oracle sweep.
+License:     MIT (SPDX-License-Identifier: MIT in every AddrLib source file).
+
+Copyright (C) 2007-2026 Advanced Micro Devices, Inc. All rights reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit
+persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the
+Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

@@ -1,0 +1,2 @@
+# The committed detile SPIR-V is rebuilt and compared byte for byte by `cargo xtask check` (spec 12 §1).
+!detile.comp.spv

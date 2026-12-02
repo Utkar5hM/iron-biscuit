@@ -1,0 +1,92 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+// Spec 12 §9 P1 "instgen": the lifted compute kernel. INTEGER-ONLY (hash + range reduction by umulExtended), no loops, no
+// barriers/LDS/subgroup ops, no runtime division (AMD lowers it through v_rcp_iflag_f32). Same BDA-push ABI as the Slice 3
+// oracle corpus: 32 B push block = four device addresses (user SGPRs), 64-thread groups, dispatch (4,1,1).
+//   glslc --target-env=vulkan1.3 -O instgen.comp -o instgen.comp.spv
+//
+// FrameRef (16-aligned): frame_idx, live_count, 2 reserved words, seed (4 words), then the live table inline at byte 32:
+// live_count entries of 8 words {tex_slot, resident_min_lod, max_lod, width, height, layers, fmt_kind, 0}. Inline, not a
+// pointer: every address the lifted code uses is a push root plus an offset (biscuit-lift does not chase loaded pointers).
+//   Precondition: resident_min_lod <= max_lod (textures with nothing resident are not in the table).
+// Instance record (8 words): [0] x0 | y0 << 16, [1] w | h << 16 (whole pixels in 1024x576), [2] tex_slot, [3] lod
+//   (>= resident_min_lod), [4] layer, [5] fmt_kind, [6] seed_tag, [7] 0. live_count == 0 emits empty (w = h = 0) quads.
+// Index buffer: 256 quads x 6 u32 = 1536; entry = quad * 4 + corner (0=TL 1=TR 2=BL 3=BR), triangles (0,1,2) (2,1,3).
+// Indirect command (5 words): indexCount 1536, instanceCount 1, firstIndex 0, vertexOffset 0, firstInstance 0.
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer FrameRef { uint frame_idx; uint live_count; uvec2 reserved; uvec4 seed; uint live[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer OutRef { uint w[]; };
+layout(push_constant) uniform P { uvec2 frame_addr; uvec2 inst_addr; uvec2 index_addr; uvec2 draw_addr; } pc;
+
+uint mix32(uint x) {
+    x ^= x >> 16u; x *= 0x7feb352du;
+    x ^= x >> 15u; x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+// floor(h * n / 2^32): uniform value in [0, n), 0 when n == 0.
+uint rng(uint h, uint n) {
+    uint hi, lo;
+    umulExtended(h, n, hi, lo);
+    return hi;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= 256u) return;
+    FrameRef fr = FrameRef(pc.frame_addr);
+    uint live = min(fr.live_count, 64u); // the live table holds at most 64 entries (spec 12 §9 P0)
+    uint h0 = mix32(fr.seed.x ^ (fr.frame_idx * 0x9e3779b9u) ^ (i * 0x85ebca6bu) ^ fr.seed.y);
+    uint h1 = mix32(h0 + fr.seed.z);
+    uint h2 = mix32(h1 + 0x9e3779b9u);
+    uint h3 = mix32(h2 + fr.seed.w);
+    uint h4 = mix32(h3 + 0x9e3779b9u);
+    uint h5 = mix32(h4 + 0x9e3779b9u);
+    uint h6 = mix32(h5 + 0x9e3779b9u);
+
+    uint x0 = 0u, y0 = 0u, rw = 0u, rh = 0u, slot = 0u, lod = 0u, layer = 0u, fmt = 0u, tag = 0u;
+    if (live != 0u) {
+        uint e = rng(h0, live) * 8u;
+        slot = fr.live[e + 0u];
+        uint rmin = fr.live[e + 1u];
+        uint maxl = fr.live[e + 2u];
+        layer = rng(h2, fr.live[e + 5u]);
+        fmt = fr.live[e + 6u];
+        lod = max(min(rng(h1, maxl + 1u), maxl), rmin);
+        rw = 16u + rng(h3, 241u);
+        rh = 16u + rng(h4, 145u);
+        x0 = rng(h5, 1024u - rw);
+        y0 = rng(h6, 576u - rh);
+        tag = mix32(h6 ^ fr.live[e + 3u] ^ (fr.live[e + 4u] << 16u));
+    }
+
+    OutRef inst = OutRef(pc.inst_addr);
+    uint o = i * 8u;
+    inst.w[o + 0u] = x0 | (y0 << 16u);
+    inst.w[o + 1u] = rw | (rh << 16u);
+    inst.w[o + 2u] = slot;
+    inst.w[o + 3u] = lod;
+    inst.w[o + 4u] = layer;
+    inst.w[o + 5u] = fmt;
+    inst.w[o + 6u] = tag;
+    inst.w[o + 7u] = 0u;
+
+    OutRef idx = OutRef(pc.index_addr);
+    uint b = i * 4u, k = i * 6u;
+    idx.w[k + 0u] = b;
+    idx.w[k + 1u] = b + 1u;
+    idx.w[k + 2u] = b + 2u;
+    idx.w[k + 3u] = b + 2u;
+    idx.w[k + 4u] = b + 1u;
+    idx.w[k + 5u] = b + 3u;
+
+    if (i == 0u) {
+        OutRef draw = OutRef(pc.draw_addr);
+        draw.w[0] = 1536u;
+        draw.w[1] = 1u;
+        draw.w[2] = 0u;
+        draw.w[3] = 0u;
+        draw.w[4] = 0u;
+    }
+}

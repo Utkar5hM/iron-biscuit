@@ -61,10 +61,10 @@ Classic `VkPipelineLayout`, no sets, one 128 B push range (Vulkan's minimum `max
 | host → detile | none: the submit is the host→device domain operation [A]; flush first if non-coherent | staging written before `vkQueueSubmit2` |
 | W out reuse → detile | `frame::track` `SlotWriters` decides (WAR: execution only; WAW: barrier) | W outputs are I10 slots |
 | **B1** detile → copy | `COMPUTE_SHADER / SHADER_STORAGE_WRITE` → `COPY / TRANSFER_READ` | buffer barrier on the W range |
-| **B2** image prep | `NONE` (fresh) or `FRAGMENT_SHADER / SHADER_SAMPLED_READ` (recycled) → `COPY / TRANSFER_WRITE` | `UNDEFINED → TRANSFER_DST_OPTIMAL`; `GENERAL` if unified layouts |
+| **B2** image prep | `FRAGMENT_SHADER / SHADER_SAMPLED_READ` → `COPY / TRANSFER_WRITE`, per uploaded mip range | from the sampled layout: every image is initialised `UNDEFINED →` sampled layout at creation (all mips, dst `FRAGMENT_SHADER`); `→ TRANSFER_DST_OPTIMAL`, `GENERAL` if unified |
 | copy | `vkCmdCopyBufferToImage2`; offsets multiple of 8/16 (BCn), 4 (D32, DEPTH aspect) | D32 copies only on a GRAPHICS-family queue [A] |
 | **B3** copy → sample | `COPY / TRANSFER_WRITE` → `FRAGMENT_SHADER / SHADER_SAMPLED_READ` | `→ SHADER_READ_ONLY_OPTIMAL` (or `GENERAL`) |
-| **B4** instgen → draw | `COMPUTE_SHADER / SHADER_STORAGE_WRITE` → `VERTEX_ATTRIBUTE_INPUT\|INDEX_INPUT\|DRAW_INDIRECT` / matching reads | §9 P1 |
+| **B4** instgen → draw | `COMPUTE_SHADER / SHADER_STORAGE_WRITE` → `VERTEX_ATTRIBUTE_INPUT\|INDEX_INPUT\|DRAW_INDIRECT\|VERTEX_SHADER` / matching reads + `SHADER_STORAGE_READ` | §9 P1; the VS reads instance records by BDA |
 | RT → readback | `COLOR_ATTACHMENT_OUTPUT / COLOR_ATTACHMENT_WRITE` → `COPY / TRANSFER_READ`; then `COPY` → `HOST / HOST_READ` | CPU reads after the polled point |
 - **Queues**: default = the single work queue (binds on it too, spec 06 §6). Async option = `Device::async_queue`, queue 2 of the *same family* (queue 1 = binds) when `queueCount` ≥ 3: detile + colour copies signal its timeline at `COPY`, the graphics submit waits at `FRAGMENT_SHADER` (semaphore = full memory dependency, no QFOT). Off on AMD by default (spec 06 §6), re-validated per driver.
 - **QFOT** (spec'd, built only if 4A shows a separate-family win): detile and copy share one family (the EXCLUSIVE W window never changes family); only images transfer: release `COPY → NONE` + acquire `NONE → FRAGMENT_SHADER`, identical layouts, plus a semaphore.
@@ -72,12 +72,13 @@ Classic `VkPipelineLayout`, no sets, one 128 B push range (Vulkan's minimum `max
 
 ## 8. Residency over Slice 1
 - W pages (detile outputs, vertex/index/instance/indirect buffers) come and go through `Remap` `Alloc`/`Unbind`, enqueued a frame ahead (spec 06 §4). 4B adds `VERTEX_BUFFER | INDEX_BUFFER | INDIRECT_BUFFER` to the window usage.
-- Textures: sparse-resident `VkImage` when `sparseResidencyImage2D`, the standard 2D block shape and image `memoryTypeBits ∩` slab type hold [M 4A]; tiles = `PagePool` slots (64 KiB = Vulkan standard sparse block), bound by `SparseBinder` image binds on the bind timeline (I2), Vulkan mip tail bound opaque. Mips stream coarse → fine; instance data carries `resident_min_lod` and the FS fetches only resident levels (never relies on `residencyNonResidentStrict`). Unbind waits the image's last-use `RetireAt`. Else (D32, or caps absent) one non-sparse image per slot, same lifecycle. Vulkan's sparse mip tail (host image memory) and the GFX10 tail of §3 (guest layout) are unrelated.
+- Textures: sparse-resident `VkImage` when `sparseResidencyImage2D`, the standard 2D block shape and image `memoryTypeBits ∩` slab type hold [M 4A]; tiles = `PagePool` slots (64 KiB = Vulkan standard sparse block), bound by `SparseBinder` image binds on the bind timeline (I2), Vulkan mip tail bound opaque. Mips stream coarse → fine; instance data carries `resident_min_lod` and the FS fetches only resident levels (never relies on `residencyNonResidentStrict`). Unbind waits the image's last-use `RetireAt`. Else (D32, or caps absent) one non-sparse image per slot, same lifecycle.
+  **[M 4C]** an image with a non-tail mip whose *texel* extent is under one sparse block stays plain: on RTX 5070 / 621.47, BC7 1312×1023 (mip 2 = 328×255) and BC5 852×255×5 (mip 0), 256×256 blocks, sample other bytes than copies write and read back (RT_A ≠ RT_B from frame 815, with heap or push descriptors, partially or fully bound; plain images and AMD exact). Vulkan's sparse mip tail (host image memory) and the GFX10 tail of §3 (guest layout) are unrelated.
 
 ## 9. Stage 4C frame graph (`tools/slice4-load`)
 Slice 3 cannot lift graphics stages (`VINTRP`/`EXP` refused, spec 11 §1); adding them grows `isa`/`lift` and needs NGG export lowering, so it is deferred. The lifted shader is a **compute "instgen" kernel**: our GLSL, compiled to gfx1030 on the AMD iGPU via the `oracle` code-object path (`VK_AMD_shader_info` `.text` + PAL entry ABI, spec 11 §5), lifted by `biscuit-lift` per GPU (`Native32`/`Native64` iGPU, `Native32`/`Paired64` RTX), `spirv-val` 1.3 + 1.4. It is **integer-only** (hash + fixed point) so frame equality is not hostage to FP contraction, denormals or NaN payloads (spec 11 §4). Per frame:
 - **P0 host**: poll timelines; `Ring::retire`; reclaim pool/heap slots; advance requests (≤ 4 new per frame from §2, dims ≤ 2048 px, lifetimes 8–64 frames, ≤ 64 live textures); `Remap` for W growth and eviction.
-- **P1 lifted instgen** (BDA push per its `EntryAbi`): reads frame bank + seeds, writes 256 instance records (fixed-point quad, texture index, lod ≥ `resident_min_lod`, layer), the index buffer and one `VkDrawIndexedIndirectCommand` into W; then B4.
+- **P1 lifted instgen** (BDA push per its `EntryAbi`): reads frame bank + seeds + the live table **inline** in `FrameRef` (`biscuit-lift` resolves only push-root + offset addresses, not pointers loaded from memory), writes 256 instance records (fixed-point quad, texture index, lod ≥ `resident_min_lod`, layer), the index buffer and one `VkDrawIndexedIndirectCommand` into W; then B4.
 - **P2 detile** of this frame's spans → W; **P3 copy** to texture slots; B1–B3.
 - **P4 graphics**: `vkCmdBeginRendering`, colour `R8G8B8A8_UNORM` 1024×576 + `D32_SFLOAT` depth (clear, `LESS`), host VS/FS (glslc, tool-side), `vkCmdDrawIndexedIndirect` from W. Frame constants on the Slice 2 path (`HeapPushAddress` RTX / `PushUbo` iGPU); textures via heap slots (RTX) / `PushImages` ≤ 8 per draw (iGPU). FS uses `texelFetch` only (no filtering): pixels are exact texel copies.
 - **P5 readback** of colour + depth. **Reference path B** (same device, own RT): textures uploaded from `tile::detile` output by plain copies, instgen from the same GLSL via glslc. Pass: RT_A == RT_B byte-exact every frame; sampled detile outputs == CPU.
@@ -85,9 +86,10 @@ Slice 3 cannot lift graphics stages (`VINTRP`/`EXP` refused, spec 11 §1); addin
 ## 10. Planted faults (each must be detected; VVL + SyncVal, implicit layers off)
 | Flag | Plant | Required detection |
 |---|---|---|
-| `--plant-transfer-hazard` | drop B3 (same queue) | `SYNC-HAZARD-READ-AFTER-WRITE` ≥ 1 per planted frame |
-| `--plant-staging-reuse` | `Ring::retire` with a forged `Completed`; detile submit gated on a host-signalled value (spec 06 check 3) | readback ≠ CPU on ≥ 1 texel per planted request (SyncVal cannot see host writes) |
+| `--plant-transfer-hazard` | drop B3 (same queue; layout-only barrier `COPY → NONE` when the layout changes); always push descriptors + plain A (heap devices switch, logged) | `SYNC-HAZARD-READ-AFTER-WRITE` after every planted frame with an upload |
+| `--plant-staging-reuse` | `Ring::retire` with a forged `Completed`; detile submit gated on a host-signalled value (spec 06 check 3), with a `HOST / HOST_WRITE → COMPUTE_SHADER / SHADER_STORAGE_READ` barrier on staging before its detiles | readback ≠ CPU on ≥ 1 texel per planted request (SyncVal cannot see host writes); a planted region never skips the W-check (error) |
 | `--plant-bad-swizzle` | R_X: `pbx ^ 1`; S/D: swap two `eq` rows | T1 mismatch in every planted dispatch; 0 VVL messages (invisible to validation) |
+- **[M 4C/4D] SyncVal reach (SDK 1.4.363)**: draw-time descriptor reads are checked only with `syncval_shader_accesses_heuristic` (the harness enables it; 0 false positives on either GPU); **sparse-resident images and descriptor-heap sampling are not tracked** (a blind spot of the layer, not of our barriers). So the hazard plant never runs on either: on a heap device (RTX) it uses `PushImages` + plain A + a push-descriptor UBO at the bank offset (RTX `minUniformBufferOffsetAlignment` 64 rules out `PushUbo`'s 16 B rebase-free path; bank offsets are 1 KiB multiples). Only push-descriptor frames count as checkable; production RTX frames (heap + sparse A) remain outside SyncVal's reach. **4D (32 frames each)**: hazard RTX 32/32 and AMD 32/32 planted frames reported (157 RAW each, 0 VUID); staging-reuse 2/2 planted regions per GPU; bad-swizzle 433/433 render regions and 10,740/10,740 parity dispatches per GPU, 0 VVL messages.
 
 ## 11. Stage 4A capability measurements [M] (`vkprobe report`, VVL on, 0 messages; driver RTX 621.47, iGPU 25.10.30.02)
 | Item | RTX 5070 | AMD RDNA2 iGPU |
@@ -96,16 +98,17 @@ Slice 3 cannot lift graphics stages (`VINTRP`/`EXP` refused, spec 11 §1); addin
 | `textureCompressionBC`; `SAMPLED_IMAGE`+`TRANSFER_DST` optimal features ×6 formats; D32 `DEPTH_STENCIL_ATTACHMENT` | yes; all 6 (2D max 32768, 16 mips, 2048 layers); D32 depth yes | yes; all 6 (16384, 15 mips, 8192 layers); D32 depth yes |
 | `sparseResidencyImage2D` / standard 2D block shape / `sparseResidencyAliased`; sparse 2D (usage `SAMPLED\|TRANSFER_DST`); image `memoryTypeBits` ∩ slab; tail LOD/size @ 4096²×6, 13 mips | yes/yes/yes; 6/6 incl. D32 (DEPTH aspect), granularity 64 KiB standard, no sparse flags; 0x3 ∩ slab type 1 ✓ (sparse and plain, 4 formats); tail LOD 6/4/5/6 (RGBA8/BC1/BC7/D32), 64 KiB per layer, offset after the chain | yes/yes/yes; 5/6, **D32 not sparse**; same granularity, no flags; 0xf ∩ slab type 2 ✓; tail LOD 6/4/5, 64 KiB per layer at **offset 0** of each layer stride; `vkGetDeviceImageSparseMemoryRequirements` segfaults → transient-image query |
 | queue families (graphics/compute/transfer-only), `minImageTransferGranularity`, second queue free | main fam 0 ×16; compute-only fam 2 ×8; transfer-only fam 1 ×2; all 1×1×1; free (async = queue 2) | main fam 0 ×8; compute-only fam 1 ×4 (1×1×1); transfer-only fam 2 ×1 (16×16×8); free (async = queue 2) |
-| `optimalBufferCopyOffset/RowPitchAlignment`, `shaderInt64`, `nonCoherentAtomSize`, ring kind/size; heap + classic pipeline mix (§5) | 1/1, yes, 64, `FullBar` 512 MiB (type 4); mix TBD (4B) | 1/1, yes, 128, none (UMA, `direct`); n.a. |
+| `optimalBufferCopyOffset/RowPitchAlignment`, `shaderInt64`, `nonCoherentAtomSize`, ring kind/size; heap + classic pipeline mix (§5) | 1/1, yes, 64, `FullBar` 512 MiB (type 4); **mix [M 4C, re-run 4D]: 7,290 classic + 7,290 heap detile dispatches alternating in one command buffer, VVL + SyncVal 0 VUID / 0 hazard**, T1 exact | 1/1, yes, 128, none (UMA, `direct`); n.a. |
 | `addrlib-oracle` sweep: struck (mode, bpe) pairs; E1 linearity; E3/E4 hypotheses confirmed | **PASS** (0/34,848 layouts, 0/1.31B addrs, 0 struck, Mesa `027a31ca1897` rev 0x28); E1/E3/E4-slot confirmed; E2 (`pbx&0xCF` + slice XOR), E4 (`mips>1`, max 12 tail, pre-XOR offset), E5 (256 B mip base) amended above | — |
 
-## 12. Stage 4D benchmarks [M] (layers off, release, to fill)
+## 12. Stage 4D benchmarks [M] (`slice4-load --mode bench`, layers off, release, 2,000 frames; final post-4D-fix run)
 | Metric | RTX 5070 | AMD iGPU |
 |---|---|---|
-| GPU detile GB/s (linear bytes out), modes {0,9,10,27} × bpe {4,8,16}, 4096² full chain; CPU `tile::detile` GB/s, 1 thread (info) | TBD | TBD |
-| stream-to-sample latency (`Decoded` → first sampled frame) p50 / p99, frames and ms | TBD | TBD |
-| end-to-end frame GPU ms p50 / p99; CPU submit path ms p50 / p99 | TBD | TBD |
-| `ring_full` per 1,000 frames; staging MiB/frame; instgen lift p50 / p99 µs | TBD | TBD |
+| GPU detile GB/s p50 (packed bytes out, 8 reps), 4096² full chain, bpe 4 / 8 / 16: mode 0; modes 9, 10, 27 | 290 / 802 / 1233; 228–229 / 458–459 / 906–907 (bpe 8/16 chains fit L2) | 14.5 / 33.9 / 27.8; 4.03–4.12 / 8.6–9.0 / 14.3–15.0 |
+| CPU `tile::detile_mip` GB/s, 1 thread (same host CPU, both runs), bpe 4 / 8 / 16: mode 0; 64KB modes | 2.24 / 3.41 / 5.08; 0.32–0.40 / 0.68–0.88 / 1.05–1.28 | 2.38 / 3.80 / 5.83; 0.37–0.42 / 0.54–0.91 / 0.79–1.29 |
+| stream-to-sample latency p50 / p99 (`Decoded` → sampling frame retired) | 0 / 0 frames; 5.1 / 78 ms | 0 / 0 frames; 8.0 / 81 ms |
+| frame GPU ms p50 / p99; CPU submit ms p50 / p99 (includes the harness's CPU tile + reference detile) | 0.41 / 0.92; 1.8 / 48 | 2.9 / 8.4; 2.4 / 48 |
+| `ring_full` per 1,000 frames; staging MiB/frame; instgen lift p50 / p99 µs | 0; 2.04; 606 / 786 | 0; 2.04; 591 / 931 |
 
 ## 13. Stage 4D gate
 1. `cargo test --workspace`, clippy `-D warnings`, `xtask check` (incl. `.spv` rebuild) clean; `stream` `forbid(unsafe_code)`, no Vulkan types; `crates/bind` zero diff.
