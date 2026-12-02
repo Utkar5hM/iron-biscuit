@@ -74,6 +74,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "biscuit-os"
+version = "0.0.0"
+dependencies = [
+ "biscuit-loader",
+ "biscuit-mem",
+ "windows-sys",
+]
+
+[[package]]
 name = "biscuit-slice1-load"
 version = "0.0.0"
 dependencies = [
@@ -122,6 +131,14 @@ name = "biscuit-stream"
 version = "0.0.0"
 dependencies = [
  "biscuit-mem",
+]
+
+[[package]]
+name = "biscuit-svc"
+version = "0.0.0"
+dependencies = [
+ "biscuit-os",
+ "windows-sys",
 ]
 
 [[package]]
