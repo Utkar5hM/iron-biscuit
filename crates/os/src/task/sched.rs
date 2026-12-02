@@ -2,11 +2,13 @@
 //! due, and the waiter that turns signalled wait handles into queued callbacks. All start on first use and are
 //! stopped and joined by [`shutdown`].
 //!
-//! Every engine thread runs the loader's thread attach before the first guest callback it may run (the timer and
-//! the waiter run callbacks themselves when the target port is immediate) and the detach when it exits (T2).
+//! Every engine thread runs the loader's thread attach before each guest callback it runs ([`guest_attach`]; the
+//! timer and the waiter run callbacks themselves when the target port is immediate) and the detach when it exits
+//! (T2). The attach is repeated because the loader keeps it idempotent per thread and image: a thread that started
+//! before an image was loaded attaches that image at its next callback.
 //!
 //! Lock order: each of `POOL`, `TIMER` and `WAITERS` is taken with no port mutex held, and none is held while an
-//! entry is appended to a port, a callback runs or a queue reference is dropped.
+//! entry is appended to a port or dropped, a callback runs or a queue reference is dropped.
 
 use super::queue::{Entry, Opaque, PortCore, Queue, lock, take_process_queues, wait};
 use super::{E_ABORT, E_FAIL, E_OUTOFMEMORY, HRESULT, XTaskQueueCallback, XTaskQueuePort};
@@ -23,37 +25,39 @@ use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, Wa
 
 thread_local! {
     static ENGINE_THREAD: Cell<bool> = const { Cell::new(false) };
+    /// This engine thread ran the loader's thread attach: it owes the detach when it ends.
+    static ATTACHED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// An engine thread's standing with the loader: attached lazily, detached when the thread ends.
-struct Guest {
-    attached: bool,
-}
+/// An engine thread's standing with the loader: attached before every callback, detached when the thread ends.
+struct Guest;
 
 impl Guest {
     fn enter() -> Self {
         ENGINE_THREAD.set(true);
-        Self { attached: false }
-    }
-
-    /// Before guest code may run on this thread.
-    fn attach(&mut self) {
-        if !self.attached
-            && let Some(process) = biscuit_loader::installed()
-        {
-            process.thread_attach();
-            self.attached = true;
-        }
+        Self
     }
 }
 
 impl Drop for Guest {
     fn drop(&mut self) {
-        if self.attached
+        if ATTACHED.get()
             && let Some(process) = biscuit_loader::installed()
         {
             process.thread_detach();
         }
+    }
+}
+
+/// Before a guest callback runs on this thread. On an engine thread: the loader's thread attach, every time (no
+/// one-time flag: the loader skips the images this thread already attached, and an image loaded since the last
+/// callback is attached now). Guest threads were attached by whoever started them.
+pub(super) fn guest_attach() {
+    if ENGINE_THREAD.get()
+        && let Some(process) = biscuit_loader::installed()
+    {
+        process.thread_attach();
+        ATTACHED.set(true);
     }
 }
 
@@ -90,7 +94,7 @@ pub(super) fn pool_submit(port: Arc<PortCore>) {
 }
 
 fn pool_worker() {
-    let mut guest = Guest::enter();
+    let _guest = Guest::enter();
     loop {
         let port = {
             let mut pool = lock(&POOL);
@@ -104,7 +108,6 @@ fn pool_worker() {
                 pool = wait(&POOL_CV, pool);
             }
         };
-        guest.attach();
         port.pool_run();
     }
 }
@@ -138,14 +141,28 @@ pub(super) fn timer_add(delay_ms: u32, entry: Entry) {
 /// Removes the delayed entries of one port context, in due order (a termination runs them now, canceled).
 pub(super) fn timer_take(q: &Arc<Queue>, kind: XTaskQueuePort) -> Vec<Entry> {
     let mut timer = lock(&TIMER);
-    let keys: Vec<_> = timer.due.iter().filter(|(_, e)| Arc::ptr_eq(&e.q, q) && e.kind == kind).map(|(k, _)| *k).collect();
+    let keys: Vec<_> = timer.due.iter().filter(|(_, e)| e.is_for(q, kind)).map(|(k, _)| *k).collect();
     keys.into_iter().filter_map(|k| timer.due.remove(&k)).collect()
 }
 
+/// Queues each delayed entry on its port when it is due. Stopping ([`shutdown`]): every entry delayed at that
+/// moment is called here, now, canceled, so no delayed callback outlives the engine. Entries added after that
+/// moment are left for [`shutdown`] to drop (a callback that re-arms itself must not keep the engine alive).
 fn timer_thread() {
-    let mut guest = Guest::enter();
+    let _guest = Guest::enter();
     let mut timer = lock(&TIMER);
-    while !timer.stop {
+    let mut last = None;
+    loop {
+        if timer.stop {
+            let last = *last.get_or_insert(timer.seq);
+            let Some(key) = timer.due.keys().find(|k| k.1 <= last).copied() else { return };
+            let Some(entry) = timer.due.remove(&key) else { continue };
+            drop(timer);
+            let port = entry.port();
+            port.run_canceled(entry);
+            timer = lock(&TIMER);
+            continue;
+        }
         let Some(key) = timer.due.keys().next().copied() else {
             timer = wait(&TIMER_CV, timer);
             continue;
@@ -157,9 +174,8 @@ fn timer_thread() {
         }
         let Some(entry) = timer.due.remove(&key) else { continue };
         drop(timer);
-        guest.attach(); // an immediate port runs the callback right here
-        let port = entry.q.port(entry.kind).clone();
-        port.append(entry);
+        let port = entry.port();
+        port.append(entry); // an immediate port runs the callback right here
         timer = lock(&TIMER);
     }
 }
@@ -284,7 +300,7 @@ pub(super) fn waiters_cancel(q: &Arc<Queue>, kind: XTaskQueuePort) -> Vec<Entry>
         }
         r.removed.store(true, SeqCst);
         if !r.queued.swap(true, SeqCst) {
-            out.push(Entry { q: q.clone(), kind, cb: r.cb, context: r.context, waiter: None });
+            out.push(Entry::new(q, kind, r.cb, r.context, None));
         }
         false
     });
@@ -325,7 +341,7 @@ fn waiter_retire(reg: &Arc<WaitReg>, why: &str) {
 }
 
 fn waiter_thread() {
-    let mut guest = Guest::enter();
+    let _guest = Guest::enter();
     loop {
         let (wake, regs) = {
             let mut w = lock(&WAITERS);
@@ -361,18 +377,23 @@ fn waiter_thread() {
             waiter_retire(reg, "its queue is gone");
             continue;
         };
-        if !reg.queued.swap(true, SeqCst) {
-            guest.attach(); // an immediate port runs the callback right here
+        // Held across the checks: a termination that cancels this waiter meanwhile waits for the entry queued
+        // here (it runs canceled) instead of being signalled before it.
+        q.hold(reg.kind);
+        if !reg.removed.load(SeqCst) && !reg.queued.swap(true, SeqCst) {
             let port = q.port(reg.kind).clone();
-            port.append(Entry { q, kind: reg.kind, cb: reg.cb, context: reg.context, waiter: Some(reg.clone()) });
+            port.append(Entry::new(&q, reg.kind, reg.cb, reg.context, Some(reg.clone()))); // immediate: runs here
         }
+        q.release(reg.kind);
     }
 }
 
 // ---- Shutdown --------------------------------------------------------------------------------------------------
 
 /// Q6: terminates the process task queue (and the default one) and waits, then stops and joins every engine
-/// thread. Items still queued on other queues stay queued and keep those queues alive: the leak count shows them.
+/// thread. The timer goes first: it calls every item still delayed, on any queue, once, canceled, while the pool can
+/// still run what those calls queue. Items still ready on other queues stay queued and keep those queues alive: the
+/// leak count shows them.
 pub(super) fn shutdown() {
     if ENGINE_THREAD.get() {
         eprintln!("biscuit-task: shutdown called from a task callback; ignored");
@@ -381,20 +402,8 @@ pub(super) fn shutdown() {
     for q in take_process_queues() {
         q.terminate_pumping();
     }
-    let threads = {
-        let mut pool = lock(&POOL);
-        pool.stop = true;
-        std::mem::take(&mut pool.threads)
-    };
-    POOL_CV.notify_all();
-    threads.into_iter().for_each(|t| drop(t.join()));
-    let tokens = {
-        let mut pool = lock(&POOL);
-        pool.stop = false;
-        std::mem::take(&mut pool.tokens)
-    };
-    drop(tokens);
-
+    // Every `stop` stays set until all three kinds of thread are joined: whatever a late callback does meanwhile
+    // (a submit, a delayed submit, a waiter) starts no engine thread again.
     let thread = {
         let mut timer = lock(&TIMER);
         timer.stop = true;
@@ -402,7 +411,14 @@ pub(super) fn shutdown() {
     };
     TIMER_CV.notify_all();
     thread.into_iter().for_each(|t| drop(t.join()));
-    lock(&TIMER).stop = false;
+
+    let threads = {
+        let mut pool = lock(&POOL);
+        pool.stop = true;
+        std::mem::take(&mut pool.threads)
+    };
+    POOL_CV.notify_all();
+    threads.into_iter().for_each(|t| drop(t.join()));
 
     let thread = {
         let mut w = lock(&WAITERS);
@@ -412,6 +428,24 @@ pub(super) fn shutdown() {
     };
     WAITERS_CV.notify_all();
     thread.into_iter().for_each(|t| drop(t.join()));
+
+    // Delayed items added after the timer thread took its last look (or with no timer thread at all): nothing may
+    // call them later, so they go uncalled, before the pool may start again. A restart finds none of this run.
+    let stale = {
+        let mut timer = lock(&TIMER);
+        timer.stop = false;
+        std::mem::take(&mut timer.due)
+    };
+    if !stale.is_empty() {
+        eprintln!("biscuit-task: {} delayed items dropped at shutdown without being called", stale.len());
+    }
+    drop(stale);
+    let tokens = {
+        let mut pool = lock(&POOL);
+        pool.stop = false;
+        std::mem::take(&mut pool.tokens)
+    };
+    drop(tokens);
     let mut w = lock(&WAITERS);
     (w.stop, w.thread_id) = (false, None);
     let wake = std::mem::replace(&mut w.wake, Opaque(null_mut()));

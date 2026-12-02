@@ -262,6 +262,10 @@ impl Window {
 
     /// Unmaps the view starting at `at`, leaving a placeholder merged with its free neighbours.
     ///
+    /// `Err` means the host refused the unmap itself: the view is still mapped and still recorded. Once the host
+    /// unmapped it the call succeeds, whatever the merge does: a merge the OS refuses only leaves its boundaries in
+    /// `cuts` (retried by the next map, unmap and by `Drop`), so the view list never names an unmapped range.
+    ///
     /// # Safety
     /// `at` is the start of a view mapped by [`Window::map`]; nothing holds a Rust reference into it, and no GPU
     /// import of that view is still in use.
@@ -280,7 +284,8 @@ impl Window {
         cuts.extend([start, start + len].into_iter().filter(|&c| g0 < c && c < g1));
         // SAFETY: the gap is the freed view plus its free neighbours: placeholders only, inside our reservation, with
         // every boundary between them recorded just above or by an earlier failed merge.
-        unsafe { Self::merge_gap(&mut cuts, g0, g1) }
+        let _ = unsafe { Self::merge_gap(&mut cuts, g0, g1) };
+        Ok(())
     }
 }
 

@@ -16,11 +16,14 @@
 //! (an unknown value is `E_INVALIDARG`, never undefined behaviour), and an input `bool` is taken as `u8` (non-zero
 //! is true). Callbacks receive a real `bool`.
 //!
-//! Engine threads run the loader's thread attach before the first guest callback and the detach when they exit.
+//! Engine threads run the loader's thread attach before every guest callback (idempotent per thread and image in
+//! the loader) and the detach when they exit.
 
 mod abi;
 mod queue;
 mod sched;
+#[cfg(test)]
+mod tests;
 mod xasync;
 
 use std::ffi::c_void;
@@ -209,9 +212,11 @@ const _: () = assert!(size_of::<XAsyncProviderData>() == 32);
 /// Implements one async call; invoked once per [`XAsyncOp`] as the call progresses.
 pub type XAsyncProvider = unsafe extern "system" fn(op: XAsyncOp, data: *const XAsyncProviderData) -> HRESULT;
 
-/// Terminates the process task queue and waits for it, then stops and joins every engine thread (pool, timer,
-/// waiter). No callback runs on an engine thread after this returns (Q6). Call it from the host, after the guest
-/// has stopped submitting work, never from a task callback. The engine starts again on the next use.
+/// Terminates the process task queue and waits for it, then stops and joins every engine thread (timer, pool,
+/// waiter). Every item still delayed, on any queue, is called once, canceled, before the timer thread ends. No
+/// callback runs on an engine thread after this returns (Q6), and none of this run fires after a restart. Call it
+/// from the host, after the guest has stopped submitting work, never from a task callback. The engine starts again
+/// on the next use.
 pub fn shutdown() {
     sched::shutdown();
 }

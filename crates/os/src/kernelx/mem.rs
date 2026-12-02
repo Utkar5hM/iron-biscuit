@@ -61,7 +61,8 @@ fn fail_with(e: XmemError) {
 }
 
 /// `VirtualAlloc2`. `MEM_RESERVE | MEM_RESERVE_PLACEHOLDER` with no address reserves a guest placeholder in the
-/// window, honouring one `MEM_ADDRESS_REQUIREMENTS` (alignment a power of two of at least 64 KiB).
+/// window, honouring one `MEM_ADDRESS_REQUIREMENTS` (alignment a power of two of at least 64 KiB; any free gap
+/// inside its address limits is used).
 ///
 /// # Safety
 /// The Win32 contract of `VirtualAlloc2`: `params` points to `count` extended parameters.
@@ -105,21 +106,20 @@ pub(super) unsafe extern "system" fn VirtualAlloc2(
         refuse("VirtualAlloc2", 0, size as u64, kind);
         return null_mut();
     }
-    let at = match x.reserve(size as u64, req.Alignment as u64) {
-        Ok(at) => at,
+    // A zero `HighestEndingAddress` means no upper limit.
+    let (lowest, highest) = (req.LowestStartingAddress as u64, req.HighestEndingAddress as u64);
+    match x.reserve_in(size as u64, req.Alignment as u64, lowest, if highest == 0 { u64::MAX } else { highest }) {
+        Ok(at) => at as *mut c_void,
+        Err(XmemError::OutOfWindow) => {
+            // The caller's address limits lie outside the window: say so rather than break them.
+            refuse("VirtualAlloc2", lowest, highest, kind);
+            null_mut()
+        }
         Err(e) => {
             fail_with(e);
-            return null_mut();
+            null_mut()
         }
-    };
-    let (lowest, highest) = (req.LowestStartingAddress as u64, req.HighestEndingAddress as u64);
-    if at < lowest || (highest != 0 && at + size as u64 - 1 > highest) {
-        // The window cannot meet the caller's address limits: undo, and say so rather than break them.
-        let _ = x.release(at);
-        refuse("VirtualAlloc2", lowest, highest, kind);
-        return null_mut();
     }
-    at as *mut c_void
 }
 
 /// `VirtualAlloc`: private host memory. An address inside the window is refused.

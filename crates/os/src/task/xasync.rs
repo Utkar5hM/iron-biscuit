@@ -10,9 +10,11 @@
 //!
 //! Lifetime of a call:
 //! 1. `begin` registers the state, holds its queue's termination back, and calls the provider with `Begin`.
-//! 2. `schedule` queues `DoWork` on the work port, at most one at a time.
+//! 2. `schedule` queues `DoWork` on the work port, at most one at a time. A `DoWork` that has not started when
+//!    the call is canceled (`cancel`, or its queue terminating) does not run: the call completes with `E_ABORT`.
 //! 3. `complete` sets the status once. With no payload, or on failure, the state leaves the registry at once
-//!    (the block keeps the final status); with a payload it stays until `get_result` fetched it, once.
+//!    (the block keeps the final status); with a payload it stays until `get_result` fetched it, once: the fetch
+//!    is claimed under the state lock before the provider is entered, so `GetResult` never runs twice.
 //! 4. The completion callback is queued on the completion port. After it returned (or at once when there is none)
 //!    status waiters wake and the queue may terminate.
 //! 5. `Cleanup` reaches the provider exactly once: right after the `DoWork` that completed the call, else when
@@ -57,6 +59,8 @@ struct Core {
     size: usize,
     /// The completion callback returned (or there is none): status waiters may go.
     done: bool,
+    /// A `get_result` claimed the one fetch of this call.
+    fetched: bool,
 }
 
 struct AsyncState {
@@ -75,6 +79,8 @@ struct AsyncState {
     scheduled: AtomicBool,
     /// Cleared when the call left the registry: a `DoWork` still queued then does nothing.
     valid: AtomicBool,
+    /// The provider was asked to cancel (`XAsyncCancel`, or the queue is terminating): no `DoWork` starts any more.
+    canceled: AtomicBool,
 }
 
 // SAFETY: the raw pointers are guest values handed back to guest callbacks; `copy` is written only through the
@@ -210,9 +216,12 @@ unsafe extern "system" fn work_entry(context: *mut c_void, canceled: bool) {
     if !state.valid.load(SeqCst) {
         return;
     }
-    if canceled {
-        // The queue is terminating: no more work will run. Let the provider cancel; if it did not, we do.
-        cancel_state(&state);
+    if canceled || state.canceled.load(SeqCst) {
+        // The queue is terminating or the call was canceled: this work does not run, and no more will. Let the
+        // provider cancel (once per call); if it did not complete the call, we do.
+        if !state.canceled.swap(true, SeqCst) {
+            cancel_state(&state);
+        }
         if state.status() != E_ABORT {
             // SAFETY: the provider's block of a live state.
             unsafe { complete(state.copy_block(), E_ABORT, 0) };
@@ -280,11 +289,12 @@ pub(super) unsafe fn begin(block: *mut XAsyncBlock, context: *mut c_void, identi
         callback: user.callback,
         copy: UnsafeCell::new(copy),
         queue,
-        core: Mutex::new(Core { status: E_PENDING, size: 0, done: false }),
+        core: Mutex::new(Core { status: E_PENDING, size: 0, done: false, fetched: false }),
         cv: Condvar::new(),
         cleanup: AtomicU8::new(AT_DROP),
         scheduled: AtomicBool::new(false),
         valid: AtomicBool::new(true),
+        canceled: AtomicBool::new(false),
     });
     LIVE.fetch_add(1, SeqCst);
     let raced = {
@@ -419,7 +429,11 @@ pub(super) unsafe fn get_result_size(block: *mut XAsyncBlock, size: *mut usize) 
 /// As [`schedule`].
 pub(super) unsafe fn cancel(block: *mut XAsyncBlock) {
     if let Some(state) = lookup(block).filter(|_| usable(block)) {
-        cancel_state(&state);
+        // Marked before the provider hears of it: a `DoWork` that has not started completes the call with `E_ABORT`
+        // instead of running (`work_entry`), whether or not the provider handles `Cancel`.
+        if !state.canceled.swap(true, SeqCst) {
+            cancel_state(&state);
+        }
     }
 }
 
@@ -437,51 +451,57 @@ pub(super) unsafe fn get_result(
     if !usable(block) {
         return E_INVALIDARG;
     }
-    // SAFETY: checked usable; valid per the contract.
-    let ((status, state), taken) = unsafe { (status_of(block), words(block).1.load(SeqCst) == TAG_TAKEN) };
-    let mut result = status;
-    if !failed(status) {
-        let need = state.as_ref().map(|s| lock(&s.core).size);
-        result = match (&state, need) {
-            // Fetched before: a second fetch must not read as "success, no payload".
-            _ if taken => return E_ILLEGAL_METHOD_CALL,
-            (Some(state), Some(need)) => {
-                if identity as usize != state.identity {
-                    E_INVALIDARG // the result call does not match the begin call
-                } else if need == 0 {
-                    E_NOT_SUPPORTED
-                } else if buffer.is_null() {
-                    E_INVALIDARG
-                } else if buffer_size < need {
-                    E_NOT_SUFFICIENT_BUFFER
-                } else {
-                    if !used.is_null() {
-                        // SAFETY: checked non-null; valid per the contract.
-                        unsafe { used.write(need) };
-                    }
-                    state.call(XAsyncOp::GetResult, buffer_size, buffer)
-                }
-            }
-            // Completed with no payload and already released: success with nothing to copy, any number of times.
-            _ => {
-                if !used.is_null() {
-                    // SAFETY: checked non-null; valid per the contract.
-                    unsafe { used.write(0) };
-                }
-                status
-            }
-        };
-    }
-    // One fetch per call, whatever its outcome: the call leaves its blocks, marked as fetched.
-    if result != E_PENDING
-        && let Some(state) = state
-    {
-        let _core = lock(&state.core);
+    let Some(state) = lookup(block) else {
+        // Nothing attached: the block keeps the final status and whether a result was fetched.
+        // SAFETY: checked usable; valid per the contract.
+        let (status, tag) = unsafe { words(block) };
+        let status = status.load(SeqCst);
+        if failed(status) {
+            return status;
+        }
+        // Fetched before: a second fetch must not read as "success, no payload".
+        if tag.load(SeqCst) == TAG_TAKEN {
+            return E_ILLEGAL_METHOD_CALL;
+        }
+        // Completed with no payload and already released: success with nothing to copy, any number of times.
+        if !used.is_null() {
+            // SAFETY: checked non-null; valid per the contract.
+            unsafe { used.write(0) };
+        }
+        return status;
+    };
+    let need = {
+        let mut core = lock(&state.core);
+        let status = core.status;
+        if failed(status) {
+            return status; // still pending, or failed (and released) since the lookup
+        }
+        // The one fetch of this call is claimed here, under the lock and before the provider is entered: a second
+        // reader, concurrent or later, finds the claim or the tag and never reaches `GetResult`.
+        if std::mem::replace(&mut core.fetched, true) {
+            return E_ILLEGAL_METHOD_CALL;
+        }
+        // One fetch per call, whatever its outcome: the call leaves its blocks, marked as fetched.
         // SAFETY: the call was attached until now, so the caller's block is valid.
         unsafe { state.stamp(status, TAG_TAKEN) };
         state.detach();
+        core.size
+    };
+    if identity as usize != state.identity {
+        E_INVALIDARG // the result call does not match the begin call
+    } else if need == 0 {
+        E_NOT_SUPPORTED
+    } else if buffer.is_null() {
+        E_INVALIDARG
+    } else if buffer_size < need {
+        E_NOT_SUFFICIENT_BUFFER
+    } else {
+        if !used.is_null() {
+            // SAFETY: checked non-null; valid per the contract.
+            unsafe { used.write(need) };
+        }
+        state.call(XAsyncOp::GetResult, buffer_size, buffer)
     }
-    result
 }
 
 static RUN_IDENTITY: u8 = 0;

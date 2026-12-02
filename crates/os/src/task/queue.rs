@@ -6,17 +6,26 @@
 //! [`Entry`] holds a reference on its queue: a queue lives until every handle is closed and nothing is queued.
 //!
 //! Dispatch ([`PortCore::drain_one`]). One entry is popped under the port mutex and called with no lock held; the
-//! cancel flag is read at that moment (`status != Active`). The same function runs due terminations once the ready
-//! list is empty and no callback is in flight on the port. Who calls it is the dispatch mode: `XTaskQueueDispatch`
-//! (manual), a pool thread per item (thread pool), one pool thread at a time (serialized), the submitter (immediate).
+//! cancel flag is read at that moment (`status != Active`). The same function then signals the terminations that
+//! became due on the port. Who calls it is the dispatch mode: `XTaskQueueDispatch` (manual), a pool thread per item
+//! (thread pool), one thread at a time (serialized: pool threads and `XTaskQueueDispatch` share one turn), the
+//! submitter (immediate).
+//!
+//! Unfinished work is counted per port context, not per port (`CtxSt::busy`): one count for every submit from
+//! before its open check until it returns, for every waiter the scheduler is about to queue, and for every
+//! [`Entry`] from its creation (delayed, ready or running) until its callback returned. A termination becomes due
+//! on its port only when the count of its own context is zero. So nothing that passed the open check can be queued
+//! or run after the termination was signalled, and a queue that shares a port never waits for another queue's
+//! callbacks.
 //!
 //! Termination (Q3), per queue: both contexts become `Canceled` (new items are still taken but run canceled); the
 //! work context becomes `Terminating` (new items fail with `E_ABORT`), its delayed items and waiters are queued at
-//! once, and when the work port has drained, the same happens to the completion context; then the termination
-//! callback runs. Async calls in flight hold the work context's termination back until they completed, which is
-//! why the completion port keeps taking items while the work port drains.
+//! once, and when nothing of the work context is unfinished, the same happens to the completion context; then the
+//! termination callback runs. Async calls in flight hold the work context's termination back until they completed,
+//! which is why the completion port keeps taking items while the work context drains.
 //!
-//! Lock order: a port mutex is a leaf; no lock is held while a guest callback runs or a queue reference is dropped.
+//! Lock order: a port mutex and a context mutex are leaves; no lock is held while a guest callback runs or a queue
+//! reference is dropped.
 
 use super::sched::{self, WaitReg};
 use super::{
@@ -61,14 +70,51 @@ unsafe impl Send for Opaque {}
 // SAFETY: as above.
 unsafe impl Sync for Opaque {}
 
-/// One queued callback. Holds its queue alive until it ran.
+/// One callback to run: delayed, ready or running. Holds its queue alive, and counts as unfinished on its port
+/// context, from its creation until it is dropped (after its callback returned).
 pub(super) struct Entry {
-    pub q: Arc<Queue>,
-    pub kind: XTaskQueuePort,
-    pub cb: XTaskQueueCallback,
-    pub context: Opaque,
+    q: Arc<Queue>,
+    kind: XTaskQueuePort,
+    cb: XTaskQueueCallback,
+    context: Opaque,
     /// The wait registration that queued it; re-armed after the callback returned.
-    pub waiter: Option<Arc<WaitReg>>,
+    waiter: Option<Arc<WaitReg>>,
+}
+
+impl Entry {
+    pub fn new(q: &Arc<Queue>, kind: XTaskQueuePort, cb: XTaskQueueCallback, context: Opaque, waiter: Option<Arc<WaitReg>>) -> Self {
+        q.hold(kind);
+        Self { q: q.clone(), kind, cb, context, waiter }
+    }
+
+    /// Whether this entry belongs to the port context `kind` of `q`.
+    pub fn is_for(&self, q: &Arc<Queue>, kind: XTaskQueuePort) -> bool {
+        Arc::ptr_eq(&self.q, q) && self.kind == kind
+    }
+
+    /// The port this entry is dispatched on.
+    pub fn port(&self) -> Arc<PortCore> {
+        self.q.port(self.kind).clone()
+    }
+
+    /// Calls the callback once and releases the entry. `canceled` is `force_cancel` or "the queue is no longer
+    /// active", read now. Call with no lock held.
+    pub fn run(self, force_cancel: bool) {
+        sched::guest_attach();
+        let canceled = force_cancel || self.q.ctx[self.kind as usize].status.load(SeqCst) != ACTIVE;
+        // SAFETY: the callback and context the submitter gave for exactly this call; no engine lock is held.
+        unsafe { (self.cb)(self.context.0, canceled) };
+        if let Some(reg) = &self.waiter {
+            sched::waiter_rearm(reg);
+        }
+    }
+}
+
+impl Drop for Entry {
+    /// Never run with a lock held: this may make a termination due and wake its dispatcher.
+    fn drop(&mut self) {
+        self.q.release(self.kind);
+    }
 }
 
 /// One `XTaskQueueTerminate` call.
@@ -80,14 +126,14 @@ struct TermState {
     cv: Condvar,
 }
 
-/// A termination waiting on one port context: signalled when the port is idle.
+/// A termination waiting on one port context: signalled when nothing of that context is unfinished.
 struct Term {
     state: Arc<TermState>,
     kind: XTaskQueuePort,
 }
 
 impl Term {
-    /// The port of `kind` is idle. Work: go on to the completion port. Completion: the queue has terminated.
+    /// The context of `kind` is idle. Work: go on to the completion context. Completion: the queue has terminated.
     fn signal(self) {
         let q = &self.state.q;
         q.ctx[self.kind as usize].status.store(TERMINATED, SeqCst);
@@ -107,10 +153,9 @@ impl Term {
 
 struct PortSt {
     ready: VecDeque<Entry>,
-    /// Callbacks (and termination signals) in flight on this port.
-    running: u32,
-    /// Serialized mode: a pool thread owns the drain.
+    /// Serialized mode: a thread has the port's turn (a pool thread draining it, or one `XTaskQueueDispatch`).
     serial_busy: bool,
+    /// Terminations that are due: their context was idle when they were put here.
     terms: Vec<Term>,
 }
 
@@ -129,7 +174,7 @@ pub(super) struct PortCore {
 
 impl PortCore {
     fn new(mode: XTaskQueueDispatchMode) -> Arc<Self> {
-        let st = PortSt { ready: VecDeque::new(), running: 0, serial_busy: false, terms: Vec::new() };
+        let st = PortSt { ready: VecDeque::new(), serial_busy: false, terms: Vec::new() };
         let (sig, attached, monitors) = (AtomicU32::new(PORT_SIG), Mutex::new(Vec::new()), AtomicU32::new(0));
         Arc::new(Self { sig, mode, st: Mutex::new(st), cv: Condvar::new(), attached, monitors })
     }
@@ -163,40 +208,33 @@ impl PortCore {
         }
     }
 
-    /// Runs at most one queued callback; then, when the port is idle, the terminations waiting on it. Returns
-    /// whether a callback ran.
+    /// Runs at most one queued callback, then the terminations that are due on the port. Returns whether a
+    /// callback ran. On a serialized port the caller has the turn.
     pub fn drain_one(self: &Arc<Self>) -> bool {
-        let entry = {
-            let mut st = lock(&self.st);
-            let entry = st.ready.pop_front();
-            st.running += u32::from(entry.is_some());
-            entry
-        };
+        let entry = lock(&self.st).ready.pop_front();
         let popped = entry.is_some();
         if let Some(entry) = entry {
-            let canceled = entry.q.ctx[entry.kind as usize].status.load(SeqCst) != ACTIVE;
-            // SAFETY: the callback and context the submitter gave for exactly this call; no engine lock is held.
-            unsafe { (entry.cb)(entry.context.0, canceled) };
-            if let Some(reg) = &entry.waiter {
-                sched::waiter_rearm(reg);
-            }
+            entry.run(false);
         }
-        let mut st = lock(&self.st);
-        st.running -= u32::from(popped);
-        // Checked again after every round: a signal may schedule the next termination on this same port.
-        while st.ready.is_empty() && st.running == 0 && !st.terms.is_empty() {
-            st.running += 1;
-            let terms = std::mem::take(&mut st.terms);
-            drop(st);
+        // After the entry was released: it may have been the last thing a termination waited for. Checked again
+        // after every round: a signal may make the next termination due on this same port.
+        loop {
+            let terms = std::mem::take(&mut lock(&self.st).terms);
+            if terms.is_empty() {
+                break;
+            }
+            sched::guest_attach();
             for term in terms {
                 term.signal();
             }
-            st = lock(&self.st);
-            st.running -= 1;
         }
-        drop(st);
         self.cv.notify_all();
         popped
+    }
+
+    /// Serialized mode: takes the port's turn, unless another thread has it.
+    fn take_turn(&self) -> bool {
+        !std::mem::replace(&mut lock(&self.st).serial_busy, true)
     }
 
     /// A pool thread's turn on this port.
@@ -205,27 +243,65 @@ impl PortCore {
             self.drain_one();
             return;
         }
-        if std::mem::replace(&mut lock(&self.st).serial_busy, true) {
-            return; // the owner drains what we were woken for
+        if !self.take_turn() {
+            return; // the owner of the turn drains what we were woken for, or hands it back to the pool
         }
         loop {
             if self.drain_one() {
                 continue;
             }
-            // Give the drain up only under the lock, and only when nothing is left that this thread could run.
+            // Give the turn up only under the lock, and only when nothing is left to run.
             let mut st = lock(&self.st);
-            if st.ready.is_empty() && (st.terms.is_empty() || st.running != 0) {
+            if st.ready.is_empty() && st.terms.is_empty() {
                 st.serial_busy = false;
-                return;
+                break;
             }
         }
+        self.cv.notify_all(); // a dispatcher may be waiting for the turn
     }
 
-    /// Blocks until no callback is in flight on this port.
-    fn wait_unwind(&self) {
-        let mut st = lock(&self.st);
-        while st.running != 0 {
-            st = wait(&self.cv, st);
+    /// `XTaskQueueDispatch`'s turn on this port: at most one callback. On a serialized port it runs under the same
+    /// turn as the pool threads, so two callbacks of the port never run at once; `false` when another thread has it.
+    fn dispatch_one(self: &Arc<Self>) -> bool {
+        if self.mode != XTaskQueueDispatchMode::SerializedThreadPool {
+            return self.drain_one();
+        }
+        if !self.take_turn() {
+            return false;
+        }
+        let ran = self.drain_one();
+        self.end_turn();
+        ran
+    }
+
+    /// Serialized mode: gives up a turn that ran at most one callback.
+    fn end_turn(self: &Arc<Self>) {
+        let more = {
+            let mut st = lock(&self.st);
+            st.serial_busy = false;
+            !st.ready.is_empty() || !st.terms.is_empty()
+        };
+        if more {
+            // The pool threads woken for these found the turn taken and left: wake one again.
+            sched::pool_submit(self.clone());
+        }
+        self.cv.notify_all();
+    }
+
+    /// Calls `entry` here and now, canceled, without queueing it (engine shutdown cancels delayed items this way).
+    /// On a serialized port it waits for the port's turn first, so it never runs beside another callback of the port.
+    pub fn run_canceled(self: &Arc<Self>, entry: Entry) {
+        let serialized = self.mode == XTaskQueueDispatchMode::SerializedThreadPool;
+        if serialized {
+            let mut st = lock(&self.st);
+            while st.serial_busy {
+                st = wait(&self.cv, st);
+            }
+            st.serial_busy = true;
+        }
+        entry.run(true);
+        if serialized {
+            self.end_turn();
         }
     }
 }
@@ -236,6 +312,13 @@ impl Drop for PortCore {
     }
 }
 
+struct CtxSt {
+    /// Unfinished things of this context: submits and waiter claims in progress, and entries not yet dropped.
+    busy: u32,
+    /// Terminations waiting for `busy == 0`.
+    terms: Vec<Term>,
+}
+
 /// One queue's use of one port.
 struct PortCtx {
     port: Arc<PortCore>,
@@ -243,6 +326,21 @@ struct PortCtx {
     /// Reasons to hold a termination back (async calls in flight); only the work context is suspended.
     suspends: AtomicU32,
     parked: Mutex<Vec<Term>>,
+    st: Mutex<CtxSt>,
+}
+
+impl PortCtx {
+    /// Makes `term` due on the port once nothing of this context is unfinished: now, or at the release that ends
+    /// the last of it.
+    fn when_idle(&self, term: Term) {
+        let mut st = lock(&self.st);
+        if st.busy != 0 {
+            st.terms.push(term);
+            return;
+        }
+        drop(st);
+        self.port.schedule(term);
+    }
 }
 
 struct Monitors {
@@ -269,7 +367,13 @@ impl Queue {
 
     /// A queue over existing ports (a composite).
     pub fn with_ports(work: Arc<PortCore>, completion: Arc<PortCore>) -> Arc<Self> {
-        let ctx = |port| PortCtx { port, status: AtomicU8::new(ACTIVE), suspends: AtomicU32::new(0), parked: Mutex::new(Vec::new()) };
+        let ctx = |port| PortCtx {
+            port,
+            status: AtomicU8::new(ACTIVE),
+            suspends: AtomicU32::new(0),
+            parked: Mutex::new(Vec::new()),
+            st: Mutex::new(CtxSt { busy: 0, terms: Vec::new() }),
+        };
         let q = Arc::new(Self {
             sig: AtomicU32::new(QUEUE_SIG),
             ctx: [ctx(work), ctx(completion)],
@@ -302,22 +406,47 @@ impl Queue {
         self.ctx[kind as usize].status.load(SeqCst) > CANCELED
     }
 
+    /// Counts one more unfinished thing on a port context. A termination of that context is not signalled before
+    /// the matching [`Queue::release`]. Take it before the check that decides whether something will be queued.
+    pub fn hold(&self, kind: XTaskQueuePort) {
+        lock(&self.ctx[kind as usize].st).busy += 1;
+    }
+
+    /// Balances one [`Queue::hold`]; the last one makes the waiting terminations due. Call with no lock held.
+    pub fn release(&self, kind: XTaskQueuePort) {
+        let ctx = &self.ctx[kind as usize];
+        let due = {
+            let mut st = lock(&ctx.st);
+            st.busy = st.busy.saturating_sub(1);
+            if st.busy == 0 { std::mem::take(&mut st.terms) } else { Vec::new() }
+        };
+        for term in due {
+            ctx.port.schedule(term);
+        }
+    }
+
     /// Queues `cb(context, canceled)` on a port, now or after `delay_ms`.
     pub fn submit(self: &Arc<Self>, kind: XTaskQueuePort, delay_ms: u32, context: *mut c_void, cb: XTaskQueueCallback) -> HRESULT {
-        if self.closed(kind) {
-            return E_ABORT;
-        }
-        let entry = Entry { q: self.clone(), kind, cb, context: Opaque(context), waiter: None };
-        if delay_ms == 0 {
-            self.port(kind).append(entry);
+        // Held across the open check: a termination that closes the context meanwhile waits for this submit, so
+        // the item is queued (and runs, canceled) before the termination is signalled, never after.
+        self.hold(kind);
+        let result = if self.closed(kind) {
+            E_ABORT
         } else {
-            sched::timer_add(delay_ms, entry);
-        }
-        // Raced with a termination: what was just added must run (canceled) rather than wait for its delay.
-        if self.ctx[kind as usize].status.load(SeqCst) != ACTIVE {
-            self.cancel_pending(kind);
-        }
-        S_OK
+            let entry = Entry::new(self, kind, cb, Opaque(context), None);
+            if delay_ms == 0 {
+                self.port(kind).append(entry);
+            } else {
+                sched::timer_add(delay_ms, entry);
+            }
+            // Raced with a termination: what was just added must run (canceled) rather than wait for its delay.
+            if self.ctx[kind as usize].status.load(SeqCst) != ACTIVE {
+                self.cancel_pending(kind);
+            }
+            S_OK
+        };
+        self.release(kind);
+        result
     }
 
     /// Moves this queue's delayed items and waiters of one port to its ready list, to run once, canceled.
@@ -329,17 +458,22 @@ impl Queue {
     }
 
     /// `XTaskQueueDispatch`: runs one callback of the port, waiting up to `timeout_ms` (`u32::MAX`: for ever) for
-    /// one to arrive.
+    /// one to arrive (and, on a serialized port, for the port's turn).
     pub fn dispatch(self: &Arc<Self>, kind: XTaskQueuePort, timeout_ms: u32) -> bool {
         let (ctx, port) = (&self.ctx[kind as usize], self.port(kind));
+        let serialized = port.mode == XTaskQueueDispatchMode::SerializedThreadPool;
         let deadline = (timeout_ms != u32::MAX).then(|| Instant::now() + Duration::from_millis(u64::from(timeout_ms)));
         loop {
-            if port.drain_one() {
+            if port.dispatch_one() {
                 return true;
             }
             let mut st = lock(&port.st);
-            while st.ready.is_empty() && (st.terms.is_empty() || st.running != 0) {
-                if ctx.status.load(SeqCst) == TERMINATED {
+            loop {
+                let idle = st.ready.is_empty() && st.terms.is_empty();
+                if !idle && !(serialized && st.serial_busy) {
+                    break;
+                }
+                if idle && ctx.status.load(SeqCst) == TERMINATED {
                     return false;
                 }
                 let Some(deadline) = deadline else {
@@ -379,13 +513,13 @@ impl Queue {
         if n == 1 {
             let parked = std::mem::take(&mut *lock(&ctx.parked));
             for term in parked {
-                ctx.port.schedule(term);
+                ctx.when_idle(term);
             }
         }
     }
 
-    /// Closes one port context to new items, queues what was pending on it, and signals `state` when the port is
-    /// idle and no async call holds the termination back.
+    /// Closes one port context to new items, queues what was pending on it, and signals `state` when nothing of
+    /// the context is unfinished and no async call holds the termination back.
     fn port_terminate(self: &Arc<Self>, kind: XTaskQueuePort, state: Arc<TermState>) {
         let ctx = &self.ctx[kind as usize];
         ctx.status.store(TERMINATING, SeqCst);
@@ -393,7 +527,7 @@ impl Queue {
         let term = Term { state, kind };
         // Our own suspend keeps a racing resume from missing the term between the test and the park.
         if ctx.suspends.fetch_add(1, SeqCst) == 0 {
-            ctx.port.schedule(term);
+            ctx.when_idle(term);
         } else {
             lock(&ctx.parked).push(term);
         }
@@ -409,8 +543,9 @@ impl Queue {
         state
     }
 
-    /// `XTaskQueueTerminate`. With `wait`, returns after the termination callback returned and no callback is in
-    /// flight on either port.
+    /// `XTaskQueueTerminate`. With `wait`, returns after the termination callback returned. Every callback of
+    /// this queue returned before that, and none starts afterwards; callbacks of other queues on a shared port are
+    /// not waited for.
     pub fn terminate(self: &Arc<Self>, wait_done: bool, context: *mut c_void, callback: Option<XTaskQueueTerminatedCallback>) {
         let state = self.begin_terminate(context, callback);
         if wait_done {
@@ -418,8 +553,6 @@ impl Queue {
             while !*done {
                 done = wait(&state.cv, done);
             }
-            drop(done);
-            self.ctx.iter().for_each(|ctx| ctx.port.wait_unwind());
         }
     }
 
@@ -438,7 +571,6 @@ impl Queue {
                 break;
             }
         }
-        self.ctx.iter().for_each(|ctx| ctx.port.wait_unwind());
     }
 
     pub fn register_monitor(&self, context: *mut c_void, callback: XTaskQueueMonitorCallback) -> u64 {
@@ -474,6 +606,7 @@ impl Queue {
             monitors.busy += 1;
             monitors.list.clone()
         };
+        sched::guest_attach();
         for (_, context, callback) in list {
             // SAFETY: the guest's monitor callback with its context; the queue handle is live (we hold it).
             unsafe { callback(context.0, self.as_handle(), kind) };
