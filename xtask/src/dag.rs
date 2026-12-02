@@ -9,6 +9,8 @@
 //! - `biscuit-lift`: only `biscuit-isa`; `biscuit-frame`, `biscuit-stream`: only `biscuit-mem`;
 //! - `biscuit-gpu`: only `biscuit-mem` and `biscuit-frame`;
 //! - `biscuit-bind`: no dependency of any kind (the crate stays empty);
+//! - `biscuit-loader`: no workspace crate; `biscuit-os`: only `biscuit-mem` and `biscuit-loader`;
+//!   `biscuit-svc`: only `biscuit-os` (spec 17 §1);
 //! - no crate in `crates/` depends on `biscuit-bind`, on anything under `tools/`, or on `xtask`.
 //!
 //! Crates not listed above (future upper crates) get only the last rule.
@@ -24,6 +26,9 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("biscuit-stream", &["biscuit-mem"]),
     ("biscuit-gpu", &["biscuit-mem", "biscuit-frame"]),
     ("biscuit-bind", &[]),
+    ("biscuit-loader", &[]),
+    ("biscuit-os", &["biscuit-mem", "biscuit-loader"]),
+    ("biscuit-svc", &["biscuit-os"]),
 ];
 
 /// One dependency entry: its key, its effective package name and its `path`, when it has one.
@@ -259,5 +264,34 @@ mod tests {
         assert!(check(&mem("[dependencies]\nash.workspace = true\n")).is_empty(), "a registry crate");
         let gpu = "[package]\nname = \"biscuit-gpu\"\n[dependencies]\nprobe = { workspace = true }\n";
         assert!(check(gpu)[0].contains("tools/"), "an inherited path under tools/");
+    }
+
+    /// A manifest of `package` with one path dependency per name in `deps`.
+    fn crate_with(package: &str, deps: &[&str]) -> String {
+        let mut m = format!("[package]\nname = \"{package}\"\n[dependencies]\nwindows-sys.workspace = true\n");
+        for d in deps {
+            m += &format!("{d} = {{ path = \"../{}\" }}\n", d.trim_start_matches("biscuit-"));
+        }
+        m
+    }
+
+    #[test]
+    fn loader_row() {
+        assert!(check(&crate_with("biscuit-loader", &[])).is_empty());
+        assert_eq!(check(&crate_with("biscuit-loader", &["biscuit-mem"])).len(), 1);
+        assert_eq!(check(&crate_with("biscuit-loader", &["biscuit-os"])).len(), 1);
+    }
+
+    #[test]
+    fn os_row() {
+        assert!(check(&crate_with("biscuit-os", &["biscuit-mem", "biscuit-loader"])).is_empty());
+        assert_eq!(check(&crate_with("biscuit-os", &["biscuit-svc"])).len(), 1);
+    }
+
+    #[test]
+    fn svc_row() {
+        assert!(check(&crate_with("biscuit-svc", &["biscuit-os"])).is_empty());
+        let direct = check(&crate_with("biscuit-svc", &["biscuit-os", "biscuit-loader", "biscuit-mem"]));
+        assert_eq!(direct.len(), 2, "loader types come through biscuit-os only: {direct:?}");
     }
 }

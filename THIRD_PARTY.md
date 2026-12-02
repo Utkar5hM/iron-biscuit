@@ -11,5 +11,18 @@ for Rust dependencies (`deny.toml`); copyleft licences are rejected.
 | LLVM `llvm-mc`, `llvm-objdump` | Apache-2.0 WITH LLVM-exception | External tools run by `tools/oracle`; not distributed |
 | SPIRV-Tools `spirv-val` | Apache-2.0 | External tool run by `tools/oracle`; not distributed |
 | AMD machine-readable ISA XML | MIT, Copyright Advanced Micro Devices, Inc. | Source of the `crates/isa` opcode tables and operand signatures (`crates/isa/src/tables/{mod,alu,mem}.rs`, generated); bit layouts and operand codes verified against it. Notice and archive SHA-256 in `THIRD_PARTY_NOTICES` (`docs/specs/01` §1) |
+| `libHttpClient` (Microsoft, https://github.com/microsoft/libHttpClient @ `a91d4592d0c8708ffc73fa08f4eb25601971dbe9`) | MIT, Copyright (c) 2017 Microsoft Corporation | Tier [A]. `Include/XTaskQueue.h`, `Include/XAsync.h`, `Include/XAsyncProvider.h` and `Source/Task/*` are the source of the `XTaskQueue*` / `XAsync*` ABI in `crates/svc` and the task engine semantics in `crates/os` (spec 17 §2 R2, §5.3). Not vendored, no line copied. Notice in `THIRD_PARTY_NOTICES` |
+| `Xbox-GDK-Samples` (Microsoft, https://github.com/microsoft/Xbox-GDK-Samples @ `b1e77b6ac10f95b07296025fda171ca2ddc42dbe`) | MIT, Copyright (c) Microsoft Corporation | Tier [A]. `Samples/System/*` call sequences for `XSystem`, `XUser` and `XGameSave` in `crates/svc` (spec 17 §2 R2). Not vendored, no line copied. Notice in `THIRD_PARTY_NOTICES` |
 
 Tables generated from AMD's ISA XML carry AMD's copyright line and the MIT notice in their file header.
+
+## Behavioural references (read, nothing copied)
+
+Spec 17 §2 R1 and R5. These third-party runtimes were read as architectural and behavioural references only. No
+line, struct, vtable or class-slot layout, table or constant is taken from them, and nothing in this repository
+depends on them.
+
+| Repository | Commit | Licence | Use |
+|---|---|---|---|
+| `TomBox` | `4f66ea98423e02e1cbb1d6d068e55e3a98d408fd` | MIT OR Apache-2.0 | Read as architectural and behavioural reference only, nothing copied |
+| `OpenScarlett` | `7b849215b19c2223b8ff6c073bd52262a4b27d6d` | MIT | Read as architectural and behavioural reference only, nothing copied; read strictly at or before `7b84921` (later commits are GPL and are never read) |

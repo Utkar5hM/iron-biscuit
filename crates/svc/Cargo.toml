@@ -1,0 +1,19 @@
+[package]
+name = "biscuit-svc"
+description = "Runtime services shim (Slice 6): xgameruntime task queue, XSystem, offline XUser, local XGameSave, absent-device sinks, and the biscuit-inspect import audit."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "biscuit-inspect"
+path = "src/bin/biscuit-inspect.rs"
+
+[dependencies]
+biscuit-os = { path = "../os" }
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
+
+[lints]
+workspace = true
