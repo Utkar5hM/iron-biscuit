@@ -12,5 +12,9 @@ ash.workspace = true
 biscuit-frame = { path = "../frame" }
 biscuit-mem = { path = "../mem" }
 
+[features]
+# Planted-fault hooks for the gate harnesses (spec 14 P2-5, spec 15 §7 check 13); never in production builds.
+fault-injection = []
+
 [lints]
 workspace = true

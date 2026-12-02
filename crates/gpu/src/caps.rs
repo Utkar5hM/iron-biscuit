@@ -306,9 +306,24 @@ pub struct ShaderCaps {
     pub shader_int16: bool,
     /// `shaderDemoteToHelperInvocation` (enabled when supported): `OpDemoteToHelperInvocation` (Slice 5).
     pub demote_to_helper: bool,
+    /// `shaderSignedZeroInfNanPreserveFloat16` (Slice 5, spec 15 §7).
+    pub signed_zero_inf_nan_preserve_f16: bool,
+    /// `shaderDenormPreserveFloat16` (Slice 5, spec 15 §7); whether it may differ from the fp32 mode is
+    /// `denorm_independence`.
+    pub denorm_preserve_f16: bool,
 }
 
 impl ShaderCaps {
+    /// A graphics `stage` (or compute) accepts `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo` with `size`:
+    /// `subgroupSizeControl` is enabled and `requiredSubgroupSizeStages` lists the stage. The AMD RDNA2 iGPU lists
+    /// `COMPUTE` only, so a vertex or fragment stage never carries a required size there.
+    pub fn stage_required_size(&self, stage: vk::ShaderStageFlags, size: u32) -> bool {
+        self.subgroup_size_control
+            && self.required_subgroup_size_stages.contains(stage)
+            && (self.min_subgroup_size..=self.max_subgroup_size).contains(&size)
+            && size.is_power_of_two()
+    }
+
     /// A compute pipeline can pin the subgroup size to `size` (`VkPipelineShaderStageRequiredSubgroupSizeCreateInfo`).
     /// When this is false for 64, wave64 workgroups need 2x32 paired emulation. Requires `computeFullSubgroups` too: a
     /// pinned size is only usable with `VUID-VkPipelineShaderStageCreateInfo-flags-02785` satisfied.
@@ -318,6 +333,64 @@ impl ShaderCaps {
             && self.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE)
             && (self.min_subgroup_size..=self.max_subgroup_size).contains(&size)
             && size.is_power_of_two()
+    }
+}
+
+/// Graphics-stage features and limits (Slice 5, spec 15 §3 and §7). Each `bool` feature is enabled by `Device::new` when
+/// the device reports it, so `true` means usable. The lifter's `TargetCaps` is filled from these; a missing one becomes
+/// `MissingCap`, never a silent fallback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GraphicsCaps {
+    /// `shaderClipDistance`.
+    pub clip_distance: bool,
+    /// `shaderCullDistance`.
+    pub cull_distance: bool,
+    /// `sampleRateShading`: `Sample` interpolation and `SampleId`.
+    pub sample_rate_shading: bool,
+    /// `shaderSampledImageArrayDynamicIndexing`.
+    pub sampled_image_dynamic_indexing: bool,
+    /// `shaderStorageImageArrayDynamicIndexing`.
+    pub storage_image_dynamic_indexing: bool,
+    /// `imageCubeArray`: `CUBE_ARRAY` views and the `SampledCubeArray` capability.
+    pub image_cube_array: bool,
+    /// `VK_EXT_shader_stencil_export` enabled: `FragStencilRefEXT`.
+    pub stencil_export: bool,
+    /// `maxTessellationControlPerPatchOutputComponents`.
+    pub max_patch_components: u32,
+    /// `maxClipDistances`.
+    pub max_clip_distances: u32,
+    /// `maxCullDistances`.
+    pub max_cull_distances: u32,
+    /// `maxCombinedClipAndCullDistances`.
+    pub max_combined_clip_cull_distances: u32,
+}
+
+impl GraphicsCaps {
+    /// Bindless non-uniform image indexing (spec 15 §3 `nonuniform_indexing`): both `*ArrayDynamicIndexing` features here
+    /// and both `*ArrayNonUniformIndexing` features of `indexing`.
+    pub fn nonuniform_indexing(&self, indexing: &IndexingCaps) -> bool {
+        self.sampled_image_dynamic_indexing && self.storage_image_dynamic_indexing && indexing.sampled_image_nonuniform && indexing.storage_image_nonuniform
+    }
+}
+
+/// The physical device's identity as `VkPhysicalDeviceProperties` reports it. Names and validates the L2 pipeline cache
+/// file (spec 15 §6); the driver checks the same fields in its own `VkPipelineCacheHeaderVersionOne`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct DeviceIdentity {
+    /// `vendorID`.
+    pub vendor_id: u32,
+    /// `deviceID`.
+    pub device_id: u32,
+    /// `driverVersion`.
+    pub driver_version: u32,
+    /// `pipelineCacheUUID`.
+    pub pipeline_cache_uuid: [u8; vk::UUID_SIZE],
+}
+
+impl DeviceIdentity {
+    /// From the core properties.
+    pub fn from_props(props: &vk::PhysicalDeviceProperties) -> Self {
+        Self { vendor_id: props.vendor_id, device_id: props.device_id, driver_version: props.driver_version, pipeline_cache_uuid: props.pipeline_cache_uuid }
     }
 }
 

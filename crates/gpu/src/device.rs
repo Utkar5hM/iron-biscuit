@@ -11,10 +11,15 @@
 //! the first transfer-only family when the device has them (`dedicated_compute`, `dedicated_transfer`, Slice 4.5).
 //! Those are for future D3D12 compute / copy queues; nothing in the runtime submits on them yet, and work on a
 //! different family needs queue-family ownership transfers for exclusive resources.
+//!
+//! Presentation (Slice 5, spec 15 §5): [`Device::new_presenting`] enables the surface instance extensions, creates the
+//! surface from the caller's window first, and qualifies only devices whose main family can present to it. The surface
+//! is owned by the device owner and destroyed after the device, before the instance. [`Device::new`] stays headless.
 
-use crate::caps::{BindFacts, BindingCaps, Facts, HeapCaps, IndexingCaps, MemCaps, ShaderCaps};
+use crate::caps::{BindFacts, BindingCaps, DeviceIdentity, Facts, GraphicsCaps, HeapCaps, IndexingCaps, MemCaps, ShaderCaps};
 use crate::ext;
 use crate::image_caps::{self, ImageCaps};
+use crate::wsi::{Window, Wsi};
 use ash::vk;
 use std::ffi::{CStr, c_char};
 use std::sync::Arc;
@@ -72,17 +77,62 @@ pub(crate) struct DeviceOwner {
     _entry: ash::Entry,
     instance: ash::Instance,
     device: ash::Device,
+    /// The presentation surface of [`Device::new_presenting`]; destroyed after the device, before the instance.
+    surface: Option<(ash::khr::surface::Instance, vk::SurfaceKHR)>,
 }
 
 impl Drop for DeviceOwner {
     /// Runs after every holder is gone. Objects created from the device that hold no owner (the `destroy(self, dev)`
-    /// types, tool-created objects) must have been destroyed by then.
+    /// types, tool-created objects) must have been destroyed by then; every swapchain of the surface too.
     fn drop(&mut self) {
-        // SAFETY: last holder; idle device, children destroyed (holders' `Drop` ran first), device before instance.
+        // SAFETY: last holder; idle device, children destroyed (holders' `Drop` ran first), device, then surface (no
+        // swapchain left), then instance.
         unsafe {
             let _ = self.device.device_wait_idle();
             self.device.destroy_device(None);
+            if let Some((fns, surface)) = self.surface.take() {
+                fns.destroy_surface(surface, None);
+            }
             self.instance.destroy_instance(None);
+        }
+    }
+}
+
+/// Everything [`Device::open`] selected, handed to [`Device::assemble`].
+struct Opened {
+    physical: vk::PhysicalDevice,
+    family: u32,
+    device: ash::Device,
+    props: vk::PhysicalDeviceProperties,
+    caps: MemCaps,
+    binding: BindingCaps,
+    shader: ShaderCaps,
+    graphics: GraphicsCaps,
+    import: bool,
+    queue_count: u32,
+    image_caps: ImageCaps,
+    swapchain: bool,
+}
+
+/// The surface a presenting device must reach (spec 15 §5 qualification).
+struct PresentTarget<'a> {
+    fns: &'a ash::khr::surface::Instance,
+    surface: vk::SurfaceKHR,
+}
+
+impl PresentTarget<'_> {
+    /// `VK_KHR_swapchain` listed, the main family presents to the surface, and it has at least one format and present
+    /// mode. A failed query counts as "cannot present".
+    fn qualifies(&self, inst: &ash::Instance, pd: vk::PhysicalDevice, family: u32) -> bool {
+        // SAFETY: `pd` came from `inst`; the surface was created from the same instance and is live.
+        unsafe {
+            let swapchain = inst
+                .enumerate_device_extension_properties(pd)
+                .is_ok_and(|e| e.iter().any(|x| x.extension_name_as_c_str().is_ok_and(|n| n == ash::khr::swapchain::NAME)));
+            swapchain
+                && self.fns.get_physical_device_surface_support(pd, family, self.surface).unwrap_or(false)
+                && self.fns.get_physical_device_surface_formats(pd, self.surface).is_ok_and(|f| !f.is_empty())
+                && self.fns.get_physical_device_surface_present_modes(pd, self.surface).is_ok_and(|m| !m.is_empty())
         }
     }
 }
@@ -127,9 +177,15 @@ pub struct Device {
     pub dedicated_transfer: Option<(u32, vk::Queue)>,
     /// `VK_EXT_external_memory_host` functions, when enabled.
     pub host_import: Option<ash::ext::external_memory_host::Device>,
-    /// `VK_KHR_swapchain` is enabled on the device (Slice 5). The instance has no surface extensions: the presenting tool
-    /// creates its own instance and surface and queries it with [`crate::caps::SurfaceCaps`].
+    /// `VK_KHR_swapchain` is enabled on the device (Slice 5). Always true for a [`Device::new_presenting`] device; a
+    /// headless device's instance has no surface extensions.
     pub swapchain: bool,
+    /// Surface and swapchain functions of a [`Device::new_presenting`] device; `None` when headless.
+    pub wsi: Option<Wsi>,
+    /// Graphics-stage features and limits (Slice 5).
+    pub graphics: GraphicsCaps,
+    /// Vendor, device, driver version and pipeline-cache UUID (L2 cache identity).
+    pub identity: DeviceIdentity,
     /// `VK_KHR_push_descriptor` functions, when enabled (`binding.max_push_descriptors` is `Some`).
     pub push_descriptor: Option<ash::khr::push_descriptor::Device>,
     /// `VK_EXT_descriptor_heap` functions, when enabled (`binding.heap` is `Some`).
@@ -207,17 +263,12 @@ pub fn list() -> Result<Vec<Candidate>> {
 impl Device {
     /// Opens the device chosen by `choice`.
     pub fn new(choice: Choice) -> Result<Self> {
-        // SAFETY: loads the system Vulkan loader; no other Vulkan state exists yet.
-        let entry = unsafe { ash::Entry::load() }.map_err(|e| Error::Loader(e.to_string()))?;
-        // Vulkan 1.4 when the loader has it: `VK_EXT_descriptor_heap` then needs no further extension dependencies.
-        // SAFETY: `entry` is loaded.
-        let loader = unsafe { entry.try_enumerate_instance_version()? }.unwrap_or(vk::API_VERSION_1_0);
-        let api = loader.clamp(vk::API_VERSION_1_3, ext::API_VERSION_1_4);
+        let (entry, api) = Self::loader()?;
         let app = vk::ApplicationInfo::default().application_name(c"iron-biscuit").api_version(api);
         // SAFETY: valid create info; destroyed in `Drop` (or below on failure).
         let instance = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)? };
-        match Self::open(&instance, choice, api) {
-            Ok(parts) => Ok(Self::assemble(entry, instance, parts)),
+        match Self::open(&instance, choice, api, None) {
+            Ok(parts) => Ok(Self::assemble(entry, instance, parts, None)),
             Err(e) => {
                 // SAFETY: no child objects survive a failed `open`.
                 unsafe { instance.destroy_instance(None) };
@@ -226,8 +277,61 @@ impl Device {
         }
     }
 
-    #[allow(clippy::type_complexity)]
-    fn open(inst: &ash::Instance, choice: Choice, api: u32) -> Result<(vk::PhysicalDevice, u32, ash::Device, vk::PhysicalDeviceProperties, MemCaps, BindingCaps, ShaderCaps, bool, u32, ImageCaps, bool)> {
+    /// Opens the device chosen by `choice` for presenting to `window` (spec 15 §5). Enables `VK_KHR_surface` and
+    /// `VK_KHR_win32_surface`, creates the surface first, and qualifies only devices that also list `VK_KHR_swapchain`,
+    /// whose main family presents to the surface (`Device::queue` presents) and that report at least one surface
+    /// format and present mode. Ranking is unchanged. `Choice::Uuid` naming a device that cannot present is
+    /// `Error::NoDevice`, never a silent switch. This crate creates no window.
+    ///
+    /// # Safety
+    /// `window` names a live window of this process that outlives the device (and every swapchain made from it).
+    pub unsafe fn new_presenting(choice: Choice, window: Window) -> Result<Self> {
+        let (entry, api) = Self::loader()?;
+        // SAFETY: `entry` is loaded.
+        let have = unsafe { entry.enumerate_instance_extension_properties(None)? };
+        let wanted = [ash::khr::surface::NAME, ash::khr::win32_surface::NAME];
+        if !wanted.iter().all(|w| have.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == *w))) {
+            return Err(Error::NoDevice);
+        }
+        let names = wanted.map(CStr::as_ptr);
+        let app = vk::ApplicationInfo::default().application_name(c"iron-biscuit").api_version(api);
+        let info = vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&names);
+        // SAFETY: valid create info; both extensions are listed by the loader; destroyed in `Drop` or below.
+        let instance = unsafe { entry.create_instance(&info, None)? };
+        let fns = ash::khr::surface::Instance::new(&entry, &instance);
+        // SAFETY: caller contract on `window`; the instance enables `VK_KHR_win32_surface`.
+        let surface = match unsafe { window.create_surface(&entry, &instance) } {
+            Ok(s) => s,
+            Err(e) => {
+                // SAFETY: no child objects exist.
+                unsafe { instance.destroy_instance(None) };
+                return Err(e);
+            }
+        };
+        match Self::open(&instance, choice, api, Some(&PresentTarget { fns: &fns, surface })) {
+            Ok(parts) => Ok(Self::assemble(entry, instance, parts, Some((fns, surface)))),
+            Err(e) => {
+                // SAFETY: no child objects survive a failed `open`; the surface goes before its instance.
+                unsafe {
+                    fns.destroy_surface(surface, None);
+                    instance.destroy_instance(None);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Loads the system loader and picks the instance API version: Vulkan 1.4 when the loader has it
+    /// (`VK_EXT_descriptor_heap` then needs no further extension dependencies), else 1.3.
+    fn loader() -> Result<(ash::Entry, u32)> {
+        // SAFETY: loads the system Vulkan loader; no other Vulkan state exists yet.
+        let entry = unsafe { ash::Entry::load() }.map_err(|e| Error::Loader(e.to_string()))?;
+        // SAFETY: `entry` is loaded.
+        let loader = unsafe { entry.try_enumerate_instance_version()? }.unwrap_or(vk::API_VERSION_1_0);
+        Ok((entry, loader.clamp(vk::API_VERSION_1_3, ext::API_VERSION_1_4)))
+    }
+
+    fn open(inst: &ash::Instance, choice: Choice, api: u32, present: Option<&PresentTarget<'_>>) -> Result<Opened> {
         // SAFETY: the instance is valid.
         let devices = unsafe { inst.enumerate_physical_devices()? };
         let mut best: Option<(vk::PhysicalDevice, u32, (u8, u64))> = None;
@@ -241,6 +345,9 @@ impl Device {
                 if id.device_uuid != uuid {
                     continue;
                 }
+            }
+            if present.is_some_and(|p| !p.qualifies(inst, pd, family)) {
+                continue;
             }
             if best.is_none_or(|(_, _, s)| score > s) {
                 best = Some((pd, family, score));
@@ -264,6 +371,11 @@ impl Device {
         }
         if swapchain {
             enabled.push(ash::khr::swapchain::NAME.as_ptr());
+        }
+        // Slice 5: `FragStencilRefEXT` (spec 15 §3 `exp mrtz` bit 1).
+        let stencil_export = has(ash::ext::shader_stencil_export::NAME);
+        if stencil_export {
+            enabled.push(ash::ext::shader_stencil_export::NAME.as_ptr());
         }
         // Binding extensions: structs are chained only for extensions the device lists. The descriptor heap also needs
         // Vulkan 1.4 on both instance and device (its extension dependencies are then core).
@@ -291,6 +403,22 @@ impl Device {
         // SAFETY: as above; the chained structs outlive the call.
         unsafe { inst.get_physical_device_features2(pd, &mut f2) };
         let (aliased, int64, int16) = (f2.features.sparse_residency_aliased != 0, f2.features.shader_int64 != 0, f2.features.shader_int16 != 0);
+        // Slice 5 graphics features (spec 15 §7), each enabled when reported.
+        let fc = f2.features;
+        let limits = &props.limits;
+        let graphics = GraphicsCaps {
+            clip_distance: fc.shader_clip_distance != 0,
+            cull_distance: fc.shader_cull_distance != 0,
+            sample_rate_shading: fc.sample_rate_shading != 0,
+            sampled_image_dynamic_indexing: fc.shader_sampled_image_array_dynamic_indexing != 0,
+            storage_image_dynamic_indexing: fc.shader_storage_image_array_dynamic_indexing != 0,
+            image_cube_array: fc.image_cube_array != 0,
+            stencil_export,
+            max_patch_components: limits.max_tessellation_control_per_patch_output_components,
+            max_clip_distances: limits.max_clip_distances,
+            max_cull_distances: limits.max_cull_distances,
+            max_combined_clip_cull_distances: limits.max_combined_clip_and_cull_distances,
+        };
         let (ucf, fma) = (ucf_ext && have_ucf.shader_subgroup_uniform_control_flow != 0, fma_ext && have_fma.shader_fma_float32 != 0);
         let (size_control, full_subgroups, extended_types, broadcast_dyn) = (
             have13.subgroup_size_control != 0,
@@ -342,7 +470,12 @@ impl Device {
             .shader_storage_image_multisample(s4.shader_storage_image_multisample)
             .shader_int64(int64)
             .shader_int16(int16)
-            .texture_compression_bc(s4.texture_compression_bc);
+            .texture_compression_bc(s4.texture_compression_bc)
+            .shader_clip_distance(graphics.clip_distance)
+            .shader_cull_distance(graphics.cull_distance)
+            .sample_rate_shading(graphics.sample_rate_shading)
+            .shader_sampled_image_array_dynamic_indexing(graphics.sampled_image_dynamic_indexing)
+            .shader_storage_image_array_dynamic_indexing(graphics.storage_image_dynamic_indexing);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
             .buffer_device_address(true)
             .timeline_semaphore(true)
@@ -410,7 +543,9 @@ impl Device {
                     demote_to_helper: demote,
                     ..Self::shader(inst, pd, size_control, full_subgroups, extended_types, broadcast_dyn)
                 };
-                Ok((pd, family, device, props, caps, binding, shader, import, count, s4, swapchain))
+                // `imageCubeArray` is enabled by the image probe's decision (same feature bit).
+                let graphics = GraphicsCaps { image_cube_array: s4.image_cube_array, ..graphics };
+                Ok(Opened { physical: pd, family, device, props, caps, binding, shader, graphics, import, queue_count: count, image_caps: s4, swapchain })
             }
             Err(e) => {
                 // SAFETY: no child objects exist.
@@ -451,6 +586,8 @@ impl Device {
             shader_float16: false,
             shader_int16: false,
             demote_to_helper: false,
+            signed_zero_inf_nan_preserve_f16: p12.shader_signed_zero_inf_nan_preserve_float16 != 0,
+            denorm_preserve_f16: p12.shader_denorm_preserve_float16 != 0,
         }
     }
 
@@ -532,8 +669,8 @@ impl Device {
         MemCaps::select(&facts).ok_or(Error::NoWindowType)
     }
 
-    fn assemble(entry: ash::Entry, instance: ash::Instance, parts: (vk::PhysicalDevice, u32, ash::Device, vk::PhysicalDeviceProperties, MemCaps, BindingCaps, ShaderCaps, bool, u32, ImageCaps, bool)) -> Self {
-        let (physical, family, device, props, caps, binding, shader, import, queue_count, image_caps, swapchain) = parts;
+    fn assemble(entry: ash::Entry, instance: ash::Instance, parts: Opened, surface: Option<(ash::khr::surface::Instance, vk::SurfaceKHR)>) -> Self {
+        let Opened { physical, family, device, props, caps, binding, shader, graphics, import, queue_count, image_caps, swapchain } = parts;
         // SAFETY: queue 0 of `family` was requested at device creation.
         let queue = unsafe { device.get_device_queue(family, 0) };
         // SAFETY: queue 1 of `family` was requested when `queue_count` ≥ 2.
@@ -556,7 +693,9 @@ impl Device {
         let push_descriptor = binding.max_push_descriptors.map(|_| ash::khr::push_descriptor::Device::new(&instance, &device));
         // SAFETY: `device` was created from `instance`.
         let heap_fns = if binding.heap.is_some() { unsafe { ext::DescriptorHeapFns::load(&instance, &device) } } else { None };
-        let owner = Arc::new(DeviceOwner { _entry: entry, instance: instance.clone(), device: device.clone() });
+        // A presenting device always has `VK_KHR_swapchain` (required by `PresentTarget::qualifies`).
+        let wsi = surface.as_ref().map(|(fns, surface)| Wsi { surface: *surface, surface_fns: fns.clone(), swapchain_fns: ash::khr::swapchain::Device::new(&instance, &device) });
+        let owner = Arc::new(DeviceOwner { _entry: entry, instance: instance.clone(), device: device.clone(), surface });
         Self {
             owner,
             instance,
@@ -578,6 +717,9 @@ impl Device {
             dedicated_transfer,
             host_import,
             swapchain,
+            wsi,
+            graphics,
+            identity: DeviceIdentity::from_props(&props),
             push_descriptor,
             heap_fns,
         }

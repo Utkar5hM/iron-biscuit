@@ -227,6 +227,10 @@ pub struct ResidentImage {
     pub image: vk::Image,
     /// Its view (all mips and layers), for push descriptors.
     pub view: vk::ImageView,
+    /// A cube image's `2D_ARRAY` view of all faces, mips and layers (spec 15 §3: `image_load` / `image_store` /
+    /// `image_get_resinfo` on a cube bind a `D2Array` view of the same T#, `OpImageFetch` forbids `Dim Cube`). Null for
+    /// every other shape.
+    pub layer_view: vk::ImageView,
     /// Its shape.
     pub desc: TextureDesc,
     spec: TextureSpec,
@@ -316,7 +320,7 @@ impl ResidentImage {
         // destroyed below on failure or by `destroy`.
         let image = unsafe { d.create_image(&info, None)? };
         let (aspect, view_aspect) = aspects(desc.format);
-        let mut this = Self { image, view: vk::ImageView::null(), desc, spec, aspect, view_aspect, memory: vk::DeviceMemory::null(), pooled: None, sparse: None };
+        let mut this = Self { image, view: vk::ImageView::null(), layer_view: vk::ImageView::null(), desc, spec, aspect, view_aspect, memory: vk::DeviceMemory::null(), pooled: None, sparse: None };
         let mut alloc = alloc;
         let backed = match alloc.as_deref_mut() {
             // SAFETY: `image` was just created on `dev` and nothing is bound to it yet.
@@ -337,9 +341,16 @@ impl ResidentImage {
             }
         }
         let view_info = this.view_info();
-        // SAFETY: live image; valid view of all its subresources; destroyed by `destroy` (or by the caller on error).
-        match unsafe { d.create_image_view(&view_info, None) } {
-            Ok(v) => this.view = v,
+        // SAFETY: live image; valid views of all its subresources (a cube image is 2D with layers % 6 == 0, so a
+        // `2D_ARRAY` view of it is valid); destroyed by `destroy` (or by the caller on error).
+        let views = unsafe {
+            d.create_image_view(&view_info, None).map(|v| this.view = v).and_then(|()| match this.layer_view_info() {
+                Some(info) => d.create_image_view(&info, None).map(|v| this.layer_view = v),
+                None => Ok(()),
+            })
+        };
+        match views {
+            Ok(()) => {}
             Err(e) => {
                 // SAFETY: as above; a slab range goes back to the allocator that placed it.
                 unsafe {
@@ -424,6 +435,12 @@ impl ResidentImage {
         };
         let range = vk::ImageSubresourceRange { aspect_mask: self.view_aspect, ..self.subresource_range(0, self.desc.mips) };
         vk::ImageViewCreateInfo::default().image(self.image).view_type(ty).format(self.desc.format).subresource_range(range)
+    }
+
+    /// The `2D_ARRAY` view create info of a cube image (all mips, every face of every cube as a layer); `None` for any
+    /// other shape. The `pView` of the `D2Array` descriptor that cube loads, stores and `resinfo` use.
+    pub fn layer_view_info(&self) -> Option<vk::ImageViewCreateInfo<'static>> {
+        (self.spec.cube && self.spec.image_type == vk::ImageType::TYPE_2D).then(|| self.view_info().view_type(vk::ImageViewType::TYPE_2D_ARRAY))
     }
 
     /// Every aspect of the format: `DEPTH` (and `STENCIL`) for depth formats, else `COLOR`.
@@ -518,6 +535,7 @@ impl ResidentImage {
     pub unsafe fn destroy(self, dev: &Device) {
         // SAFETY: guaranteed by the caller; null handles are ignored; `memory` is null for slab-backed images.
         unsafe {
+            dev.device.destroy_image_view(self.layer_view, None);
             dev.device.destroy_image_view(self.view, None);
             dev.device.destroy_image(self.image, None);
             dev.device.free_memory(self.memory, None);
