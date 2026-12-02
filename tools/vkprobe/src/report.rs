@@ -124,6 +124,7 @@ pub fn run(vk: &Vk, pd: vk::PhysicalDevice) -> Res<()> {
     println!("  shaderSubgroupUniformControlFlow={} shaderFmaFloat16={} shaderFmaFloat32={} shaderFmaFloat64={}",
         b(ucf_f.shader_subgroup_uniform_control_flow), b(fma_f.shader_fma_float16), b(fma_f.shader_fma_float32),
         b(fma_f.shader_fma_float64));
+    crate::slice5::run(vk, pd, p11.device_uuid);
     Ok(())
 }
 

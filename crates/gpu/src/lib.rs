@@ -27,7 +27,7 @@ pub mod transfer;
 
 pub use alloc::{ImageAlloc, ImageAllocator};
 pub use bind::SparseBinder;
-pub use caps::{BindingCaps, ConstantPath, HEAP_PUSH_BYTES, HeapCaps, MemCaps, RingKind, RingPlan, ShaderCaps};
+pub use caps::{BindingCaps, ConstantPath, HEAP_PUSH_BYTES, HeapCaps, IndexingCaps, MemCaps, RingKind, RingPlan, ShaderCaps, SurfaceCaps};
 pub use constants::{CONSTANT_PUSH_OFFSET, ConstantBinder, ConstantSource, IMAGE_PUSH_BYTES, IMAGE_PUSH_OFFSET, PushTarget};
 pub use detile::{DETILE_GROUP, DETILE_PUSH_BYTES, DetileMode, DetilePipeline};
 pub use device::{Candidate, Choice, Device, Error, Result, list};

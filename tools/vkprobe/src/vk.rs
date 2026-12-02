@@ -5,10 +5,12 @@ use ash::vk;
 
 /// Loaded Vulkan entry points and one instance.
 pub struct Vk {
-    /// Kept alive for the instance's lifetime.
-    _entry: ash::Entry,
+    /// Kept alive for the instance's lifetime; also builds the surface loaders.
+    pub entry: ash::Entry,
     /// The probe's instance.
     pub instance: ash::Instance,
+    /// `VK_KHR_surface` and `VK_KHR_win32_surface` were enabled on the instance (Windows only; the WSI probe needs them).
+    pub wsi: bool,
 }
 
 impl Vk {
@@ -23,10 +25,15 @@ impl Vk {
         }
         let api = loader.min(vk::make_api_version(0, 1, 4, 0));
         let app = vk::ApplicationInfo::default().application_name(c"iron-biscuit-vkprobe").api_version(api);
-        let info = vk::InstanceCreateInfo::default().application_info(&app);
+        // SAFETY: `entry` is a valid loaded entry.
+        let listed = unsafe { entry.enumerate_instance_extension_properties(None)? };
+        let has = |name: &std::ffi::CStr| listed.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == name));
+        let wsi = cfg!(windows) && has(ash::khr::surface::NAME) && has(ash::khr::win32_surface::NAME);
+        let names = [ash::khr::surface::NAME.as_ptr(), ash::khr::win32_surface::NAME.as_ptr()];
+        let info = vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(if wsi { &names } else { &[] });
         // SAFETY: `info` and `app` outlive the call; the instance is destroyed in `Drop`.
         let instance = unsafe { entry.create_instance(&info, None)? };
-        Ok(Self { _entry: entry, instance })
+        Ok(Self { entry, instance, wsi })
     }
 
     /// Returns device `index`, or the first discrete GPU, or the first device.

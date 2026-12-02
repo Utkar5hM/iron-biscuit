@@ -16,7 +16,7 @@ ash.workspace = true
 biscuit-gpu = { path = "../../crates/gpu" }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys.workspace = true
+windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
 
 [lints]
 workspace = true

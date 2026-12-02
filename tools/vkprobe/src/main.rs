@@ -1,7 +1,8 @@
 //! `vkprobe`: standalone Vulkan capability probe for checks E1-E8.
 //!
 //! Commands:
-//! - `vkprobe report [--device N]`: live query of every E1-E8 feature, limit, property, memory type and extension.
+//! - `vkprobe report [--device N]`: live query of every E1-E8 feature, limit, property, memory type and extension, plus the
+//!   Slice 5 section (FP16/INT16, demote, descriptor indexing, graphics subgroups, swapchain and surface capabilities).
 //! - `vkprobe parse <vulkaninfo.txt>`: pick the E1-E8 fields out of a saved `vulkaninfo` dump (UTF-8 or UTF-16).
 //! - `vkprobe e1 [--device N]`: sparse buffer + device address + mapped device-local host-visible memory test.
 //! - `vkprobe e4 [--device N] [--mib M] [--count K]`: where the driver maps host-visible allocations.
@@ -25,8 +26,11 @@ mod parse;
 mod probes;
 mod report;
 mod shared;
+mod slice5;
 mod sparse;
 mod vk;
+#[cfg(windows)]
+mod wsi;
 
 use std::process::ExitCode;
 

@@ -223,6 +223,35 @@ pub struct BindingCaps {
     pub timestamp_bits: u32,
     /// Constant path chosen once here (order locked in spec 08 section 4).
     pub path: ConstantPath,
+    /// Descriptor indexing features (enabled when supported) and update-after-bind limits (Slice 5).
+    pub indexing: IndexingCaps,
+}
+
+/// Descriptor indexing (Vulkan 1.2 core, Slice 5): the features are the ones `Device::new` enabled, the limits are
+/// `VkPhysicalDeviceVulkan12Properties`. The descriptor-heap path (`BindingCaps::heap`) has no such arrays to size: it
+/// indexes the heap directly, so these matter for the push-descriptor / descriptor-set fallback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IndexingCaps {
+    /// `descriptorIndexing` as reported by the driver (the umbrella flag; not itself enabled, the members below are).
+    pub descriptor_indexing: bool,
+    /// `shaderSampledImageArrayNonUniformIndexing` (enabled when supported).
+    pub sampled_image_nonuniform: bool,
+    /// `shaderStorageImageArrayNonUniformIndexing` (enabled when supported).
+    pub storage_image_nonuniform: bool,
+    /// `descriptorBindingPartiallyBound` (enabled when supported).
+    pub partially_bound: bool,
+    /// `runtimeDescriptorArray` (enabled when supported): `OpTypeRuntimeArray` of descriptors.
+    pub runtime_array: bool,
+    /// `descriptorBindingVariableDescriptorCount` (enabled when supported).
+    pub variable_count: bool,
+    /// `descriptorBindingSampledImageUpdateAfterBind` (enabled when supported).
+    pub sampled_image_update_after_bind: bool,
+    /// `maxPerStageDescriptorUpdateAfterBindSampledImages`.
+    pub max_per_stage_update_after_bind_sampled_images: u32,
+    /// `maxDescriptorSetUpdateAfterBindSampledImages`.
+    pub max_set_update_after_bind_sampled_images: u32,
+    /// `maxPerStageUpdateAfterBindResources`.
+    pub max_per_stage_update_after_bind_resources: u32,
 }
 
 /// Subgroup and fp32 float-control capabilities (Slice 3): Vulkan 1.3 core properties plus two probed extensions,
@@ -269,6 +298,14 @@ pub struct ShaderCaps {
     pub rte_f32: bool,
     /// `shaderRoundingModeRTZFloat32`.
     pub rtz_f32: bool,
+    /// `subgroupQuadOperationsInAllStages`: quad operations in every `subgroup_stages` stage, not only fragment and compute.
+    pub subgroup_quad_all_stages: bool,
+    /// `shaderFloat16` (enabled when supported): `Float16` capability, half-precision ALU in shaders (Slice 5).
+    pub shader_float16: bool,
+    /// `shaderInt16` (enabled when supported): `Int16` capability (Slice 5).
+    pub shader_int16: bool,
+    /// `shaderDemoteToHelperInvocation` (enabled when supported): `OpDemoteToHelperInvocation` (Slice 5).
+    pub demote_to_helper: bool,
 }
 
 impl ShaderCaps {
@@ -291,6 +328,7 @@ pub(crate) struct BindFacts<'a> {
     pub max_push_descriptors: Option<u32>,
     pub unified_layouts: bool,
     pub timestamp_bits: u32,
+    pub indexing: IndexingCaps,
 }
 
 impl BindingCaps {
@@ -317,6 +355,46 @@ impl BindingCaps {
             timestamp_period: f.limits.timestamp_period,
             timestamp_bits: f.timestamp_bits,
             path,
+            indexing: f.indexing,
         }
+    }
+}
+
+/// Presentation capabilities of one surface on one physical device (Slice 5). Plain data: the caller owns the window and
+/// the `VkSurfaceKHR` and passes the `VK_KHR_surface` loader of the instance that created it, so this crate needs no
+/// windowing dependency. Create the swapchain only when `Device::swapchain` is set and `family_presents` is true.
+#[derive(Clone, Debug)]
+pub struct SurfaceCaps {
+    /// `vkGetPhysicalDeviceSurfaceFormatsKHR`.
+    pub formats: Vec<vk::SurfaceFormatKHR>,
+    /// `vkGetPhysicalDeviceSurfacePresentModesKHR`.
+    pub present_modes: Vec<vk::PresentModeKHR>,
+    /// The surface capabilities (image counts, extents, transforms, composite alpha, usage).
+    pub caps: vk::SurfaceCapabilitiesKHR,
+    /// The queue family can present to this surface.
+    pub family_presents: bool,
+}
+
+impl SurfaceCaps {
+    /// Queries `surface` for `pd` and `family`.
+    ///
+    /// # Safety
+    /// `pd` and `surface` must belong to the instance `loader` was created from, and `surface` must be live.
+    pub unsafe fn query(loader: &ash::khr::surface::Instance, pd: vk::PhysicalDevice, surface: vk::SurfaceKHR, family: u32) -> crate::Result<Self> {
+        // SAFETY: the caller guarantees `pd` and `surface` are live and from the same instance as `loader`.
+        unsafe {
+            Ok(Self {
+                formats: loader.get_physical_device_surface_formats(pd, surface)?,
+                present_modes: loader.get_physical_device_surface_present_modes(pd, surface)?,
+                caps: loader.get_physical_device_surface_capabilities(pd, surface)?,
+                family_presents: loader.get_physical_device_surface_support(pd, family, surface)?,
+            })
+        }
+    }
+
+    /// Smallest image count that is at least `want` and within the surface limits (`maxImageCount` 0 = no upper bound).
+    pub fn image_count(&self, want: u32) -> u32 {
+        let n = want.max(self.caps.min_image_count);
+        if self.caps.max_image_count == 0 { n } else { n.min(self.caps.max_image_count) }
     }
 }
