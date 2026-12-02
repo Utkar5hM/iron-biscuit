@@ -1,0 +1,16 @@
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint pat[8] = uint[8](0x00000001u, 0x00400000u, 0x80000001u, 0x00800000u, 0x80000000u, 0x7fc00000u, 0x007fffffu, 0x3f800000u);
+    float x = uintBitsToFloat(pat[i & 7u]);
+    float one = uintBitsToFloat(pc.a), half_ = uintBitsToFloat(pc.b), zero = uintBitsToFloat(pc.c);
+    float r0, r1, r2, r3;
+    if (((i >> 3) & 1u) == 0u) {
+        r0 = x * one; r1 = x + x; r2 = x * half_; r3 = one / x;
+    } else {
+        r0 = inversesqrt(x); r1 = sqrt(x); r2 = fma(x, one, zero); r3 = max(x, zero);
+    }
+    dst[i * 4u + 0u] = floatBitsToUint(r0);
+    dst[i * 4u + 1u] = floatBitsToUint(r1);
+    dst[i * 4u + 2u] = floatBitsToUint(r2);
+    dst[i * 4u + 3u] = floatBitsToUint(r3);
+}

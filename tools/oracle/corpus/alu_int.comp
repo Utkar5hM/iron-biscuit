@@ -1,0 +1,11 @@
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint x = src[i & 255u], y = src[(i * 7u + 3u) & 255u];
+    uint sum = x + y, carry = sum < x ? 1u : 0u, hi, lo;
+    umulExtended(x, y, hi, lo);
+    int sx = int(x);
+    dst[i * 4u + 0u] = (sum ^ (x << (y & 31u))) + (x >> ((y >> 5u) & 31u)) + carry;
+    dst[i * 4u + 1u] = min(x, y) ^ max(x, y) ^ uint(bitCount(x)) ^ uint(findMSB(y | 1u));
+    dst[i * 4u + 2u] = hi ^ lo;
+    dst[i * 4u + 3u] = uint((sx >> 5) + clamp(sx, -1000, 1000) + bitfieldExtract(sx, 4, 9)) ^ bitfieldReverse(y);
+}

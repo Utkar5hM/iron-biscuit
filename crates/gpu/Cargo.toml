@@ -1,0 +1,16 @@
+[package]
+name = "biscuit-gpu"
+description = "Vulkan device core."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ash.workspace = true
+biscuit-frame = { path = "../frame" }
+biscuit-mem = { path = "../mem" }
+
+[lints]
+workspace = true

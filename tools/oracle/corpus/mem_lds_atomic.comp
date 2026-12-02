@@ -1,0 +1,17 @@
+shared uint tile[64];
+shared uint total;
+shared uint hist[8];
+void main() {
+    uint l = gl_LocalInvocationID.x, i = gl_GlobalInvocationID.x;
+    if (l == 0u) total = 0u;
+    if (l < 8u) hist[l] = 0u;
+    tile[l] = src[i & 255u];
+    barrier();
+    atomicAdd(total, tile[l] & 0xffffu);
+    atomicAdd(hist[tile[l] & 7u], 1u);
+    barrier();
+    dst[i * 4u + 0u] = tile[(l + 1u) & 63u] ^ tile[(l + 63u) & 63u];
+    dst[i * 4u + 1u] = total;
+    dst[i * 4u + 2u] = hist[l & 7u];
+    dst[i * 4u + 3u] = tile[l] + hist[(l + 1u) & 7u];
+}

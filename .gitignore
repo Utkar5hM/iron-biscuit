@@ -1,0 +1,12 @@
+refs/
+target/
+build/
+*.spv
+.vscode/
+.claude/settings.local.json
+vulkaninfo.txt
+
+*.log
+*.dmp
+*.rdc
+*.etl

@@ -1,0 +1,22 @@
+[package]
+name = "biscuit-vkprobe"
+description = "Standalone Vulkan capability probe for checks E1-E8. Not part of the runtime."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "vkprobe"
+path = "src/main.rs"
+
+[dependencies]
+ash.workspace = true
+biscuit-gpu = { path = "../../crates/gpu" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[lints]
+workspace = true

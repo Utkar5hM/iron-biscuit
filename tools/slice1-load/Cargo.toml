@@ -1,0 +1,20 @@
+[package]
+name = "biscuit-slice1-load"
+description = "Slice 1 load generator (D7): drives biscuit-mem Parts A and C against a real device. Not part of the runtime."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "slice1-load"
+path = "src/main.rs"
+
+[dependencies]
+ash.workspace = true
+biscuit-gpu = { path = "../../crates/gpu" }
+biscuit-mem = { path = "../../crates/mem" }
+
+[lints]
+workspace = true

@@ -1,0 +1,15 @@
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint x = src[i & 255u], r;
+    if ((x & 1u) != 0u) {
+        if ((x & 6u) == 2u) r = x * 3u + 1u; else r = x >> 3;
+    } else {
+        if (x % 5u < 2u) r = x ^ 0xa5a5a5a5u; else if (x % 7u == 3u) r = ~x; else r = x + i;
+    }
+    if (i % 3u == 0u) r += pc.b;
+    dst[i * 4u + 0u] = r;
+    dst[i * 4u + 1u] = (i & 1u) == 0u ? r * 2u : r - 7u;
+    if ((x & 0x80000000u) != 0u) return;
+    dst[i * 4u + 2u] = r ^ x;
+    dst[i * 4u + 3u] = x < pc.n ? r + 1u : r - 1u;
+}

@@ -1,0 +1,21 @@
+[package]
+name = "biscuit-oracle"
+description = "Runner for external oracles: llvm-mc / llvm-objdump (gfx1030, gfx1013) and spirv-val. Not part of the runtime."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "oracle"
+path = "src/main.rs"
+
+[dependencies]
+ash.workspace = true
+biscuit-gpu = { path = "../../crates/gpu" }
+biscuit-isa = { path = "../../crates/isa" }
+biscuit-lift = { path = "../../crates/lift" }
+
+[lints]
+workspace = true

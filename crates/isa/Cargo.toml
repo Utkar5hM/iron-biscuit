@@ -1,0 +1,11 @@
+[package]
+name = "biscuit-isa"
+description = "RDNA2 (gfx1030) instruction decoder; opcode tables from AMD's MIT machine-readable ISA."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

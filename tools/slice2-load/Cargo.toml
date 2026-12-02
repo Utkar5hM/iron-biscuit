@@ -1,0 +1,21 @@
+[package]
+name = "biscuit-slice2-load"
+description = "Slice 2 gate harness (Stage 2D): drives biscuit-frame + biscuit-gpu binding code against a real device. Not part of the runtime."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "slice2-load"
+path = "src/main.rs"
+
+[dependencies]
+ash.workspace = true
+biscuit-frame = { path = "../../crates/frame" }
+biscuit-gpu = { path = "../../crates/gpu" }
+biscuit-mem = { path = "../../crates/mem" }
+
+[lints]
+workspace = true

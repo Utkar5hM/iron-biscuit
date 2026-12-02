@@ -1,0 +1,10 @@
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    float x = float(int(src[i & 255u] & 0xffffu) - 32768) * (1.0 / 1024.0);
+    float y = float(int(src[(i * 5u + 1u) & 255u] & 0xffffu) - 32768) * (1.0 / 1024.0);
+    float z = uintBitsToFloat(pc.a);
+    dst[i * 4u + 0u] = floatBitsToUint(fma(x, y, z));
+    dst[i * 4u + 1u] = floatBitsToUint(min(abs(x), max(-y, z)) + (x < y ? 1.0 : -1.0));
+    dst[i * 4u + 2u] = floatBitsToUint(floor(x) + ceil(y) + trunc(x * y) + fract(z * x));
+    dst[i * 4u + 3u] = uint(x > y) | (uint(x == y) << 1) | (uint(x <= z) << 2) | (uint(y >= z) << 3) | (uint(abs(x * 64.0)) << 8);
+}

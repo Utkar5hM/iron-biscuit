@@ -1,0 +1,14 @@
+[package]
+name = "biscuit-frame"
+description = "Frame ordering and the binding state machine (Slices 1-2)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+biscuit-mem = { path = "../mem" }
+
+[lints]
+workspace = true
