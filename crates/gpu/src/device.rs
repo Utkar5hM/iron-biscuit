@@ -1,7 +1,7 @@
 //! Device selection and creation.
 //!
-//! A device qualifies when it has Vulkan 1.3, buffer device address, timeline semaphores, sparse binding with
-//! sparse buffer residency, and one queue family with graphics, compute and sparse binding. Among those, the
+//! A device qualifies when it has Vulkan 1.3, buffer device address, timeline semaphores, synchronization2, dynamic
+//! rendering, sparse binding with sparse buffer residency, and one queue family with graphics, compute and sparse binding. Among those, the
 //! preference is discrete over integrated, then the largest device-local heap. Never an index. Tools that need a
 //! specific device (the iGPU shader oracle) pass its UUID.
 //!
@@ -9,6 +9,7 @@
 
 use crate::caps::{BindFacts, BindingCaps, Facts, HeapCaps, MemCaps, ShaderCaps};
 use crate::ext;
+use crate::slice4::{self, Slice4Caps};
 use ash::vk;
 use std::ffi::{CStr, c_char};
 use std::sync::Arc;
@@ -81,7 +82,7 @@ impl Drop for DeviceOwner {
     }
 }
 
-/// One opened device with its single graphics + compute + sparse queue.
+/// One opened device with its graphics + compute + sparse queues (all on one family).
 pub struct Device {
     pub(crate) owner: Arc<DeviceOwner>,
     /// The instance.
@@ -111,6 +112,10 @@ pub struct Device {
     pub binding: BindingCaps,
     /// Subgroup and fp32 float-control capabilities (Slice 3).
     pub shader: ShaderCaps,
+    /// Slice 4 capabilities: queue families, texture formats, sparse images, copy alignment.
+    pub slice4: Slice4Caps,
+    /// Queue 2 of `family`, free for async detile + copies (spec 12 §7), when the family has three or more queues.
+    pub async_queue: Option<vk::Queue>,
     /// `VK_EXT_external_memory_host` functions, when enabled.
     pub host_import: Option<ash::ext::external_memory_host::Device>,
     /// `VK_KHR_push_descriptor` functions, when enabled (`binding.max_push_descriptors` is `Some`).
@@ -126,18 +131,19 @@ fn qualify(inst: &ash::Instance, pd: vk::PhysicalDevice) -> Option<(u32, (u8, u6
     if props.api_version < vk::API_VERSION_1_3 {
         return None;
     }
-    let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
-    let mut feats = vk::PhysicalDeviceFeatures2::default().push_next(&mut f12);
-    // SAFETY: as above; the chained struct outlives the call.
+    let (mut f12, mut f13) = (vk::PhysicalDeviceVulkan12Features::default(), vk::PhysicalDeviceVulkan13Features::default());
+    let mut feats = vk::PhysicalDeviceFeatures2::default().push_next(&mut f12).push_next(&mut f13);
+    // SAFETY: as above; the chained structs outlive the call.
     unsafe { inst.get_physical_device_features2(pd, &mut feats) };
     let core = feats.features;
     if f12.buffer_device_address == 0 || f12.timeline_semaphore == 0 || core.sparse_binding == 0 || core.sparse_residency_buffer == 0 {
         return None;
     }
-    let need = vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | vk::QueueFlags::SPARSE_BINDING;
+    if f13.synchronization2 == 0 || f13.dynamic_rendering == 0 {
+        return None;
+    }
     // SAFETY: as above.
-    let families = unsafe { inst.get_physical_device_queue_family_properties(pd) };
-    let family = families.iter().position(|q| q.queue_flags.contains(need))? as u32;
+    let family = slice4::main_family(&unsafe { inst.get_physical_device_queue_family_properties(pd) })?;
     // SAFETY: as above.
     let mem = unsafe { inst.get_physical_device_memory_properties(pd) };
     let vram = mem.memory_heaps_as_slice().iter().filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).map(|h| h.size).max().unwrap_or(0);
@@ -209,7 +215,7 @@ impl Device {
     }
 
     #[allow(clippy::type_complexity)]
-    fn open(inst: &ash::Instance, choice: Choice, api: u32) -> Result<(vk::PhysicalDevice, u32, ash::Device, vk::PhysicalDeviceProperties, MemCaps, BindingCaps, ShaderCaps, bool, u32)> {
+    fn open(inst: &ash::Instance, choice: Choice, api: u32) -> Result<(vk::PhysicalDevice, u32, ash::Device, vk::PhysicalDeviceProperties, MemCaps, BindingCaps, ShaderCaps, bool, u32, Slice4Caps)> {
         // SAFETY: the instance is valid.
         let devices = unsafe { inst.enumerate_physical_devices()? };
         let mut best: Option<(vk::PhysicalDevice, u32, (u8, u64))> = None;
@@ -293,14 +299,23 @@ impl Device {
         if fma {
             enabled.push(ext::SHADER_FMA.as_ptr());
         }
-        let core = vk::PhysicalDeviceFeatures::default().sparse_binding(true).sparse_residency_buffer(true).sparse_residency_aliased(aliased).shader_int64(int64);
+        // Same `main_family` predicate as `qualify`, so `s4.main.family == family`.
+        let s4 = slice4::probe(inst, pd).ok_or(Error::NoDevice)?;
+        // Sparse-resident texture images need `sparseResidencyImage2D` enabled (VUID-VkImageCreateInfo-flags-00987).
+        let core = vk::PhysicalDeviceFeatures::default()
+            .sparse_binding(true)
+            .sparse_residency_buffer(true)
+            .sparse_residency_aliased(aliased)
+            .sparse_residency_image2_d(s4.sparse_residency_image2d)
+            .shader_int64(int64)
+            .texture_compression_bc(s4.texture_compression_bc);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
             .buffer_device_address(true)
             .timeline_semaphore(true)
             .shader_subgroup_extended_types(extended_types)
             .subgroup_broadcast_dynamic_id(broadcast_dyn);
-        // Dynamic rendering (core 1.3, required by the device requirements' API version): every Slice 2 draw records
-        // into `vkCmdBeginRendering` (VUID-vkCmdBeginRendering-dynamicRendering-06446).
+        // Required by `qualify`: every Slice 2 draw records into `vkCmdBeginRendering`
+        // (VUID-vkCmdBeginRendering-dynamicRendering-06446); every Slice 4 barrier and submit is sync2 (spec 12 §7).
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
             .synchronization2(true)
             .dynamic_rendering(true)
@@ -323,9 +338,9 @@ impl Device {
         if fma {
             feats = feats.push_next(&mut on_fma);
         }
-        // SAFETY: `pd` came from this instance.
-        let count = unsafe { inst.get_physical_device_queue_family_properties(pd) }.get(family as usize).map_or(1, |q| q.queue_count).clamp(1, 2);
-        let prio = [1.0f32; 2];
+        // Queues of the main family only: 0 = work, 1 = binds, 2 = async stream (`slice4::main_queue_count`).
+        let count = slice4::main_queue_count(s4.main.count);
+        let prio = [1.0f32; 3];
         let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio[..count as usize])];
         let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&enabled).push_next(&mut feats);
         // SAFETY: every create-info struct outlives the call; the device is destroyed in `Drop`.
@@ -341,7 +356,7 @@ impl Device {
                     shader_fma_f32: fma,
                     ..Self::shader(inst, pd, size_control, full_subgroups, extended_types, broadcast_dyn)
                 };
-                Ok((pd, family, device, props, caps, binding, shader, import, count))
+                Ok((pd, family, device, props, caps, binding, shader, import, count, s4))
             }
             Err(e) => {
                 // SAFETY: no child objects exist.
@@ -451,12 +466,14 @@ impl Device {
         MemCaps::select(&facts).ok_or(Error::NoWindowType)
     }
 
-    fn assemble(entry: ash::Entry, instance: ash::Instance, parts: (vk::PhysicalDevice, u32, ash::Device, vk::PhysicalDeviceProperties, MemCaps, BindingCaps, ShaderCaps, bool, u32)) -> Self {
-        let (physical, family, device, props, caps, binding, shader, import, queue_count) = parts;
+    fn assemble(entry: ash::Entry, instance: ash::Instance, parts: (vk::PhysicalDevice, u32, ash::Device, vk::PhysicalDeviceProperties, MemCaps, BindingCaps, ShaderCaps, bool, u32, Slice4Caps)) -> Self {
+        let (physical, family, device, props, caps, binding, shader, import, queue_count, slice4) = parts;
         // SAFETY: queue 0 of `family` was requested at device creation.
         let queue = unsafe { device.get_device_queue(family, 0) };
-        // SAFETY: queue 1 of `family` was requested when `queue_count` is 2.
+        // SAFETY: queue 1 of `family` was requested when `queue_count` ≥ 2.
         let bind_queue = if queue_count > 1 { unsafe { device.get_device_queue(family, 1) } } else { queue };
+        // SAFETY: queue 2 of `family` was requested when `queue_count` is 3.
+        let async_queue = (queue_count > 2).then(|| unsafe { device.get_device_queue(family, 2) });
         // SAFETY: `physical` came from `instance`.
         let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
         let mut driver_props = vk::PhysicalDeviceDriverProperties::default();
@@ -471,6 +488,6 @@ impl Device {
         // SAFETY: `device` was created from `instance`.
         let heap_fns = if binding.heap.is_some() { unsafe { ext::DescriptorHeapFns::load(&instance, &device) } } else { None };
         let owner = Arc::new(DeviceOwner { _entry: entry, instance: instance.clone(), device: device.clone() });
-        Self { owner, instance, physical, device, queue, bind_queue, separate_bind_queue: queue_count > 1, family, name, driver, memory, caps, binding, shader, host_import, push_descriptor, heap_fns }
+        Self { owner, instance, physical, device, queue, bind_queue, separate_bind_queue: queue_count > 1, family, name, driver, memory, caps, binding, shader, slice4, async_queue, host_import, push_descriptor, heap_fns }
     }
 }

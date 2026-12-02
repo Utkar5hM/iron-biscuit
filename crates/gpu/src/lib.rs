@@ -14,6 +14,7 @@ pub mod device;
 pub mod ext;
 pub mod heap;
 pub mod memory;
+pub mod slice4;
 pub mod submit;
 
 pub use bind::SparseBinder;
@@ -22,4 +23,5 @@ pub use constants::{CONSTANT_PUSH_OFFSET, ConstantBinder, ConstantSource, IMAGE_
 pub use device::{Candidate, Choice, Device, Error, Result, list};
 pub use heap::{DescriptorHeaps, ImageBackend, ImageUse, PushImage, PushImages, layout_for};
 pub use memory::{BoundBuffer, Slab, SparseWindow, Timeline, WINDOW_PAGE};
+pub use slice4::{FORMATS, FormatCaps, ImageMemory, QueueRole, Slice4Caps};
 pub use submit::{Submitter, alias_barrier};

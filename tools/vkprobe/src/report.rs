@@ -107,6 +107,8 @@ pub fn run(vk: &Vk, pd: vk::PhysicalDevice) -> Res<()> {
         println!("  queue family {i}: timestampValidBits={}", fam.timestamp_valid_bits);
     }
 
+    slice4(inst, pd, p11.device_uuid, &f13, &f, &limits);
+
     println!("== E7 subgroups + float controls");
     println!("  subgroupSize={} min={} max={} requiredSubgroupSizeStages={:?} maxComputeWorkgroupSubgroups={}", p11.subgroup_size,
         p13.min_subgroup_size, p13.max_subgroup_size, p13.required_subgroup_size_stages, p13.max_compute_workgroup_subgroups);
@@ -143,6 +145,69 @@ fn binding(h: &ext::DescriptorHeapProperties, push: &vk::PhysicalDevicePushDescr
     println!("  VK_KHR_push_descriptor={} maxPushDescriptors={}", has("VK_KHR_push_descriptor"), push.max_push_descriptors);
     println!("  VK_KHR_unified_image_layouts={} unifiedImageLayouts={}", has("VK_KHR_unified_image_layouts"), b(uf.unified_image_layouts));
     println!("  timestampPeriod={period} ns timestampComputeAndGraphics={}", b(ts_both));
+}
+
+/// Slice 4 (spec 12 §11): features, queue families, per-format texture / depth / sparse support, then, on a
+/// `biscuit_gpu::Device` opened by UUID (so sparse-image features are enabled), image memory and the ring plan.
+fn slice4(inst: &ash::Instance, pd: vk::PhysicalDevice, uuid: [u8; vk::UUID_SIZE], f13: &vk::PhysicalDeviceVulkan13Features, f: &vk::PhysicalDeviceFeatures,
+    limits: &vk::PhysicalDeviceLimits) {
+    println!("== Slice 4 (spec 12 section 11)");
+    let Some(c) = biscuit_gpu::slice4::probe(inst, pd) else {
+        println!("  no GRAPHICS|COMPUTE|SPARSE_BINDING family: device does not qualify");
+        return;
+    };
+    println!("  synchronization2={} dynamicRendering={} textureCompressionBC={} shaderInt64={} sparseResidencyAliased={}", b(f13.synchronization2),
+        b(f13.dynamic_rendering), c.texture_compression_bc, c.shader_int64, b(f.sparse_residency_aliased));
+    println!("  optimalBufferCopyOffsetAlignment={} optimalBufferCopyRowPitchAlignment={} nonCoherentAtomSize={}",
+        c.optimal_buffer_copy_offset_alignment, c.optimal_buffer_copy_row_pitch_alignment, limits.non_coherent_atom_size);
+    println!("  sparseResidencyImage2D={} residencyStandard2DBlockShape={} residencyAlignedMipSize={}", c.sparse_residency_image2d,
+        c.sparse_standard_2d_block_shape, c.sparse_aligned_mip_size);
+    let q = |r: &biscuit_gpu::QueueRole| {
+        let g = r.min_image_transfer_granularity;
+        format!("family {} x{} {:?} minImageTransferGranularity={}x{}x{}", r.family, r.count, r.flags, g.width, g.height, g.depth)
+    };
+    let free = c.main.count >= 3;
+    println!("  main: {} -> queue 0 work, bind {}, secondQueueFree={free} (async = queue 2)", q(&c.main),
+        if c.main.count >= 2 { "queue 1" } else { "shares queue 0" });
+    println!("  transfer-only: {}", c.transfer.as_ref().map_or("none".into(), q));
+    println!("  compute-only: {}", c.compute.as_ref().map_or("none".into(), q));
+    for fc in &c.formats {
+        let feats = [
+            ("SAMPLED", vk::FormatFeatureFlags::SAMPLED_IMAGE), ("XFER_DST", vk::FormatFeatureFlags::TRANSFER_DST),
+            ("XFER_SRC", vk::FormatFeatureFlags::TRANSFER_SRC), ("COLOR", vk::FormatFeatureFlags::COLOR_ATTACHMENT),
+            ("DEPTH", vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT), ("STORAGE", vk::FormatFeatureFlags::STORAGE_IMAGE),
+        ];
+        let names: Vec<&str> = feats.iter().filter(|(_, bit)| fc.optimal.contains(*bit)).map(|(n, _)| *n).collect();
+        let tex = fc.texture.map_or("refused".into(), |(w, m, l)| format!("maxExtent={w} maxMips={m} maxLayers={l}"));
+        let sparse = fc.sparse.map_or("no".into(), |s| {
+            let g = s.image_granularity;
+            format!("granularity={}x{}x{} flags=[{:?}] aspect={:?}", g.width, g.height, g.depth, s.flags, s.aspect_mask)
+        });
+        println!("  {:?}: optimal=[{}] texture(SAMPLED|XFER_DST) {tex} depthAttachment={} sparse2D: {sparse}", fc.format, names.join("|"),
+            fc.depth_attachment);
+    }
+    let dev = match biscuit_gpu::Device::new(biscuit_gpu::Choice::Uuid(uuid)) {
+        Ok(d) => d,
+        Err(e) => return println!("  biscuit_gpu::Device: {e}"),
+    };
+    let m = &dev.caps;
+    let ring = m.ring.map_or(format!("none (direct={} uma={})", m.direct, m.uma), |r| format!("{:?} {} MiB type {}", r.kind, r.bytes >> 20, r.memory_type));
+    println!("  Device: ring={ring} slab type={} ({} MiB) asyncQueue={}", m.window_type, m.slab_bytes >> 20, dev.async_queue.is_some());
+    let slab = 1u32 << m.window_type;
+    for fc in dev.slice4.formats.iter().filter(|fc| [37, 133, 145, 126].contains(&fc.format.as_raw())) {
+        for sparse in [false, true].into_iter().filter(|&s| !s || fc.sparse.is_some()) {
+            let r = match biscuit_gpu::slice4::image_memory(&dev.device, fc.format, (4096, 4096), 13, 6, sparse) {
+                Ok(r) => r,
+                Err(e) => return println!("  {:?} sparse={sparse}: {e}", fc.format),
+            };
+            let tail = r.sparse.map_or(String::new(), |t| {
+                format!(" tailFirstLod={} tailSize={} tailOffset={:#x} tailStride={}", t.image_mip_tail_first_lod, t.image_mip_tail_size,
+                    t.image_mip_tail_offset, t.image_mip_tail_stride)
+            });
+            println!("  {:?} 4096x4096x6 13 mips sparse={sparse}: memoryTypeBits={:#x} slab={} size={} MiB align={}{tail}", fc.format, r.type_bits,
+                r.type_bits & slab != 0, r.size >> 20, r.alignment);
+        }
+    }
 }
 
 /// E5: memory types, heaps and (if exposed) the current budget.

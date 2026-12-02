@@ -2,7 +2,8 @@
 //!
 //! `BISCUIT_ADDRLIB_DIR` points at `mesa/src/amd/addrlib` (MIT, AMD). The sources are never copied into this repository.
 //! Defines follow Mesa's `src/amd/addrlib/meson.build` (docs/specs/04 §B.2). Without the variable the crate still
-//! builds, and the oracle reports that AddrLib is unavailable.
+//! builds, and the oracle reports that AddrLib is unavailable. The checkout's commit is exported as `BISCUIT_ADDRLIB_COMMIT`
+//! for golden headers.
 
 use std::path::{Path, PathBuf};
 
@@ -29,6 +30,19 @@ fn main() {
     build.define("ADDR_FASTCALL", Some("")).define("LITTLEENDIAN_CPU", None).define("DEBUG", Some("0"));
     build.compile("biscuit_addrlib");
     println!("cargo::rustc-cfg=biscuit_addrlib");
+    println!("cargo::rustc-env=BISCUIT_ADDRLIB_COMMIT={}", mesa_commit(&root).unwrap_or_else(|| "unknown".into()));
+}
+
+/// Commit of the Mesa checkout holding `root`: `.git/HEAD` of the nearest enclosing repository, following one ref.
+fn mesa_commit(root: &Path) -> Option<String> {
+    let git = root.ancestors().map(|d| d.join(".git")).find(|g| g.is_dir())?;
+    println!("cargo::rerun-if-changed={}", git.join("HEAD").display());
+    let head = std::fs::read_to_string(git.join("HEAD")).ok()?;
+    let head = head.trim();
+    match head.strip_prefix("ref: ") {
+        Some(r) => std::fs::read_to_string(git.join(r)).ok().map(|s| s.trim().to_owned()),
+        None => Some(head.to_owned()),
+    }
 }
 
 fn collect_cpp(dir: &Path, out: &mut Vec<PathBuf>) {
