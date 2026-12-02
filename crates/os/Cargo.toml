@@ -1,0 +1,22 @@
+[package]
+name = "biscuit-os"
+description = "Guest OS layer: the aliasing engine, the kernelx shim module and the task engine (Slice 6)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+biscuit-loader = { path = "../loader" }
+biscuit-mem = { path = "../mem" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[features]
+# Planted-fault hooks for the gate harnesses (spec 14 precedent, spec 17 §7.2); never in production builds.
+fault-injection = []
+
+[lints]
+workspace = true

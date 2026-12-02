@@ -2,7 +2,8 @@
 //!
 //! - [`Window::reserve`] reserves one placeholder range inside address limits. Gate 2 decision 3: windows are
 //!   reserved at process start, **before** the Vulkan device is created, so the driver cannot take the space.
-//! - [`Section`] is pagefile-backed committed memory (`SEC_COMMIT`), never file-backed.
+//! - [`Section`] is pagefile-backed memory, never file-backed: committed at creation ([`Section::new`]) or reserved
+//!   and committed page by page through a view ([`Section::reserve`] + [`Window::commit`], spec 17 W4).
 //! - [`Window::map`] / [`Window::unmap`] place a section range at a page-aligned window range and remove it,
 //!   keeping the placeholder and coalescing it with free neighbours, so any free guest range can be remapped at any
 //!   size. Part B drives these.
@@ -17,19 +18,23 @@ use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER, MEMORY_MAPPED_VIEW_ADDRESS, MEM_PRESERVE_PLACEHOLDER,
     MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MapViewOfFile3,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT, UnmapViewOfFile2, VirtualAlloc2,
-    VirtualFree,
+    MEM_COMMIT, MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT, SEC_RESERVE,
+    UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 /// `VirtualFree` flag that merges adjacent placeholders (winnt.h `MEM_COALESCE_PLACEHOLDERS`).
 const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
 
+/// Highest address a GPU-visible window may end at (2^40 - 1): `MEM_ADDRESS_REQUIREMENTS.HighestEndingAddress` for
+/// every window whose addresses must be guest pages ([`crate::page::GuestPage::containing`]).
+pub const GPU_VA_CEILING: u64 = (1u64 << 40) - 1;
+
 fn invalid(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
 
-/// A pagefile-backed, committed memory section: the physical pages behind one or more guest views.
+/// A pagefile-backed memory section: the physical pages behind one or more guest views.
 pub struct Section {
     handle: HANDLE,
     bytes: u64,
@@ -41,14 +46,24 @@ unsafe impl Send for Section {}
 unsafe impl Sync for Section {}
 
 impl Section {
-    /// Creates a section of `bytes` (a multiple of 64 KiB).
+    /// Creates a committed section of `bytes` (a multiple of 64 KiB).
     pub fn new(bytes: u64) -> io::Result<Self> {
+        Self::create(bytes, SEC_COMMIT)
+    }
+
+    /// Creates a section of `bytes` (a multiple of 64 KiB) with nothing committed (`SEC_RESERVE`): a view of it
+    /// charges no commit until [`Window::commit`] commits pages, and a committed page stays committed.
+    pub fn reserve(bytes: u64) -> io::Result<Self> {
+        Self::create(bytes, SEC_RESERVE)
+    }
+
+    fn create(bytes: u64, kind: u32) -> io::Result<Self> {
         if bytes == 0 || bytes % PAGE_SIZE != 0 {
             return Err(invalid("section size must be a non-zero multiple of 64 KiB"));
         }
         // SAFETY: anonymous pagefile-backed section; the handle is closed in `Drop`.
         let handle = unsafe {
-            CreateFileMappingW(INVALID_HANDLE_VALUE, null(), PAGE_READWRITE | SEC_COMMIT, (bytes >> 32) as u32, bytes as u32, null())
+            CreateFileMappingW(INVALID_HANDLE_VALUE, null(), PAGE_READWRITE | kind, (bytes >> 32) as u32, bytes as u32, null())
         };
         if handle.is_null() { Err(io::Error::last_os_error()) } else { Ok(Self { handle, bytes }) }
     }
@@ -89,13 +104,22 @@ unsafe impl Send for Window {}
 impl Window {
     /// Reserves `bytes` (a multiple of 64 KiB) as one placeholder lying within `[lowest, highest]`.
     pub fn reserve(bytes: u64, lowest: u64, highest: u64) -> io::Result<Self> {
+        Self::reserve_aligned(bytes, lowest, highest, 0)
+    }
+
+    /// As [`Window::reserve`], with the base a multiple of `align`: 0 (no requirement beyond 64 KiB) or a power of
+    /// two of at least 64 KiB. Pass [`GPU_VA_CEILING`] as `highest` for a GPU-visible window.
+    pub fn reserve_aligned(bytes: u64, lowest: u64, highest: u64, align: u64) -> io::Result<Self> {
         if bytes == 0 || bytes % PAGE_SIZE != 0 {
             return Err(invalid("window size must be a non-zero multiple of 64 KiB"));
+        }
+        if align != 0 && (!align.is_power_of_two() || align < PAGE_SIZE) {
+            return Err(invalid("window alignment must be 0 or a power of two of at least 64 KiB"));
         }
         let mut req = MEM_ADDRESS_REQUIREMENTS {
             LowestStartingAddress: lowest as *mut c_void,
             HighestEndingAddress: highest as *mut c_void,
-            Alignment: 0,
+            Alignment: align as usize,
         };
         // SAFETY: an all-zero MEM_EXTENDED_PARAMETER is valid; its type and pointer are set next.
         let mut param: MEM_EXTENDED_PARAMETER = unsafe { std::mem::zeroed() };
@@ -215,6 +239,27 @@ impl Window {
         Ok(())
     }
 
+    /// Commits `[at, at + bytes)` read-write. The range must lie inside one mapped view (of a [`Section::reserve`]
+    /// section; on a committed section this changes nothing). One-way and idempotent: a section page cannot be
+    /// decommitted, and committing a committed page succeeds.
+    ///
+    /// # Safety
+    /// The caller serialises this with map/unmap on this window, so the view stays mapped during the call.
+    pub unsafe fn commit(&self, at: u64, bytes: u64) -> io::Result<()> {
+        self.check(at, bytes)?;
+        let views = self.views.borrow();
+        let i = views.partition_point(|&(s, _)| s <= at);
+        if !i.checked_sub(1).and_then(|j| views.get(j)).is_some_and(|&(s, l)| at + bytes <= s + l) {
+            return Err(invalid("range is not inside one mapped view"));
+        }
+        // SAFETY: the range lies in a view we mapped, which the caller keeps mapped; committing never moves pages.
+        if unsafe { VirtualAlloc(at as *const c_void, bytes as usize, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
     /// Unmaps the view starting at `at`, leaving a placeholder merged with its free neighbours.
     ///
     /// # Safety
@@ -332,5 +377,45 @@ mod tests {
             w.map(&sec, 0, b + K64, 2 * K64)?;
         }
         Ok(())
+    }
+
+    /// Spec 17 W3, the audit case: `n` single-page views are mapped and unmapped, then one view of `n` pages maps
+    /// over the placeholders they left, through the public API only.
+    fn one_view_over_single_page_views(n: u64) -> io::Result<()> {
+        let w = Window::reserve_aligned(n * K64, 1 << 32, GPU_VA_CEILING, 0)?;
+        let sec = Section::new(n * K64)?;
+        let b = w.base();
+        // SAFETY: test-owned window, single thread, no references into it.
+        unsafe {
+            for i in 0..n {
+                w.map(&sec, i * K64, b + i * K64, K64)?;
+            }
+            assert_eq!(w.views() as u64, n);
+            // Odd pages first, so later unmaps find a free neighbour on one side or on both.
+            for i in (1..n).step_by(2).chain((0..n).step_by(2)) {
+                w.unmap(b + i * K64)?;
+            }
+            assert_eq!(w.views(), 0);
+            assert!(w.cuts.borrow().is_empty(), "every placeholder merged back");
+            w.map(&sec, 0, b, n * K64)?;
+            assert_eq!(w.views(), 1);
+            assert_eq!(poke(b + (n - 1) * K64, 11), 11);
+            // And back: the big view leaves one placeholder that a single page splits again.
+            w.unmap(b)?;
+            w.map(&sec, 0, b + (n - 1) * K64, K64)?;
+            w.unmap(b + (n - 1) * K64)?;
+            w.map(&sec, 0, b, n * K64)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn w3_4mib_view_over_64_single_pages() -> io::Result<()> {
+        one_view_over_single_page_views(64)
+    }
+
+    #[test]
+    fn w3_128kib_view_over_two_single_pages() -> io::Result<()> {
+        one_view_over_single_page_views(2)
     }
 }
