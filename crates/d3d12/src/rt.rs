@@ -14,7 +14,7 @@ use biscuit_gpu::{CacheFeedback, Device, L2Status, PipelineCompiler, PushImages,
 use biscuit_gpu::heap::DescriptorHeaps;
 use biscuit_lift::{HostFloatCaps, L1Cache, TargetCaps};
 use biscuit_mem::page::{GUEST_PAGES, PAGE_SHIFT};
-use biscuit_mem::timeline::{MAX_QUEUES, Point};
+use biscuit_mem::timeline::{Completed, MAX_QUEUES, Point, QueueId};
 use biscuit_os::Xmem;
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -438,9 +438,33 @@ impl Runtime {
         }
         let sem = vk::Semaphore::from_raw(raw);
         // SAFETY: a live timeline semaphore registered by the owner (destroyed only at uninstall).
-        let v = unsafe { self.dev.device.get_semaphore_counter_value(sem) }.unwrap_or(0);
+        let v = unsafe { self.dev.device.get_semaphore_counter_value(sem) }.unwrap_or_else(|e| self.note(e));
         seen.fetch_max(v, Ordering::Release);
         v >= point.value
+    }
+
+    /// A failed timeline query: `VK_ERROR_DEVICE_LOST` latches the loss for every fence and for storage (spec 21 T1);
+    /// nothing else does. The value to use is 0 (nothing more completed).
+    fn note(&self, e: vk::Result) -> u64 {
+        if e == vk::Result::ERROR_DEVICE_LOST {
+            self.watch.lose();
+        }
+        0
+    }
+
+    /// The completed value of every registered timeline, queried (never a wait). A lost device is latched: this is
+    /// also how a failure whose own result was not kept is settled as loss or not.
+    pub fn timeline_values(&self) -> Completed {
+        let mut done = Completed::default();
+        for q in (0..MAX_QUEUES as u8).filter_map(QueueId::new) {
+            let raw = self.timelines[q.index()].load(Ordering::Acquire);
+            if raw != 0 {
+                // SAFETY: a live timeline semaphore registered by the owner (destroyed only at uninstall).
+                let v = unsafe { self.dev.device.get_semaphore_counter_value(vk::Semaphore::from_raw(raw)) };
+                done.observe(q, v.unwrap_or_else(|e| self.note(e)));
+            }
+        }
+        done
     }
 }
 

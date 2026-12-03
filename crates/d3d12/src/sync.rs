@@ -7,12 +7,19 @@
 //! signal and wait memory dependencies). The wait is already satisfied, so it never stalls. `SetEventOnCompletion` registers with one watcher thread per device, which sets the
 //! guest's event (a Win32 event handle from the kernel shims) once the value completed; a null event blocks the caller
 //! until then, as on PC [A].
+//!
+//! Device loss (spec 21 T1) is one latch per runtime, [`Watch::lose`], set by whoever sees `VK_ERROR_DEVICE_LOST`
+//! first: every fence then reports `u64::MAX` at its next poll, whether or not it has a point pending, and the watcher
+//! is woken. A storage signal whose own lane point was refused on a live device still publishes its value
+//! ([`FenceCore::publish`]), bound to the retire points of the requests ahead of it.
 
 use crate::com::{Com, E_FAIL, E_INVALIDARG, Guid, Hresult, IID_FENCE, IID_PAGEABLE, Interface, S_OK, child_iids};
 use crate::rt::{Runtime, lock};
 use ash::vk;
-use biscuit_mem::timeline::{Point, RetireAt};
+use biscuit_gpu::SinkError;
+use biscuit_mem::timeline::{MAX_QUEUES, Point, QueueId, RetireAt};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -30,6 +37,26 @@ struct FenceState {
     seen: RetireAt,
     /// `(fence value, timeline point, raw timeline semaphore)`, in signal order.
     points: Vec<(u64, Point, u64)>,
+    /// Values bound to several points at once ([`FenceCore::publish`] after a refusal).
+    sets: Vec<Set>,
+}
+
+/// A fence value that completes once every point of `after` did.
+struct Set {
+    value: u64,
+    after: RetireAt,
+    /// The points of `after` not yet seen complete.
+    left: RetireAt,
+    /// Raw timeline semaphore per queue.
+    sems: [u64; MAX_QUEUES],
+}
+
+impl Set {
+    /// Its pending points with their semaphores.
+    fn pending(&self) -> impl Iterator<Item = (Point, u64)> + '_ {
+        let queues = (0..MAX_QUEUES as u8).filter_map(QueueId::new);
+        queues.map(|q| (Point { queue: q, value: self.left.value(q) }, self.sems[q.index()])).filter(|(p, _)| p.value != 0)
+    }
 }
 
 /// Where a fence value stands.
@@ -37,8 +64,9 @@ struct FenceState {
 pub enum Reach {
     /// Completed, by the signal points in this set (empty for an initial value or a signal with nothing submitted).
     Done(RetireAt),
-    /// Reached by the first signal at this point (and its raw timeline semaphore).
-    At(Point, u64),
+    /// Reached once every point of this set completed (what a GPU wait names); one of them is still pending, given
+    /// with its raw timeline semaphore for a CPU wait.
+    At(RetireAt, Point, u64),
     /// No signal reaches it yet.
     Unsignalled,
 }
@@ -61,10 +89,16 @@ fn reached(d: &ash::Device, p: Point, sem: u64) -> Option<bool> {
 }
 
 impl FenceState {
-    fn poll(&mut self, d: &ash::Device) {
+    /// Folds the points that completed. `reached` says whether a point did, `None` once the device is lost. A loss
+    /// latched on `w` by anyone completes the fence even when it has no point to ask about; a loss first seen here
+    /// is latched for everyone else.
+    fn poll(&mut self, w: &Watch, mut reached: impl FnMut(Point, u64) -> Option<bool>) {
+        if w.lost() {
+            return self.lose();
+        }
         let (mut done, mut seen, mut lost) = (self.done, self.seen, false);
         self.points.retain(|&(v, p, sem)| {
-            let Some(hit) = reached(d, p, sem) else {
+            let Some(hit) = reached(p, sem) else {
                 lost = true;
                 return false;
             };
@@ -74,9 +108,26 @@ impl FenceState {
             }
             !hit
         });
+        self.sets.retain_mut(|set| {
+            let mut left = RetireAt::NOW;
+            for (p, sem) in set.pending() {
+                match reached(p, sem) {
+                    Some(true) => {}
+                    Some(false) => left = left.after(p),
+                    None => lost = true,
+                }
+            }
+            set.left = left;
+            if left == RetireAt::NOW {
+                done = done.max(set.value);
+                seen = seen.merge(set.after);
+            }
+            left != RetireAt::NOW
+        });
         self.done = done;
         self.seen = seen;
         if lost {
+            w.lose();
             self.lose();
         }
     }
@@ -86,20 +137,63 @@ impl FenceState {
     fn lose(&mut self) {
         self.done = u64::MAX;
         self.points.clear();
+        self.sets.clear();
     }
 }
 
 impl FenceCore {
     /// The highest signalled value whose point completed.
-    pub fn completed(&self, d: &ash::Device) -> u64 {
+    pub fn completed(&self, w: &Watch, d: &ash::Device) -> u64 {
+        self.completed_by(w, |p, sem| reached(d, p, sem))
+    }
+
+    fn completed_by(&self, w: &Watch, reached: impl FnMut(Point, u64) -> Option<bool>) -> u64 {
         let mut s = lock(&self.state);
-        s.poll(d);
+        s.poll(w, reached);
         s.done
     }
 
     /// Device removed (see [`FenceState::lose`]).
     pub fn lose(&self) {
         lock(&self.state).lose();
+    }
+
+    /// Publishes a storage signal (spec 21 T1; [A] DirectStorage `EnqueueSignal`: the fence is signalled once the
+    /// requests enqueued before it completed, and [A] D3D12: only a removed device's fence reports `UINT64_MAX`).
+    /// `point` is the lane point that orders `v` behind the predecessors `after`, or why it could not be submitted;
+    /// `sem` gives a queue's raw timeline semaphore. Loss latches and completes the fence as lost. Any other failure
+    /// is a refusal on a live device, where the predecessors still retire: `v` is published all the same, bound to
+    /// their points, so no wait on it hangs and a queue `Wait` on it still orders behind them. The error is returned
+    /// either way for the caller's record.
+    pub fn publish(&self, w: &Watch, v: u64, after: RetireAt, point: Result<Point, SinkError>, sem: impl Fn(QueueId) -> u64) -> Result<(), SinkError> {
+        match point {
+            Ok(p) => self.signal(v, p, sem(p.queue)),
+            Err(SinkError::DeviceLost) => {
+                w.lose();
+                self.lose();
+            }
+            Err(_) => self.signal_after(v, after, sem),
+        }
+        point.map(drop)
+    }
+
+    /// Binds `v` to every point of `after`: complete once all of them are (now, when there is none).
+    fn signal_after(&self, v: u64, after: RetireAt, sem: impl Fn(QueueId) -> u64) {
+        let mut sems = [0; MAX_QUEUES];
+        let mut left = RetireAt::NOW;
+        for q in (0..MAX_QUEUES as u8).filter_map(QueueId::new) {
+            sems[q.index()] = sem(q);
+            // A queue with no timeline has nothing pending.
+            if sems[q.index()] != 0 {
+                left = left.after(Point { queue: q, value: after.value(q) });
+            }
+        }
+        let mut s = lock(&self.state);
+        if left == RetireAt::NOW {
+            s.done = s.done.max(v);
+        } else {
+            s.sets.push(Set { value: v, after: left, left, sems });
+        }
     }
 
     /// Binds `v` to `p` (value 0: nothing submitted, so `v` is complete now).
@@ -113,13 +207,21 @@ impl FenceCore {
     }
 
     /// Where value `v` stands.
-    pub fn point_for(&self, d: &ash::Device, v: u64) -> Reach {
+    pub fn point_for(&self, w: &Watch, d: &ash::Device, v: u64) -> Reach {
+        self.point_by(w, v, |p, sem| reached(d, p, sem))
+    }
+
+    fn point_by(&self, w: &Watch, v: u64, reached: impl FnMut(Point, u64) -> Option<bool>) -> Reach {
         let mut s = lock(&self.state);
-        s.poll(d);
+        s.poll(w, reached);
         if s.done >= v {
             return Reach::Done(s.seen);
         }
-        s.points.iter().find(|x| x.0 >= v).map_or(Reach::Unsignalled, |&(_, p, sem)| Reach::At(p, sem))
+        if let Some(&(_, p, sem)) = s.points.iter().find(|x| x.0 >= v) {
+            return Reach::At(RetireAt::NOW.after(p), p, sem);
+        }
+        let set = s.sets.iter().find(|x| x.value >= v);
+        set.and_then(|x| x.pending().next().map(|(p, sem)| Reach::At(x.after, p, sem))).unwrap_or(Reach::Unsignalled)
     }
 }
 
@@ -151,15 +253,15 @@ pub fn create_fence(rt: &Arc<Runtime>, initial: u64) -> *mut c_void {
 unsafe extern "system" fn completed_value(this: *mut c_void) -> u64 {
     // SAFETY: COM contract.
     let Some(f) = (unsafe { Com::<Fence>::from(this) }) else { return 0 };
-    f.body.core.completed(&f.body.rt.dev.device)
+    f.body.core.completed(&f.body.rt.watch, &f.body.rt.dev.device)
 }
 
 unsafe extern "system" fn set_event(this: *mut c_void, v: u64, event: *mut c_void) -> Hresult {
     // SAFETY: COM contract.
     let Some(f) = (unsafe { Com::<Fence>::from(this) }) else { return E_INVALIDARG };
-    let (core, d) = (&f.body.core, &f.body.rt.dev.device);
+    let (core, w, d) = (&f.body.core, &f.body.rt.watch, &f.body.rt.dev.device);
     if !event.is_null() {
-        if core.completed(d) >= v {
+        if core.completed(w, d) >= v {
             // SAFETY: a guest event handle (Win32 event from the kernel shims).
             unsafe { SetEvent(event) };
         } else {
@@ -168,16 +270,17 @@ unsafe extern "system" fn set_event(this: *mut c_void, v: u64, event: *mut c_voi
         return S_OK;
     }
     loop {
-        match core.point_for(d, v) {
+        match core.point_for(w, d, v) {
             Reach::Done(_) => return S_OK,
-            Reach::At(p, sem) => {
+            Reach::At(_, p, sem) => {
                 use ash::vk::Handle;
                 let (sems, values) = ([vk::Semaphore::from_raw(sem)], [p.value]);
                 // SAFETY: a live timeline semaphore; bounded wait on the guest's own thread (PC blocking contract).
                 match unsafe { d.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&values), BLOCK_NS) } {
                     Ok(()) | Err(vk::Result::TIMEOUT) => {}
-                    // Removed device: the fence completes (next turn returns S_OK) and wakes event waiters too.
-                    Err(vk::Result::ERROR_DEVICE_LOST) => core.lose(),
+                    // Removed device: latched, so this fence completes (next turn returns S_OK) and so does every
+                    // other one, with its event waiters.
+                    Err(vk::Result::ERROR_DEVICE_LOST) => w.lose(),
                     // Out of memory: the point may never be observed, so fail instead of spinning.
                     Err(_) => return E_FAIL,
                 }
@@ -189,9 +292,11 @@ unsafe extern "system" fn set_event(this: *mut c_void, v: u64, event: *mut c_voi
 
 type Waiters = (bool, Vec<(Arc<FenceCore>, u64, usize)>);
 
-/// The per-device event watcher.
+/// The per-device event watcher, and the device-loss latch every fence reads (spec 21 T1).
 #[derive(Default)]
 pub struct Watch {
+    /// `VK_ERROR_DEVICE_LOST` was observed on this device; never cleared.
+    lost: AtomicBool,
     list: Mutex<Waiters>,
     cv: Condvar,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -203,6 +308,20 @@ impl Watch {
         let w = self.clone();
         let h = std::thread::Builder::new().name("biscuit-d3d12-fences".into()).spawn(move || w.run(&device));
         *lock(&self.thread) = h.ok();
+    }
+
+    /// The device was lost.
+    pub fn lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
+    }
+
+    /// Latches device loss, from whichever path meets `VK_ERROR_DEVICE_LOST` first, and wakes the watcher: every
+    /// fence reports `u64::MAX` from its next poll on, so every event waiter is set. Takes no lock (a fence poll may
+    /// call it under the watcher's own list lock); a watcher with waiters polls every [`POLL`] regardless.
+    pub fn lose(&self) {
+        if !self.lost.swap(true, Ordering::AcqRel) {
+            self.cv.notify_all();
+        }
     }
 
     fn add(&self, core: Arc<FenceCore>, v: u64, event: usize) {
@@ -217,7 +336,7 @@ impl Watch {
                 break;
             }
             g.1.retain(|(core, v, event)| {
-                let hit = core.completed(d) >= *v;
+                let hit = core.completed(self, d) >= *v;
                 if hit {
                     // SAFETY: a guest event handle registered by `SetEventOnCompletion`.
                     unsafe { SetEvent(*event as *mut c_void) };
@@ -239,5 +358,62 @@ impl Watch {
         if let Some(h) = lock(&self.thread).take() {
             let _ = h.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn point(queue: u8, value: u64) -> Point {
+        Point { queue: QueueId::new(queue).unwrap_or(QueueId::MAIN), value }
+    }
+
+    /// The poll of a device whose timelines stand at `tl` (queue `q`'s semaphore handle is `q + 1`).
+    fn at(tl: [u64; MAX_QUEUES]) -> impl FnMut(Point, u64) -> Option<bool> {
+        move |p, sem| {
+            assert_eq!(sem, p.queue.index() as u64 + 1, "polled with the semaphore of its own queue");
+            Some(tl[p.queue.index()] >= p.value)
+        }
+    }
+
+    /// A storage signal whose lane point was refused with `VK_ERROR_OUT_OF_HOST_MEMORY` (spec 21 T1): the error is
+    /// the caller's, the fence still reaches the requested value once the requests ahead of it retired, a queue
+    /// `Wait` on it names their points before and after, and only device loss takes a fence to `u64::MAX`.
+    #[test]
+    fn a_refused_signal_publishes_its_value_behind_its_predecessors() {
+        let (core, w) = (FenceCore::default(), Watch::default());
+        let after = RetireAt::NOW.after(point(6, 3)).after(point(5, 7));
+        let oom = SinkError::vk(vk::Result::ERROR_OUT_OF_HOST_MEMORY);
+        let sem = |q: QueueId| q.index() as u64 + 1;
+        let mut tl = [0; MAX_QUEUES];
+        assert_eq!(core.publish(&w, 9, after, Err(oom), sem), Err(oom), "the typed error is returned for the record");
+        assert_eq!(core.completed_by(&w, at(tl)), 0, "not ahead of its predecessors, and not as a lost fence");
+        assert!(matches!(core.point_by(&w, 9, at(tl)), Reach::At(set, ..) if set == after), "a GPU wait names every predecessor");
+        tl[6] = 3;
+        assert_eq!(core.completed_by(&w, at(tl)), 0, "lane T retired, lane C has not");
+        tl[5] = 7;
+        assert_eq!(core.completed_by(&w, at(tl)), 9, "the requested value, once the predecessors retired");
+        assert_eq!(core.point_by(&w, 9, at(tl)), Reach::Done(after), "the retired points stay for a later GPU wait");
+        assert!(!w.lost(), "a refusal is not device loss");
+        // Already retired predecessors (nothing left to wait for): complete at the first poll.
+        assert_eq!(core.publish(&w, 10, after, Err(SinkError::Refused("broken")), sem), Err(SinkError::Refused("broken")));
+        assert_eq!(core.completed_by(&w, at(tl)), 10);
+        assert_eq!(core.publish(&w, 11, after, Err(SinkError::DeviceLost), sem), Err(SinkError::DeviceLost));
+        assert!(w.lost(), "loss is latched for the runtime");
+        assert_eq!(core.completed_by(&w, at(tl)), u64::MAX);
+    }
+
+    /// Device loss met by one fence's poll is latched for the runtime: a fence with no point pending, which has
+    /// nothing to ask the device about, completes as lost too, so a wait on a value nothing signalled yet ends.
+    #[test]
+    fn a_latched_loss_reaches_a_fence_with_no_pending_point() {
+        let (idle, busy, w) = (FenceCore::default(), FenceCore::default(), Watch::default());
+        assert_eq!(idle.point_by(&w, 1, at([0; MAX_QUEUES])), Reach::Unsignalled);
+        busy.signal(1, point(0, 1), 1);
+        assert_eq!(busy.completed_by(&w, |_, _| None), u64::MAX, "its point reports the loss");
+        assert!(w.lost(), "the first observer latches it");
+        assert_eq!(idle.completed_by(&w, at([0; MAX_QUEUES])), u64::MAX, "no point to ask, lost all the same");
+        assert_eq!(idle.point_by(&w, 1, at([0; MAX_QUEUES])), Reach::Done(RetireAt::NOW));
     }
 }

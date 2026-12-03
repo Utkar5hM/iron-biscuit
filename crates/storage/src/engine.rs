@@ -11,13 +11,19 @@
 //!
 //! Terminal states (spec 21 T1). Device loss is exactly `VK_ERROR_DEVICE_LOST`, latched by the sink before the
 //! observing call returns and published once in [`Shared`] by whoever sees it first: the dispatcher at the start of a
-//! turn, after a lane submit and after a poll, a queue when a fence signal reports it. Publishing ends the requests
+//! turn, after a lane submit and after a poll, a queue when a fence signal reports it or when it submits and finds
+//! the sink's latch set (a loss the frontend met with storage idle). Publishing ends the requests
 //! every tracked queue still holds unsubmitted, and the dispatcher fails every request it holds whatever its state (a
 //! read or decode in flight when its completion returns, since its buffer is in use until then) and every request
 //! posted later; a lane submit that reports loss is published before any of its requests ends, so no marker behind
 //! them is released as if the device were alive. Any other failure (a refusal, another `VkResult`) ends only the
 //! requests of the batch that met it: batches submitted earlier still complete, and the dispatcher exits, and
 //! destroys its pools and buffers, only once they have (or the device is lost).
+//!
+//! Shutdown ([`Shared::shutdown`]) is a different thing from the loss sweep ([`Shared::lose`]). The sweep runs on
+//! the dispatcher, publishes what it can and waits for nobody. Shutdown first closes admission for every queue under
+//! one lock, so no guest call can release a marker behind its back, then waits for the calls already inside and
+//! drains what they left.
 
 use crate::abi::{Codec, Dst, RawRequest, Req, Src};
 use crate::file::Mount;
@@ -177,18 +183,54 @@ pub struct Shared {
     /// Device loss was observed (spec 21 T1); never cleared.
     lost: AtomicBool,
     staging: AtomicU64,
-    /// Every queue created on this runtime (flushed by [`Shared::flush_queues`]).
+    /// Every queue created on this runtime (swept by [`Shared::lose`], drained by [`Shared::shutdown`]).
     queues: Mutex<Vec<Weak<QueueCore>>>,
-    /// Queues created and not yet gone: a queue in its final release is no longer in `queues` but still publishes.
-    alive: Mutex<usize>,
+    gate: Mutex<Gate>,
+    /// A queue went, or an admitted guest call returned.
     gone: Condvar,
     #[cfg(feature = "fault-injection")]
     delay: Mutex<Option<(u64, u64, u32)>>,
 }
 
+/// Who may still release markers (spec 21 T1 shutdown): one lock for every queue of the runtime.
+#[derive(Default)]
+struct Gate {
+    /// Uninstall closed admission: from here on no guest call enters a queue's order or reaches the sink.
+    closed: bool,
+    /// Guest calls admitted and not yet returned.
+    inside: usize,
+    /// Queues created and not yet gone: a queue in its final release is no longer in `queues` but still publishes.
+    alive: usize,
+}
+
+/// A guest call that may release markers; admitted until dropped.
+pub struct Admitted<'a>(&'a Shared);
+
+impl Drop for Admitted<'_> {
+    fn drop(&mut self) {
+        self.0.gate().inside -= 1;
+        self.0.gone.notify_all();
+    }
+}
+
 impl Shared {
     fn inbox(&self) -> MutexGuard<'_, Inbox> {
         self.inbox.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn gate(&self) -> MutexGuard<'_, Gate> {
+        self.gate.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Admits a guest call that may release markers (an enqueue, `Submit`, `Close`), for as long as the result
+    /// lives; `None` once uninstall closed admission, when the call must end its entry without the order or the sink.
+    pub fn admit(&self) -> Option<Admitted<'_>> {
+        let mut g = self.gate();
+        if g.closed {
+            return None;
+        }
+        g.inside += 1;
+        Some(Admitted(self))
     }
 
     fn stats(&self) -> MutexGuard<'_, Stats> {
@@ -283,13 +325,22 @@ impl Shared {
         });
     }
 
-    /// Device loss was observed. From then on every request ends `DeviceLost` where it stands.
+    /// Device loss was observed. From then on every request ends `DeviceLost` where it stands. A loss only the sink
+    /// has latched so far (the frontend met it, on a path storage was not part of) is observed here: it is latched
+    /// and the dispatcher is woken to publish it.
     pub fn lost(&self) -> bool {
-        self.lost.load(Ordering::Acquire)
+        if self.lost.load(Ordering::Acquire) {
+            return true;
+        }
+        let lost = self.sink.lost();
+        if lost {
+            self.note_loss();
+        }
+        lost
     }
 
-    /// A thread other than the dispatcher observed device loss (a fence signal reported it): latches it and wakes the
-    /// dispatcher, which publishes it ([`Shared::lose`]) and fails what it holds.
+    /// A thread other than the dispatcher observed device loss (a fence signal reported it, or the sink's latch was
+    /// found set): latches it and wakes the dispatcher, which publishes it ([`Shared::lose`]) and fails what it holds.
     pub fn note_loss(&self) {
         if !self.lost.swap(true, Ordering::AcqRel) {
             self.post(|_| ());
@@ -297,15 +348,24 @@ impl Shared {
     }
 
     /// Publishes device loss (spec 21 T1): latches it, then ends what every tracked queue still holds unsubmitted
-    /// (`DeviceLost`), so the markers behind those requests fire too.
+    /// (`DeviceLost`), so the markers behind those requests fire too. A sweep, not a drain: it publishes what this
+    /// thread can and waits for nobody. Markers another thread is publishing are that thread's to finish, and a
+    /// queue in its final release ends its own.
     pub fn lose(&self) {
         self.lost.store(true, Ordering::Release);
-        self.flush_queues();
+        // Dropped with no lock held: this may be a queue's final release, which publishes and untracks.
+        for q in self.tracked() {
+            q.flush();
+        }
     }
 
-    /// Tracks a new queue for [`Shared::flush_queues`].
+    fn tracked(&self) -> Vec<Arc<QueueCore>> {
+        self.queues.lock().unwrap_or_else(PoisonError::into_inner).iter().filter_map(Weak::upgrade).collect()
+    }
+
+    /// Tracks a new queue for [`Shared::lose`] and [`Shared::shutdown`].
     pub fn track(&self, q: &Arc<QueueCore>) {
-        *self.alive.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        self.gate().alive += 1;
         let mut v = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
         v.retain(|w| w.strong_count() > 0);
         v.push(Arc::downgrade(q));
@@ -313,28 +373,38 @@ impl Shared {
 
     /// A tracked queue finished its final release (its last markers are published).
     pub fn untrack(&self) {
-        *self.alive.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        self.gate().alive -= 1;
         self.gone.notify_all();
     }
 
-    /// After [`Shared::stop`] or loss: submits what every queue still holds, so its requests end (cancelled, or
-    /// `DeviceLost`) and its status entries and signals fire in enqueue order, and returns only once every marker
-    /// released so far is published, whichever thread publishes it: each outbox is drained ([`QueueCore::drain`]) and
-    /// a queue in its final release, which can no longer be reached here, is waited for. No lock is held while waiting.
-    pub fn flush_queues(&self) {
+    /// Uninstall, after [`Shared::stop`] and the dispatcher's exit (spec 21 T1 shutdown). Admission closes first,
+    /// for every queue at once: a guest call that arrives later is refused before it can release a marker, so no
+    /// queue drained here can gain one behind this call. Then the calls already admitted are waited for (each
+    /// publishes what it released, or leaves it in an outbox). Only then is the admitted work drained: what every
+    /// queue still holds is submitted, so its requests end cancelled and its status entries and signals fire in
+    /// enqueue order, each outbox is drained ([`QueueCore::drain`]), and a queue in its final release, which can no
+    /// longer be reached here, is waited for. When this returns every released marker is published and no publisher
+    /// is running or can start. No queue lock is held while waiting.
+    pub fn shutdown(&self) {
+        let mut g = self.gate();
+        g.closed = true;
+        while g.inside > 0 {
+            g = self.gone.wait(g).unwrap_or_else(PoisonError::into_inner);
+        }
+        drop(g);
         loop {
-            let queues: Vec<Arc<QueueCore>> = self.queues.lock().unwrap_or_else(PoisonError::into_inner).iter().filter_map(Weak::upgrade).collect();
+            let queues = self.tracked();
             for q in &queues {
-                q.submit();
+                q.flush();
                 q.drain();
             }
             // The references held here keep `queues` alive, so any other queue still counted is releasing (or new).
-            let alive = self.alive.lock().unwrap_or_else(PoisonError::into_inner);
-            let settled = *alive <= queues.len();
+            let g = self.gate();
+            let settled = g.alive <= queues.len();
             if settled {
-                drop(alive);
+                drop(g);
             } else {
-                drop(self.gone.wait_timeout(alive, Duration::from_millis(1)));
+                drop(self.gone.wait_timeout(g, Duration::from_millis(1)));
             }
             // Dropped with no lock held: this may be a queue's final release, which publishes and untracks.
             drop(queues);
@@ -388,11 +458,16 @@ impl Shared {
             lost: AtomicBool::new(false),
             staging: AtomicU64::new(0),
             queues: Mutex::new(Vec::new()),
-            alive: Mutex::new(0),
+            gate: Mutex::new(Gate::default()),
             gone: Condvar::new(),
             #[cfg(feature = "fault-injection")]
             delay: Mutex::new(None),
         })
+    }
+
+    /// Uninstall closed admission (it may still be waiting for admitted calls).
+    pub fn closing(&self) -> bool {
+        self.gate().closed
     }
 }
 
@@ -555,7 +630,7 @@ pub fn start(sink: Arc<dyn StreamSink>, mount: Arc<dyn Mount>) -> Result<(Arc<Sh
         lost: AtomicBool::new(false),
         staging: AtomicU64::new(0),
         queues: Mutex::new(Vec::new()),
-        alive: Mutex::new(0),
+        gate: Mutex::new(Gate::default()),
         gone: Condvar::new(),
         #[cfg(feature = "fault-injection")]
         delay: Mutex::new(None),
@@ -570,7 +645,7 @@ impl Engine {
     fn run(mut self) {
         loop {
             // Loss first: nothing posted this turn may start on a lost device.
-            if !self.lost && (self.sh.lost() || self.sh.sink.lost()) {
+            if !self.lost && self.sh.lost() {
                 self.lose();
             }
             let ib = std::mem::take(&mut *self.sh.inbox());

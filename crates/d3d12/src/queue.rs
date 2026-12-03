@@ -383,9 +383,12 @@ impl Owner {
     pub fn poll(&mut self, rt: &Runtime) {
         let mut done = Completed::default();
         for q in &self.queues {
-            if let Ok(v) = q.tl.completed(&rt.dev) {
+            let v = q.tl.completed(&rt.dev);
+            if let Ok(v) = v {
                 done.observe(q.id, v);
                 rt.seen[q.id.index()].fetch_max(v, Ordering::Release);
+            } else if matches!(v, Err(biscuit_gpu::Error::Vk(vk::Result::ERROR_DEVICE_LOST))) {
+                rt.watch.lose(); // latched for every fence and for storage (spec 21 T1)
             }
         }
         if let Ok(v) = self.bind_tl.completed(&rt.dev) {
@@ -906,6 +909,8 @@ impl Owner {
     fn fail(&mut self, rt: &Runtime) {
         self.broken = true;
         Stats::bump(&rt.stats.fatal);
+        // If this was device loss, one timeline query latches it now for fences and storage (spec 21 T1).
+        let _ = rt.timeline_values();
     }
 
     /// Submits the queue's pending waits with no work so a later signal is ordered after them (`Signal` after `Wait`).
@@ -1340,10 +1345,9 @@ unsafe extern "system" fn wait(this: *mut c_void, fence: *mut c_void, value: u64
     let rt = &q.body.rt;
     // A completed value still names its signal points: the GPU wait (already satisfied, never a stall) is what makes
     // the producer queue's writes visible here, also between distinct queues of one family.
-    let after = match f.body.core.point_for(&rt.dev.device, value) {
+    let after = match f.body.core.point_for(&rt.watch, &rt.dev.device, value) {
         Reach::Done(seen) if seen == RetireAt::NOW => return S_OK,
-        Reach::Done(seen) => seen,
-        Reach::At(p, _) => RetireAt::NOW.after(p),
+        Reach::Done(seen) | Reach::At(seen, ..) => seen,
         // Wait-before-signal seam (refused, counted): a fence value maps to a queue timeline point only when a
         // `Signal` binds it, so a GPU wait for a value no `Signal` reached yet has no point to wait on. Accepting it
         // would need the queue's later submissions held on the CPU until that `Signal`, which D5 forbids.
