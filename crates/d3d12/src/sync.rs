@@ -49,17 +49,25 @@ pub struct FenceCore {
     state: Mutex<FenceState>,
 }
 
-fn reached(d: &ash::Device, p: Point, sem: u64) -> bool {
+/// Whether `p` completed; `None` once the device is lost.
+fn reached(d: &ash::Device, p: Point, sem: u64) -> Option<bool> {
     use ash::vk::Handle;
     // SAFETY: a timeline semaphore of a live guest queue (destroyed only at uninstall, after the watcher stopped).
-    unsafe { d.get_semaphore_counter_value(vk::Semaphore::from_raw(sem)) }.is_ok_and(|v| v >= p.value)
+    match unsafe { d.get_semaphore_counter_value(vk::Semaphore::from_raw(sem)) } {
+        Ok(v) => Some(v >= p.value),
+        Err(vk::Result::ERROR_DEVICE_LOST) => None,
+        Err(_) => Some(false),
+    }
 }
 
 impl FenceState {
     fn poll(&mut self, d: &ash::Device) {
-        let (mut done, mut seen) = (self.done, self.seen);
+        let (mut done, mut seen, mut lost) = (self.done, self.seen, false);
         self.points.retain(|&(v, p, sem)| {
-            let hit = reached(d, p, sem);
+            let Some(hit) = reached(d, p, sem) else {
+                lost = true;
+                return false;
+            };
             if hit {
                 done = done.max(v);
                 seen = seen.after(p);
@@ -68,6 +76,16 @@ impl FenceState {
         });
         self.done = done;
         self.seen = seen;
+        if lost {
+            self.lose();
+        }
+    }
+
+    /// Device removed: every value counts as completed, so every wait and event finishes ([A] PC: a removed
+    /// device's fences report `UINT64_MAX`).
+    fn lose(&mut self) {
+        self.done = u64::MAX;
+        self.points.clear();
     }
 }
 
@@ -77,6 +95,11 @@ impl FenceCore {
         let mut s = lock(&self.state);
         s.poll(d);
         s.done
+    }
+
+    /// Device removed (see [`FenceState::lose`]).
+    pub fn lose(&self) {
+        lock(&self.state).lose();
     }
 
     /// Binds `v` to `p` (value 0: nothing submitted, so `v` is complete now).
@@ -153,7 +176,9 @@ unsafe extern "system" fn set_event(this: *mut c_void, v: u64, event: *mut c_voi
                 // SAFETY: a live timeline semaphore; bounded wait on the guest's own thread (PC blocking contract).
                 match unsafe { d.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&values), BLOCK_NS) } {
                     Ok(()) | Err(vk::Result::TIMEOUT) => {}
-                    // Device lost or out of memory: the point never completes, so fail instead of spinning.
+                    // Removed device: the fence completes (next turn returns S_OK) and wakes event waiters too.
+                    Err(vk::Result::ERROR_DEVICE_LOST) => core.lose(),
+                    // Out of memory: the point may never be observed, so fail instead of spinning.
                     Err(_) => return E_FAIL,
                 }
             }

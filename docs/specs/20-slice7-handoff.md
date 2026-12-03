@@ -97,8 +97,8 @@ report-only, and record cost is the first optimization target for Slice 8.
 Sign-off: Gate 7 PASS on RTX 5070 and AMD RDNA2 iGPU; signed off by the owner.
 
 ## 7. Open items and deferred
-- **Open**: the event form of `SetEventOnCompletion` treats a failed timeline read as "not reached", so after device
-  loss its event never fires. Needs an owner decision on device-removed fence semantics (complete to `u64::MAX` or fail).
+- **Resolved after sign-off**: device loss completes every fence to `u64::MAX` ([A] PC removed-device behaviour), so
+  blocking `SetEventOnCompletion` returns and watcher events fire instead of hanging.
 - **Open**: warm two-pass runs report `record_pso_waits 5` while the L2-backed compile finishes; creation feedback
   still reports 0 misses.
 - **Narrowed**: `D24_UNORM_S8_UINT` is outside the Slice 7 format subset until a stencil attachment path exists.
