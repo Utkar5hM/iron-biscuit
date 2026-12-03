@@ -27,10 +27,10 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use windows_sys::Win32::System::Threading::SetEvent;
 
-/// Watcher poll period while a registered value has no signal bound yet (nothing to wait on), and without its own
-/// semaphore.
+/// Watcher poll period while any event is registered (bounds a loss or a bound-later value whose wake nobody rings),
+/// and without its own semaphore.
 const POLL: Duration = Duration::from_millis(1);
-/// Longest single semaphore wait of a blocking `SetEventOnCompletion`, and of the watcher.
+/// Longest single semaphore wait of a blocking `SetEventOnCompletion`, and of the idle watcher.
 const BLOCK_NS: u64 = 100_000_000;
 
 #[derive(Default)]
@@ -385,7 +385,7 @@ impl Watch {
         if let Some((d, sem, value)) = lock(&self.bell).as_mut() {
             *value += 1;
             // SAFETY: a live timeline semaphore of this device with no pending GPU signal; the value rises. On a lost
-            // device this may fail: the watcher's wait then returns in finite time anyway [A] (Lost Device).
+            // device this may fail: a watcher with events registered waits at most `POLL`, so loss still wakes them.
             let _ = unsafe { d.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(*sem).value(*value)) };
         }
     }
@@ -400,10 +400,11 @@ impl Watch {
                 break;
             }
             let bell = lock(&self.bell).as_ref().map(|b| (b.1, b.2));
-            let (mut n, mut unsignalled) = (0, false);
+            let mut n = 0;
             if let Some((sem, value)) = bell {
                 (sems[0], values[0], n) = (sem, value + 1, 1);
             }
+            let first = n;
             g.1.retain(|(core, v, event)| match core.point_for(self, d, *v) {
                 Reach::Done(_) => {
                     // SAFETY: a guest event handle registered by `SetEventOnCompletion`.
@@ -413,17 +414,14 @@ impl Watch {
                 Reach::At(_, p, sem) => {
                     use ash::vk::Handle;
                     let sem = vk::Semaphore::from_raw(sem);
-                    match sems[1..n].iter().position(|&s| s == sem) {
-                        Some(i) => values[1 + i] = values[1 + i].min(p.value),
+                    match sems[first..n].iter().position(|&s| s == sem) {
+                        Some(i) => values[first + i] = values[first + i].min(p.value),
                         None if n < sems.len() => (sems[n], values[n], n) = (sem, p.value, n + 1),
-                        None => unsignalled = true,
+                        None => {}
                     }
                     true
                 }
-                Reach::Unsignalled => {
-                    unsignalled = true;
-                    true
-                }
+                Reach::Unsignalled => true,
             });
             if bell.is_none() {
                 g = if g.1.is_empty() {
@@ -433,9 +431,10 @@ impl Watch {
                 };
                 continue;
             }
+            // Registered events are re-polled every `POLL` (V3): a value bound by a later `Signal`, or a loss whose
+            // bell signal failed, wakes nobody; a GPU signal of a pending point still ends the wait at once.
+            let timeout = if g.1.is_empty() { BLOCK_NS } else { POLL.as_nanos() as u64 };
             drop(g);
-            // A value with nothing bound yet completes only after a later `Signal`, which wakes nobody: re-polled.
-            let timeout = if unsignalled { POLL.as_nanos() as u64 } else { BLOCK_NS };
             let info = vk::SemaphoreWaitInfo::default().flags(vk::SemaphoreWaitFlags::ANY).semaphores(&sems[..n]).values(&values[..n]);
             // SAFETY: live timeline semaphores (the guest queues' are destroyed only after the watcher stopped).
             if unsafe { d.wait_semaphores(&info, timeout) } == Err(vk::Result::ERROR_DEVICE_LOST) {
