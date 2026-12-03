@@ -3,6 +3,10 @@
 Status: **approved 2026-12-02** (Gate 2 record in §13). Phase 3 starts with Slice 1; E9, E10 and the ring check
 are recorded in `specs/05-slice1-memory-measurements.md`.
 
+iron-biscuit is an independent, modular RDNA2-to-Vulkan translation and runtime architecture built from public specifications.
+
+Slices 1-8 are signed off. The active milestone is [v0.1.0 hardening](specs/24-v0.1-hardening-plan.md) as defined by Spec 24. It covers the task-engine wait fix, the `biscuit inspect` and `biscuit run --overlay` CLI commands, host recording, binding and submission performance with 10,000-draw lists, and shader lift latency measurement. [Spec 24 §5](specs/24-v0.1-hardening-plan.md#5-exit-criteria-for-v010-all-required-steady-state) defines the exit criteria. Slice 9 (BVH4 ray tracing) is deferred until after v0.1.0.
+
 Inputs: `CLAUDE.md`, the Gate 1 decisions D1–D8 (recorded in §1),
 `specs/01–04`, and measurements taken on the target machine on 2026-12-02 (`vulkaninfo.txt`, git-ignored, plus
 `tools/vkprobe e1` and `e4`). Measured values are tagged **[M]**; everything else keeps the provenance tiers of
@@ -19,7 +23,7 @@ Everything else in Gate 1 holds.
 
 | ID | Owner's pick | Consequence in this RFC |
 |---|---|---|
-| D1 | **A**: clean core, `bind` empty | No proprietary-derived constants anywhere; slices are driven by load generators and oracles (§11) |
+| D1 | **A**: clean core, `bind` empty | Constants have documented public or measured provenance; slices are driven by load generators and oracles (§11) |
 | D2 | **V-any**: Vulkan; Win11 + RTX 5070 primary, Linux portable | Every feature is gated individually by query; no vendor branch outside `gpu` |
 | D3 | **M1**, gated on E1 | **E1 failed.** Revised host-split design in §5, pending re-approval |
 | D4 | **Recommended** | GFX10.1/10.3 decoder, typed SSA, ReadLaneElimination, checked Erosa–Hendren, paired Wave64 for compute only, graphics stages fail closed (§8) |
@@ -221,7 +225,7 @@ submit and retire path (S1); the per-draw push path (S2); paired-Wave64 lowering
 
 ## 14. Gate 3 amendment: slice order from Slice 4.5 on
 
-Status: **proposed** (2026-12-02), for owner approval at Gate 3 before Slice 5 implementation starts. Source:
+This amendment was proposed on 2026-12-02 for owner approval at Gate 3 before Slice 5 implementation. Source:
 `specs/13-slice4-handoff.md` §5 (Slice 5 entry state) and the Slices 1-4 audit roadmap. Where this section and §10 or
 §11 disagree, this section wins once approved.
 

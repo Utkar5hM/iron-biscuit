@@ -1,6 +1,6 @@
 # iron-biscuit
 
-Clean-room Rust runtime for source-built x64 PE32+ guests and RDNA2 (gfx1030) graphics on Vulkan 1.4. The implementation uses public AMD ISA, SPIR-V, Vulkan, PE/COFF and Windows specifications, with open-source references and synthetic inputs for verification.
+iron-biscuit is an independent, modular RDNA2-to-Vulkan translation and runtime architecture built from public specifications. The Rust runtime supports source-built x64 PE32+ guests and RDNA2 (gfx1030) graphics on Vulkan 1.4. The implementation uses public AMD ISA, SPIR-V, Vulkan, PE/COFF and Windows specifications, with open-source references and synthetic inputs for verification.
 
 The loader maps guest images and resolves imports through a registry populated by the OS shim and services. Guest writes become GPU-visible through explicit `Xmem::publish`, which drains dirty alias pages through `AliasBitmap::take_dirty` into the staging ring. The graphics stack lifts RDNA2 shaders to SPIR-V and handles texture detiling, Vulkan submission and presentation. The `biscuit-d3d12` frontend records into preallocated command lists and submits across DIRECT, COMPUTE and COPY queues with queue-family ownership transfers. The submission owner encodes short lists, and the recording threads encode longer lists.
 
@@ -74,9 +74,11 @@ The AMD `slice8-load` margin is thin: one of four gate attempts measured p50 259
 
 [Slice 6 handoff](docs/specs/18-slice6-handoff.md) records the Gate 6 host measurements: **100/100 deterministic boots**, load latency **p50 81 us / p99 108 us**, **0 traps** and **0 probes**.
 
-## Clean-room roadmap
+## Roadmap
 
-The remaining slices use public specifications, independent open-source references and source-built synthetic guests. Open items and deferred scope are recorded in the [Slice 7 handoff](docs/specs/20-slice7-handoff.md) and the [Slice 8 handoff](docs/specs/22-slice8-handoff.md). Slice 9 is paused.
+Slices 1-8 are signed off. The active milestone is [v0.1.0 hardening](docs/specs/24-v0.1-hardening-plan.md) as defined by Spec 24. It covers the task-engine wait fix, the `biscuit inspect` and `biscuit run --overlay` CLI commands, host recording, binding and submission performance with 10,000-draw lists, and shader lift latency measurement. [Spec 24 §5](docs/specs/24-v0.1-hardening-plan.md#5-exit-criteria-for-v010-all-required-steady-state) defines the exit criteria. Slice 9 (BVH4 ray tracing) is deferred until after v0.1.0.
+
+Open items and deferred scope are recorded in the [Slice 7 handoff](docs/specs/20-slice7-handoff.md) and the [Slice 8 handoff](docs/specs/22-slice8-handoff.md).
 
 | Slice | Target Scope | Primary Gate |
 |---|---|---|
