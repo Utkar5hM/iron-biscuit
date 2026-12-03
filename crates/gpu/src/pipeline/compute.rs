@@ -134,7 +134,9 @@ impl VkBackend {
             info = info.push_next(&mut size);
         }
         let mut flags2 = vk::PipelineCreateFlags2CreateInfoKHR::default().flags(ext::PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT);
-        let mut create = vk::ComputePipelineCreateInfo::default().stage(info).layout(layout);
+        let mut feedback = vk::PipelineCreationFeedback::default();
+        let mut fb = vk::PipelineCreationFeedbackCreateInfo::default().pipeline_creation_feedback(&mut feedback);
+        let mut create = vk::ComputePipelineCreateInfo::default().stage(info).layout(layout).push_next(&mut fb);
         if heap {
             create = create.push_next(&mut flags2);
         }
@@ -142,6 +144,7 @@ impl VkBackend {
         // destroyed at shutdown with the graphics ones.
         let pipes = unsafe { self.device.create_compute_pipelines(self.cache, &[create], None) }.map_err(|(_, e)| e)?;
         let pipe = pipes.first().copied().ok_or(vk::Result::ERROR_UNKNOWN)?;
+        core.record_feedback(&feedback);
         Ok(Built { state: PipelineState::Ready(pipe), layout, set_layout })
     }
 }

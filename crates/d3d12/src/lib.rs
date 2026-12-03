@@ -171,30 +171,37 @@ pub fn uninstall() -> Option<Report> {
     let (l1, c) = (rt.l1.stats(), rt.compiler.stats());
     (report.l1_memory, report.l1_disk, report.l1_lifted, report.pipelines_compiled) = (l1.memory, l1.disk, l1.lifted, c.compiled);
     report.l2_loaded_bytes = if let L2Status::Loaded(n) = c.l2 { n } else { 0 };
+    (report.l2_status, report.l2_saves, report.l2_save_errors, report.feedback) = (c.l2, c.l2_saves, c.l2_save_errors, c.feedback);
+    (report.build_ns, report.max_build_ns) = (c.total_compile_ns, c.max_compile_ns);
+    let persists = rt.cfg.l2_dir.is_some();
     teardown.objects = Arc::strong_count(&rt) as u64 - 1;
     if let Ok(rt) = Arc::try_unwrap(rt) {
         // SAFETY: the device is idle and the runtime has no other holder.
-        unsafe { destroy(rt) };
+        let saved = unsafe { destroy(rt) };
+        if persists {
+            *if saved { &mut report.l2_saves } else { &mut report.l2_save_errors } += 1;
+        }
         teardown.destroyed = true;
     }
     report.teardown = teardown;
     Some(report)
 }
 
-/// Destroys every host object of an idle runtime.
+/// Destroys every host object of an idle runtime; true when the compiler's final L2 save succeeded.
 ///
 /// # Safety
 /// The device is idle; nothing references the runtime.
-unsafe fn destroy(rt: Runtime) {
+unsafe fn destroy(rt: Runtime) -> bool {
     let Runtime { dev, compiler, desc, window, owner, samplers, .. } = rt;
     let owner = owner.into_inner().unwrap_or_else(PoisonError::into_inner);
     // SAFETY: caller contract: no pending work; the window goes before the slab it was bound to.
     unsafe {
-        let _ = compiler.shutdown();
+        let saved = compiler.shutdown().is_ok();
         samplers.destroy(&dev.device);
         drop(desc);
         window.destroy(&dev);
         owner.destroy(&dev);
+        saved
     }
 }
 

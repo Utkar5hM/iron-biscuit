@@ -19,7 +19,8 @@
 //! sampled-image / sampler arrays are `UPDATE_AFTER_BIND` (with `UPDATE_AFTER_BIND_POOL`); arrays are `PARTIALLY_BOUND`
 //! when the feature is enabled. A required subgroup size is attached only to a stage listed in
 //! `requiredSubgroupSizeStages` (the AMD RDNA2 iGPU lists `COMPUTE` only), else dropped: graphics stages lower one guest
-//! lane per invocation (spec 15 §3), so they never depend on it.
+//! lane per invocation (spec 15 §3), so they never depend on it. Every creation chains the core creation feedback
+//! ([`CacheFeedback`]).
 
 use crate::caps::{DeviceIdentity, ShaderCaps};
 use crate::device::{Device, DeviceOwner, Error, Result};
@@ -264,10 +265,13 @@ pub struct CompileStats {
     pub compiled: u64,
     /// Pipelines failed (cancelled ones included).
     pub failed: u64,
-    /// Longest worker compile, nanoseconds.
+    /// Longest worker build, nanoseconds: shader modules, layout and `vkCreate*Pipelines` (a deferred job's lift runs
+    /// before and is excluded).
     pub max_compile_ns: u64,
-    /// Sum of worker compile times, nanoseconds.
+    /// Sum of worker build times, nanoseconds (as `max_compile_ns`).
     pub total_compile_ns: u64,
+    /// Driver creation feedback of the pipelines built.
+    pub feedback: CacheFeedback,
     /// L2 load outcome.
     pub l2: L2Status,
     /// L2 files written.
@@ -513,6 +517,7 @@ struct Counters {
     l2_saves: AtomicU64,
     l2_save_errors: AtomicU64,
     since_save: AtomicU64,
+    feedback: FeedbackCounters,
 }
 
 /// What builds pipelines and persists the cache (Vulkan in production; a stand-in in the unit tests).
@@ -775,6 +780,7 @@ impl<B: Backend> Engine<B> {
             failed: l(&s.failed),
             max_compile_ns: l(&s.max_compile_ns),
             total_compile_ns: l(&s.total_compile_ns),
+            feedback: s.feedback.snapshot(),
             l2: self.core().l2,
             l2_saves: l(&s.l2_saves),
             l2_save_errors: l(&s.l2_save_errors),
@@ -1035,6 +1041,8 @@ impl VkBackend {
             .depth_attachment_format(if has_depth { desc.depth_format } else { vk::Format::UNDEFINED })
             .stencil_attachment_format(if has_stencil { desc.depth_format } else { vk::Format::UNDEFINED });
         let mut flags2 = vk::PipelineCreateFlags2CreateInfoKHR::default().flags(ext::PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT);
+        let mut feedback = vk::PipelineCreationFeedback::default();
+        let mut fb = vk::PipelineCreationFeedbackCreateInfo::default().pipeline_creation_feedback(&mut feedback);
         let mut info = vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)
             .vertex_input_state(&vi)
@@ -1046,7 +1054,8 @@ impl VkBackend {
             .color_blend_state(&cb)
             .dynamic_state(&dy)
             .layout(layout)
-            .push_next(&mut rendering);
+            .push_next(&mut rendering)
+            .push_next(&mut fb);
         if heap {
             info = info.push_next(&mut flags2);
         }
@@ -1054,6 +1063,7 @@ impl VkBackend {
         // destroyed at shutdown.
         let pipes = unsafe { self.device.create_graphics_pipelines(self.cache, &[info], None) }.map_err(|(_, e)| e)?;
         let pipe = pipes.first().copied().ok_or(vk::Result::ERROR_UNKNOWN)?;
+        core.record_feedback(&feedback);
         Ok(Built { state: PipelineState::Ready(pipe), layout, set_layout })
     }
 
@@ -1253,9 +1263,12 @@ const _: () = {
 };
 
 mod compute;
+mod feedback;
 
 pub use compute::{ComputeDesc, DeferredDesc, DeferredJob, Stages};
 use compute::heap_mappings;
+pub use feedback::CacheFeedback;
+use feedback::FeedbackCounters;
 
 #[cfg(test)]
 mod tests {

@@ -1,6 +1,10 @@
 //! The external reference (spec 19 §7): what every frame's readback must hold. The render target of each variant is
 //! drawn natively with Vulkan from authored GLSL on the same device (exact-parity class of Slice 5: same device,
 //! same operations, byte for byte); the compute outputs are computed on the CPU from the kernel's definition.
+//!
+//! Baseline GPU time (reported only, never the guest's): each variant's render pass is bracketed by timestamps at
+//! `ALL_COMMANDS` [A Vulkan 1.3 `vkCmdWriteTimestamp2`], so a sample is the GPU time of `DRAWS` native draws, their
+//! attachment loads and stores, on this separate reference device. `None` when the queue family has no timestamp bits.
 
 use crate::Res;
 use ash::vk;
@@ -104,11 +108,16 @@ fn compile(dir: &Path, stage: &str, glsl: &str) -> Res<Vec<u32>> {
     Ok(std::fs::read(&spv)?.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
 }
 
+/// Every variant's expected readback and the baseline render pass GPU times, nanoseconds (`None`: no timestamp bits).
+type Reference = (Vec<Vec<u8>>, Option<Vec<f64>>);
+
 struct Targets {
     color: ResidentImage,
     depth: ResidentImage,
     read: BoundBuffer,
     pool: vk::CommandPool,
+    /// Two timestamp queries, when the family has timestamp bits.
+    queries: Option<vk::QueryPool>,
 }
 
 fn image(dev: &Device, format: vk::Format, usage: vk::ImageUsageFlags) -> Res<ResidentImage> {
@@ -122,8 +131,9 @@ fn full_barrier(d: &ash::Device, cb: vk::CommandBuffer) {
     unsafe { biscuit_gpu::alias_barrier(d, cb) };
 }
 
-/// Draws the scene of variant `v` with the color words `colors` and returns the texels.
-fn draw(dev: &Device, t: &Targets, pipeline: vk::Pipeline, layout: vk::PipelineLayout, v: u32, colors: &[u32]) -> Res<Vec<u8>> {
+/// Draws the scene of variant `v` with the color words `colors` and returns the texels and the render pass GPU time
+/// in nanoseconds (when timed).
+fn draw(dev: &Device, t: &Targets, pipeline: vk::Pipeline, layout: vk::PipelineLayout, v: u32, colors: &[u32]) -> Res<(Vec<u8>, Option<f64>)> {
     let d = &dev.device;
     let alloc = vk::CommandBufferAllocateInfo::default().command_pool(t.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1);
     // SAFETY: a live pool of this thread.
@@ -155,6 +165,10 @@ fn draw(dev: &Device, t: &Targets, pipeline: vk::Pipeline, layout: vk::PipelineL
         d.cmd_clear_color_image(cb, t.color.image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: CLEAR }, &ranges[..1]);
         d.cmd_clear_depth_stencil_image(cb, t.depth.image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 }, &ranges[1..]);
         full_barrier(d, cb);
+        if let Some(q) = t.queries {
+            d.cmd_reset_query_pool(cb, q, 0, 2);
+            d.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, q, 0);
+        }
         d.cmd_begin_rendering(cb, &info);
         d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipeline);
         d.cmd_set_viewport(cb, 0, &[viewport]);
@@ -168,6 +182,9 @@ fn draw(dev: &Device, t: &Targets, pipeline: vk::Pipeline, layout: vk::PipelineL
             d.cmd_draw(cb, 3, 1, 0, 0);
         }
         d.cmd_end_rendering(cb);
+        if let Some(q) = t.queries {
+            d.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, q, 1);
+        }
         full_barrier(d, cb);
         d.cmd_copy_image_to_buffer(cb, t.color.image, vk::ImageLayout::GENERAL, t.read.buffer, &[region]);
         let host = [vk::MemoryBarrier2::default()
@@ -182,11 +199,22 @@ fn draw(dev: &Device, t: &Targets, pipeline: vk::Pipeline, layout: vk::PipelineL
         d.queue_wait_idle(dev.queue)?;
         d.free_command_buffers(t.pool, &cbs);
     }
+    let bits = dev.binding.timestamp_bits;
+    let ns = match t.queries {
+        Some(q) => {
+            let mut ticks = [0u64; 2];
+            // SAFETY: a live pool whose two queries the completed submission wrote.
+            unsafe { d.get_query_pool_results(q, 0, &mut ticks, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT)? };
+            let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+            Some((ticks[1].wrapping_sub(ticks[0]) & mask) as f64 * f64::from(dev.binding.timestamp_period))
+        }
+        None => None,
+    };
     // SAFETY: the host-coherent readback is mapped for `RT_BYTES` and the copy completed.
-    Ok(unsafe { std::slice::from_raw_parts(t.read.ptr, RT_BYTES) }.to_vec())
+    Ok((unsafe { std::slice::from_raw_parts(t.read.ptr, RT_BYTES) }.to_vec(), ns))
 }
 
-fn render(dev: &Device, dir: &Path) -> Res<Vec<Vec<u8>>> {
+fn render(dev: &Device, dir: &Path) -> Res<Reference> {
     let (pipeline, layout) = pipeline(&dev.device, &compile(dir, "vert", VERT)?, &compile(dir, "frag", FRAG)?)?;
     let flags = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
     let host = biscuit_gpu::caps::pick(&dev.memory, u32::MAX, &[(flags, vk::MemoryPropertyFlags::empty())]).ok_or("no host-coherent memory")?;
@@ -197,34 +225,44 @@ fn render(dev: &Device, dir: &Path) -> Res<Vec<Vec<u8>>> {
         read: BoundBuffer::new(dev, RT_BYTES as u64, host)?,
         // SAFETY: valid create info; destroyed below.
         pool: unsafe { dev.device.create_command_pool(&pool, None)? },
+        queries: match dev.binding.timestamp_bits {
+            0 => None,
+            // SAFETY: valid create info; destroyed below.
+            _ => Some(unsafe { dev.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2), None)? }),
+        },
     };
-    let mut out = Vec::new();
+    let (mut out, mut gpu) = (Vec::new(), Vec::new());
     for v in 0..VARIANTS {
         let words = outputs(v);
-        let mut frame = draw(dev, &t, pipeline, layout, v, &words[..REGION_WORDS])?;
+        let (mut frame, ns) = draw(dev, &t, pipeline, layout, v, &words[..REGION_WORDS])?;
         frame.extend(words.iter().flat_map(|w| w.to_le_bytes()));
         out.push(frame);
+        gpu.extend(ns);
     }
     // SAFETY: the queue is idle; nothing uses these objects any more.
     unsafe {
         dev.device.destroy_pipeline(pipeline, None);
         dev.device.destroy_pipeline_layout(layout, None);
         dev.device.destroy_command_pool(t.pool, None);
+        if let Some(q) = t.queries {
+            dev.device.destroy_query_pool(q, None);
+        }
         t.read.destroy(dev);
         t.color.destroy(dev);
         t.depth.destroy(dev);
     }
-    Ok(out)
+    Ok((out, t.queries.map(|_| gpu)))
 }
 
-/// The expected readback of every variant, from a device of its own (opened and dropped before the guest's).
-pub fn expected(uuid: [u8; 16], dir: &Path) -> Res<Vec<Vec<u8>>> {
+/// The expected readback of every variant, from a device of its own (opened and dropped before the guest's), and the
+/// baseline render pass GPU time per variant in nanoseconds (`None`: no timestamp bits).
+pub fn expected(uuid: [u8; 16], dir: &Path) -> Res<Reference> {
     let dev = Device::new(Choice::Uuid(uuid))?;
-    let frames = render(&dev, dir)?;
+    let (frames, gpu) = render(&dev, dir)?;
     // A scene that draws nothing would compare clean for the wrong reason.
     let clear = frames.iter().any(|f| f[..RT_BYTES].chunks_exact(4).filter(|t| *t != &f[..4]).count() < RT_BYTES / 64);
     if clear {
         return Err("the native reference is blank".into());
     }
-    Ok(frames)
+    Ok((frames, gpu))
 }

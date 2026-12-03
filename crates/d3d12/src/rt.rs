@@ -10,7 +10,7 @@ use ash::vk;
 use ash::vk::Handle;
 use biscuit_frame::record::AliasBitmap;
 use biscuit_gpu::heap::root::RootBackend;
-use biscuit_gpu::{Device, PipelineCompiler, PushImages, SparseWindow};
+use biscuit_gpu::{CacheFeedback, Device, L2Status, PipelineCompiler, PushImages, SparseWindow};
 use biscuit_gpu::heap::DescriptorHeaps;
 use biscuit_lift::{HostFloatCaps, L1Cache, TargetCaps};
 use biscuit_mem::page::{GUEST_PAGES, PAGE_SHIFT};
@@ -116,6 +116,21 @@ pub struct Report {
     pub pipelines_compiled: u64,
     /// See [`Report::pipelines_compiled`].
     pub l2_loaded_bytes: u64,
+    /// The L2 load outcome at install: `Cold` (no file) and `Rejected` (a file that never reached the driver) apart.
+    pub l2_status: L2Status,
+    /// L2 files written (after each `SAVE_EVERY` new pipelines and the final one at uninstall, which is attempted only
+    /// when uninstall destroys the runtime), and writes that failed.
+    pub l2_saves: u64,
+    /// See [`Report::l2_saves`].
+    pub l2_save_errors: u64,
+    /// Driver creation feedback of every pipeline built (Vulkan 1.3 core `VkPipelineCreationFeedback`): hits, misses,
+    /// unknown, and the driver's own creation time.
+    pub feedback: CacheFeedback,
+    /// Compiler worker build time over every pipeline, summed and maxed, nanoseconds: shader modules, layouts and
+    /// `vkCreate*Pipelines`; the deferred lift runs before it and is excluded.
+    pub build_ns: u64,
+    /// See [`Report::build_ns`].
+    pub max_build_ns: u64,
     /// What uninstall freed and what it found still referenced.
     pub teardown: Teardown,
 }

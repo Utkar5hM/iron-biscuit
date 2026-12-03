@@ -50,6 +50,8 @@ pub struct Args {
     pub two_pass: bool,
     /// That directory (kept); a temporary one otherwise.
     pub cache_dir: Option<PathBuf>,
+    /// Bracket every submission on the DIRECT host queue with GPU timestamps (layers off, no plant).
+    pub gpu_time: bool,
 }
 
 /// Result of parsing.
@@ -61,7 +63,7 @@ pub enum Cli {
 
 pub const USAGE: &str = "usage: slice7-load [--frames N] [--no-swapchain] [--backend heap|push] [--coherency staged]
                    [--device <index|nvidia|amd|name>] [--guest PATH] [--validate] [--list]
-                   [--two-pass [--cache-dir PATH]]
+                   [--two-pass [--cache-dir PATH]] [--gpu-time]
                    [--plant-drop-publish | --plant-skip-alias-barrier | --plant-qfot-drop-release |
                     --plant-third-queue | --plant-desc-inplace | --plant-com-slot]
 defaults: --frames 2000, presenting through a window, heap backend where the device has the extension, every device
@@ -70,12 +72,25 @@ defaults: --frames 2000, presenting through a window, heap backend where the dev
              device shim with its causal trackers
 --two-pass   each device runs twice over one L1/L2 cache directory, cold then warm (clean runs only); with
              --cache-dir the directory is kept and its per-device subdirectory must be empty
+--gpu-time   layers-off measurement: a harness shim brackets each vkQueueSubmit2 on the DIRECT host queue with GPU
+             timestamps (the production path has no timestamp); this run's submit CPU times include the shim
 exit codes: 0 clean pass; 1 failure, or a planted fault reported as PLANT DETECTED; 2 usage; 3 plant not detected;
             4 plant blocked (the core has no hook for it)";
 
 /// Parses `argv` without the program name.
 pub fn parse(mut argv: impl Iterator<Item = String>) -> Result<Cli, String> {
-    let mut a = Args { frames: 2000, swapchain: true, backend: Backend::Auto, validate: false, device: String::new(), guest: None, plant: None, two_pass: false, cache_dir: None };
+    let mut a = Args {
+        frames: 2000,
+        swapchain: true,
+        backend: Backend::Auto,
+        validate: false,
+        device: String::new(),
+        guest: None,
+        plant: None,
+        two_pass: false,
+        cache_dir: None,
+        gpu_time: false,
+    };
     while let Some(arg) = argv.next() {
         let mut value = || argv.next().ok_or(format!("{arg} needs a value"));
         let plant = match arg.as_str() {
@@ -125,6 +140,10 @@ pub fn parse(mut argv: impl Iterator<Item = String>) -> Result<Cli, String> {
                 a.cache_dir = Some(value()?.into());
                 continue;
             }
+            "--gpu-time" => {
+                a.gpu_time = true;
+                continue;
+            }
             "--list" => return Ok(Cli::List),
             "--help" | "-h" => return Ok(Cli::Help),
             "--plant-drop-publish" => Plant::DropPublish,
@@ -145,6 +164,9 @@ pub fn parse(mut argv: impl Iterator<Item = String>) -> Result<Cli, String> {
     }
     if a.two_pass && a.plant.is_some() {
         return Err("--two-pass runs clean passes only".into());
+    }
+    if a.gpu_time && (a.validate || a.plant.is_some()) {
+        return Err("--gpu-time measures layers-off clean runs only".into());
     }
     if a.cache_dir.is_some() && !a.two_pass {
         return Err("--cache-dir needs --two-pass".into());

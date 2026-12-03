@@ -12,10 +12,12 @@
 //! EXERCISED`, a failure) and a tracker or a readback saw the invariant broken. `--plant-desc-inplace` runs either
 //! backend (see `causal.rs` for what the push backend can and cannot show). `--plant-third-queue` needs a COMPUTE host
 //! queue distinct from DIRECT's and COPY's (else blocked, exit 4). `--two-pass` is the persistent cache check.
+//! `--gpu-time` is a layers-off measurement of the DIRECT host queue's submissions (see `gputime.rs`).
 
 mod cache;
 mod causal;
 mod cli;
+mod gputime;
 mod host;
 mod native;
 mod plant;
@@ -24,7 +26,7 @@ mod plant;
 mod window;
 
 use ash::vk;
-use biscuit_d3d12::rt::Config;
+use biscuit_d3d12::rt::{Config, Report};
 use biscuit_frame::fault::{self, Fault};
 use biscuit_gpu::heap::root::RootBackend;
 use biscuit_gpu::{Candidate, Choice, Device, GuestQueue, Window};
@@ -136,7 +138,9 @@ fn percentile(v: &mut [f64], p: usize) -> f64 {
     v.get((v.len() * p).div_ceil(100).saturating_sub(1)).copied().unwrap_or(0.0)
 }
 
-fn telemetry(log: &host::Log) {
+/// Reported only (spec 19 §8): no pass or fail threshold. `native` is the reference device's baseline (never the
+/// guest's path); `direct` the `--gpu-time` measurement of the guest's DIRECT submissions.
+fn telemetry(log: &host::Log, r: &Report, frames: u32, native: Option<Vec<f64>>, direct: Option<gputime::Summary>) {
     let ns = |ticks: u64| ticks as f64 * 1.0e9 / log.qpf.max(1) as f64;
     let mut record: Vec<f64> = log.records.iter().map(|&(t, d)| ns(t) / d.max(1) as f64).collect();
     let mut submit: Vec<f64> = log.submits.iter().map(|&t| ns(t) / 1.0e3).collect();
@@ -150,6 +154,40 @@ fn telemetry(log: &host::Log) {
         submit.len(),
         ns(log.pso_ticks) / 1.0e6
     );
+    let (f, ms) = (r.feedback, |n: u64| n as f64 / 1.0e6);
+    println!(
+        "pipelines: {} built; driver creation feedback hit {} miss {} unknown {}; driver creation time (VkPipelineCreationFeedback duration, valid creations only) total {:.3} ms max {:.3} ms; compiler worker build (modules, layout, vkCreate*Pipelines; lift excluded) total {:.3} ms max {:.3} ms",
+        r.pipelines_compiled,
+        f.hits,
+        f.misses,
+        f.unknown,
+        ms(f.driver_ns),
+        ms(f.max_driver_ns),
+        ms(r.build_ns),
+        ms(r.max_build_ns)
+    );
+    match native {
+        Some(mut v) => println!(
+            "native reference baseline (separate device, authored GLSL, not the guest path): render pass GPU time p50 {:.1} us max {:.1} us over {} variants of {DRAWS} draws",
+            percentile(&mut v, 50) / 1.0e3,
+            percentile(&mut v, 100) / 1.0e3,
+            v.len()
+        ),
+        None => println!("native reference baseline: GPU timestamps unavailable (the queue family reports 0 valid timestamp bits)"),
+    }
+    if let Some(mut d) = direct {
+        let total: f64 = d.samples.iter().sum();
+        let per_frame = if d.busy == 0 && d.lost == 0 { format!("{:.1} us", total / f64::from(frames.max(1)) / 1.0e3) } else { "unknown (calls unmeasured)".into() };
+        println!(
+            "gpu-time (DIRECT host queue, per vkQueueSubmit2 call, layers off): {} calls p50 {:.1} us p99 {:.1} us max {:.1} us; sum per frame {per_frame}; {} unmeasured (slot in flight), {} lost",
+            d.samples.len(),
+            percentile(&mut d.samples, 50) / 1.0e3,
+            percentile(&mut d.samples, 99) / 1.0e3,
+            percentile(&mut d.samples, 100) / 1.0e3,
+            d.busy,
+            d.lost
+        );
+    }
 }
 
 fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8], work: &std::path::Path) -> Res<Outcome> {
@@ -162,7 +200,7 @@ fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8
         _ => None,
     };
     std::fs::create_dir_all(work)?;
-    let expected = if com { Vec::new() } else { native::expected(c.uuid, work)? };
+    let (expected, native_gpu) = if com { (Vec::new(), None) } else { native::expected(c.uuid, work)? };
     let win = if args.swapchain { Some(window::AppWindow::new(RT as i32, RT as i32)?) } else { None };
     let mut dev = match &win {
         // SAFETY: `win` is a live window of this thread and outlives the device (uninstalled before `win` drops).
@@ -186,6 +224,11 @@ fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8
         dev.name, dev.driver, cfg.backend, direct.family, compute.family, copy.family,
     );
     let shimmed = plant::arm(&mut dev, args.plant, args.validate)?;
+    if args.gpu_time {
+        if let Err(why) = gputime::arm(&mut dev, direct.queue, direct.family) {
+            println!("gpu-time: unavailable: {why}");
+        }
+    }
     if shimmed {
         causal::begin(xmem.base(), push.then_some(DESCRIPTORS))?;
     }
@@ -208,6 +251,7 @@ fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8
     };
     let (log, allocs, regions) = host::finish();
     let trace = causal::finish();
+    let direct_gpu = gputime::finish();
     let report = biscuit_d3d12::uninstall().ok_or("no runtime to uninstall")?;
     let hits = switch.map(|f| {
         fault::arm(f, false);
@@ -240,7 +284,7 @@ fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8
         println!("validation shim: not installed (loader dispatch; no host wait anywhere in submission)");
     }
     println!("window records at exit: views {} placeholders {} sections {} pending binds {}; traps {} probes {}", books.views, books.placeholders, books.sections, books.pending_binds, process.traps(), process.probes());
-    telemetry(&log);
+    telemetry(&log, &report, frames, native_gpu, direct_gpu);
     let storage = if push { "mirror slot offsets" } else { "driver descriptor addresses" };
     if let Some((alias, desc, overflow)) = &trace {
         println!(
@@ -341,7 +385,7 @@ fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8
         expect(!push || (desc.confirmed > 0 && desc.unconfirmed == 0), "the recorded pushes did not hold the declared identities");
     }
     if let Some((_, pass)) = &run_cache {
-        problems.extend(cache::check(*pass, &report).into_iter().map(str::to_owned));
+        problems.extend(cache::check(*pass, &report));
     }
     for p in &problems {
         println!("problem: {p}");

@@ -47,7 +47,7 @@ pub use image_caps::{FORMATS, FormatCaps, ImageCaps, ImageMemory, QueueRole, TEX
 pub use l2::{L2Reject, L2Status};
 pub use memory::{BoundBuffer, Slab, SparseWindow, Timeline, WINDOW_PAGE};
 pub use pipeline::{
-    BlendState, CompileStats, DescBinding, DescKind, DescSource, GraphicsDesc, PipelineCompiler, PipelineId, PipelineState, ShaderId,
+    BlendState, CacheFeedback, CompileStats, DescBinding, DescKind, DescSource, GraphicsDesc, PipelineCompiler, PipelineId, PipelineState, ShaderId,
     StageBindings,
 };
 pub use staging::StagingBuffer;
