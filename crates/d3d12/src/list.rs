@@ -209,21 +209,27 @@ pub struct List {
     exec: AtomicU64,
 }
 
-// SAFETY: `rec` is reached only by the thread that wins `busy` (recording calls) or by the owner under its lock while
-// the list is closed (`ExecuteCommandLists`), which the guest's PC rules order after `Close`.
+// SAFETY: `rec` is reached only by the thread that wins `busy`: a recording call, or the owner claiming the list for
+// `ExecuteCommandLists`.
 unsafe impl Sync for List {}
 // SAFETY: the raw pointers in `rec` name COM objects the guest keeps alive across threads (PC free-threading); the
 // list owns no thread-affine state.
 unsafe impl Send for List {}
 
 impl List {
-    /// The recorded state, for the owner at execute time; `None` while a thread records.
+    /// Claims the recorded state for the owner at execute time; `None` while a thread records or resets it. Recording
+    /// calls, `Close` and `Reset` racing the execution are refused until [`List::unclaim`].
     ///
     /// # Safety
-    /// The caller holds the owner lock; the guest does not record into the list during the call (PC rule).
-    pub unsafe fn rec(&self) -> Option<&Rec> {
-        // SAFETY: caller contract, checked with `busy`.
-        (!self.busy.load(Ordering::Acquire)).then(|| unsafe { &*self.rec.get() })
+    /// The caller holds the owner lock and calls [`List::unclaim`] once it no longer reads the returned state.
+    pub unsafe fn claim(&self) -> Option<&Rec> {
+        // SAFETY: `busy` won gives exclusive access until `unclaim`.
+        (!self.busy.swap(true, Ordering::Acquire)).then(|| unsafe { &*self.rec.get() })
+    }
+
+    /// Ends a [`List::claim`].
+    pub fn unclaim(&self) {
+        self.busy.store(false, Ordering::Release);
     }
 
     /// Owner: the point of the current recording's latest execution (value 0: never executed).
@@ -586,6 +592,10 @@ fn resolve(l: &List, rec: &mut Rec, compute: bool, s: &mut Scratch) -> Result<Bo
         let table = *bind.tables.get(u.param as usize).ok_or(E_INVALIDARG)?;
         // SAFETY: a table handle the guest set from a live shader-visible heap.
         let (heap, base) = unsafe { Heap::at(table) }.ok_or(E_INVALIDARG)?;
+        // The table must lie in the shader-visible heap of its type bound by `SetDescriptorHeaps` ([A] PC).
+        if !std::ptr::eq(rec.cur_heaps[usize::from(heap.ty == TYPE_SAMPLER)], heap) {
+            return Err(E_INVALIDARG);
+        }
         let index = base.checked_add(u.offset).ok_or(E_INVALIDARG)?;
         let record = heap.record(index).ok_or(E_INVALIDARG)?;
         // One consistent snapshot of the view, its push sampler and its host slot (a writer of this index publishing
@@ -650,6 +660,10 @@ fn resolve(l: &List, rec: &mut Rec, compute: bool, s: &mut Scratch) -> Result<Bo
         // The declared block from the 256-aligned address must lie in one placement, whole (spec 19 D2).
         let len = u64::from(c.bytes);
         let h = rt.host(va, len).ok_or(E_INVALIDARG)?;
+        // UPLOAD and READBACK are never shader-writable ([A] PC), through a root view either.
+        if c.write && !h.window {
+            return Err(E_INVALIDARG);
+        }
         let at = base + 8 * c.param as usize;
         bind.push.get_mut(at..at + 8).ok_or(E_INVALIDARG)?.copy_from_slice(&h.bda.to_le_bytes());
         s.use_(h, va, len, c.write)?;
@@ -1080,8 +1094,10 @@ unsafe extern "system" fn set_scissors(this: *mut c_void, n: u32, r: *const [i32
         match (n, unsafe { r.as_ref() }) {
             (0, _) => {}
             (1, Some(&[left, top, right, bottom])) if right >= left && bottom >= top => {
-                let extent = vk::Extent2D { width: (right - left) as u32, height: (bottom - top) as u32 };
-                let s = vk::Rect2D { offset: vk::Offset2D { x: left, y: top }, extent };
+                // Vulkan needs a non-negative origin; the part left of or above 0 lies outside every target anyway.
+                let (x, y) = (left.max(0), top.max(0));
+                let extent = vk::Extent2D { width: right.max(x).abs_diff(x), height: bottom.max(y).abs_diff(y) };
+                let s = vk::Rect2D { offset: vk::Offset2D { x, y }, extent };
                 rec.scissor = Some(s);
                 // SAFETY: recording; scissor is dynamic.
                 unsafe { l.rt.dev.device.cmd_set_scissor(rec.cb, 0, &[s]) };
@@ -1376,9 +1392,6 @@ unsafe extern "system" fn clear_depth(this: *mut c_void, handle: u64, flags: u32
             let mut aspect = vk::ImageAspectFlags::empty();
             if flags & 1 != 0 {
                 aspect |= vk::ImageAspectFlags::DEPTH;
-            }
-            if flags & 2 != 0 && t.image.desc.format == vk::Format::D24_UNORM_S8_UINT {
-                aspect |= vk::ImageAspectFlags::STENCIL;
             }
             if aspect.is_empty() {
                 return false;

@@ -9,7 +9,7 @@ use crate::descriptors::{self, Desc, INCREMENT};
 use crate::list::{Allocator, List, create_allocator, create_list};
 use crate::pso::{ComputePsoDesc, GraphicsPsoDesc, Pso, RootSig, create_compute, create_graphics, create_root};
 use crate::queue::{Queue, create_queue, list_type};
-use crate::resource::{self, HeapDesc, HeapObj, HeapProps, Res, ResDesc};
+use crate::resource::{self, ALLOW_DS, ALLOW_RT, ALLOW_UAV, HeapDesc, HeapObj, HeapProps, Res, ResDesc};
 use crate::rt::{Runtime, Stats, format, texel_bytes};
 use crate::sync::{Fence, create_fence};
 use std::ffi::c_void;
@@ -253,6 +253,11 @@ fn buffer_view(r: &Res, format: u32, first: u64, count: u32, stride: u32, flags:
 }
 
 /// A texture view: whole texture, mip 0 up, the resource's own format (or `UNKNOWN`).
+/// A texture created with `flag` (`ALLOW_*`), so its image has the matching Vulkan usage.
+fn allows(r: &Res, flag: u32) -> bool {
+    r.texture().is_some() && r.desc.flags & flag != 0
+}
+
 fn texture_ok(r: &Res, f: u32, mip: u32) -> bool {
     r.texture().is_some() && mip == 0 && (f == 0 || f == r.desc.format) && format(r.desc.format).is_some()
 }
@@ -285,10 +290,10 @@ unsafe extern "system" fn create_uav(this: *mut c_void, resource: *mut c_void, c
     let (r, d) = (unsafe { res(resource) }, unsafe { desc.as_ref() });
     let v = match (r, d) {
         (None, _) => Some(Desc::Null),
-        (Some(r), None) => r.texture().is_some().then_some(Desc::Uav(r)),
+        (Some(r), None) => allows(r, ALLOW_UAV).then_some(Desc::Uav(r)),
         (Some(r), Some(d)) if d.dim == DIM_BUFFER && d.counter == 0 => buffer_view(r, d.format, d.first, d.count, d.stride, d.flags, true),
         // Texture2D: `first` holds MipSlice (low half) and PlaneSlice (high half).
-        (Some(r), Some(d)) if d.dim == DIM_TEX2D => texture_ok(r, d.format, d.first as u32).then_some(Desc::Uav(r)),
+        (Some(r), Some(d)) if d.dim == DIM_TEX2D => (allows(r, ALLOW_UAV) && texture_ok(r, d.format, d.first as u32)).then_some(Desc::Uav(r)),
         _ => None,
     };
     // SAFETY: COM contract.
@@ -300,7 +305,7 @@ unsafe extern "system" fn create_rtv(this: *mut c_void, resource: *mut c_void, d
     let Some(rt) = (unsafe { dev(this) }) else { return };
     // SAFETY: COM contract; `D3D12_RENDER_TARGET_VIEW_DESC` {format, dimension, mip slice, plane slice}.
     let (r, d) = (unsafe { res(resource) }, unsafe { desc.as_ref() });
-    let v = r.and_then(|r| match d {
+    let v = r.filter(|r| allows(r, ALLOW_RT)).and_then(|r| match d {
         None => r.texture().is_some().then_some(Desc::Rtv(r)),
         Some(&[f, dim, mip, plane]) => (dim == DIM_TEX2D && plane == 0 && texture_ok(r, f, mip)).then_some(Desc::Rtv(r)),
     });
@@ -313,7 +318,7 @@ unsafe extern "system" fn create_dsv(this: *mut c_void, resource: *mut c_void, d
     let Some(rt) = (unsafe { dev(this) }) else { return };
     // SAFETY: COM contract; `D3D12_DEPTH_STENCIL_VIEW_DESC` {format, dimension, flags, mip slice}.
     let (r, d) = (unsafe { res(resource) }, unsafe { desc.as_ref() });
-    let v = r.and_then(|r| match d {
+    let v = r.filter(|r| allows(r, ALLOW_DS)).and_then(|r| match d {
         None => r.texture().is_some().then_some(Desc::Dsv(r)),
         Some(&[f, dim, flags, mip]) => (dim == DSV_TEX2D && flags == 0 && texture_ok(r, f, mip)).then_some(Desc::Dsv(r)),
     });

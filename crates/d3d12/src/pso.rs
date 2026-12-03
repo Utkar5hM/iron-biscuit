@@ -501,8 +501,11 @@ fn map_stage(
         }
         renumber.push((old, binding));
         let u = UsedDesc { param: bank, offset: offset / 32, kind, binding, push_offset };
-        if !used.descs.iter().any(|d| d.param == u.param && d.offset == u.offset) {
-            used.descs.push(u);
+        match used.descs.iter().find(|d| d.param == u.param && d.offset == u.offset) {
+            // Two stages reading one table entry must agree on what it holds.
+            Some(prev) if prev.kind != kind => return Err(BAD),
+            Some(_) => {}
+            None => used.descs.push(u),
         }
         Ok(())
     };

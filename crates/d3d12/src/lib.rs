@@ -161,6 +161,7 @@ pub fn install(dev: Device, xmem: Arc<Xmem>, cfg: Config) -> Result<(), InstallE
         samplers: descriptors::SamplerCache::new(if matches!(desc, Descriptors::Push(_)) { descriptors::SAMPLER_CACHE } else { 0 }),
         partitions: Mutex::new(partitions),
         morgue: Mutex::new(Vec::new()),
+        retired_hosts: Mutex::new(Vec::new()),
         watch,
         dev,
         xmem,

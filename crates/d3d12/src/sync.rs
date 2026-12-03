@@ -8,7 +8,7 @@
 //! guest's event (a Win32 event handle from the kernel shims) once the value completed; a null event blocks the caller
 //! until then, as on PC [A].
 
-use crate::com::{Com, E_INVALIDARG, Guid, Hresult, IID_FENCE, IID_PAGEABLE, Interface, S_OK, child_iids};
+use crate::com::{Com, E_FAIL, E_INVALIDARG, Guid, Hresult, IID_FENCE, IID_PAGEABLE, Interface, S_OK, child_iids};
 use crate::rt::{Runtime, lock};
 use ash::vk;
 use biscuit_mem::timeline::{Point, RetireAt};
@@ -151,7 +151,11 @@ unsafe extern "system" fn set_event(this: *mut c_void, v: u64, event: *mut c_voi
                 use ash::vk::Handle;
                 let (sems, values) = ([vk::Semaphore::from_raw(sem)], [p.value]);
                 // SAFETY: a live timeline semaphore; bounded wait on the guest's own thread (PC blocking contract).
-                let _ = unsafe { d.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&values), BLOCK_NS) };
+                match unsafe { d.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&values), BLOCK_NS) } {
+                    Ok(()) | Err(vk::Result::TIMEOUT) => {}
+                    // Device lost or out of memory: the point never completes, so fail instead of spinning.
+                    Err(_) => return E_FAIL,
+                }
             }
             Reach::Unsignalled => std::thread::sleep(POLL),
         }

@@ -496,13 +496,17 @@ impl Owner {
                 if lists[..i].iter().any(|&p| std::ptr::eq(p, l)) {
                     continue;
                 }
-                // SAFETY: owner lock held; the guest does not record into a list it executes (PC rule).
-                let Some(r) = (unsafe { l.rec() }).filter(|r| r.closed && r.error == S_OK && l.kind == q.kind) else { continue };
+                // SAFETY: owner lock held; every claim is ended below.
+                let Some(r) = (unsafe { l.claim() }) else { continue };
                 let last = l.last_exec();
-                if last.value > self.done.get(last.queue) {
+                let a = (r.closed && r.error == S_OK && l.kind == q.kind && last.value <= self.done.get(last.queue))
+                    .then(|| r.allocator())
+                    .flatten()
+                    .filter(|a| a.pin(r.generation));
+                let Some(a) = a else {
+                    l.unclaim();
                     continue;
-                }
-                let Some(a) = r.allocator().filter(|a| a.pin(r.generation)) else { continue };
+                };
                 pinned.push(a);
                 cand.push((l, r));
             }
@@ -510,6 +514,9 @@ impl Owner {
         let executed = if cand.is_empty() { 0 } else { self.submit_lists(rt, qi, &cand) };
         for a in pinned {
             a.unpin();
+        }
+        for (l, _) in cand {
+            l.unclaim();
         }
         for _ in executed..lists.len() {
             Stats::bump(&rt.stats.lists_refused);
@@ -1390,6 +1397,11 @@ fn present_on(rt: &Runtime, qi: usize, res: &Res, src: vk::Extent2D) -> Hresult 
     let mut o = lock(&rt.owner);
     let _submit = Section::enter(Section::SUBMIT, &rt.stats);
     let hr = match acquired {
+        // The runtime broke while this thread waited in acquire: hand the image back, submit no blit.
+        Ok(Acquire::Frame(frame)) if o.broken => {
+            let _ = o.retire_frame(rt, qi, &mut sc, frame, None);
+            E_FAIL
+        }
         Ok(Acquire::Frame(frame)) => o.blit_present(rt, qi, t, src, &mut sc, frame),
         Ok(Acquire::Minimized | Acquire::Busy) => {
             Stats::bump(&rt.stats.presents_dropped);

@@ -307,6 +307,9 @@ pub struct Runtime {
     pub morgue: Mutex<Vec<Grave>>,
     /// The fence event watcher.
     pub watch: Arc<Watch>,
+    /// Released `H` records, kept until the runtime drops: `host` may have loaded a page value naming one just before
+    /// its placement was cleared, and it reads the record without a lock.
+    pub retired_hosts: Mutex<Vec<Box<HostPlace>>>,
 }
 
 /// Locks a mutex, ignoring poison (no state here is left half-updated by a panic: the crate does not panic).
@@ -370,7 +373,8 @@ impl Runtime {
         if v == W_PAGE {
             return Some(HostRange { buffer: self.window.buffer, offset: off, bda: self.window.address + off, window: true });
         }
-        // SAFETY: a non-W value is a `HostPlace` published by `place_host`, freed only behind the GPU after `unplace`.
+        // SAFETY: a non-W value is a `HostPlace` published by `place_host`; records are never freed while the runtime lives
+        // (`retired_hosts`), so a value loaded just before `unplace` still names a live record.
         let place = unsafe { &*(v as *const HostPlace) };
         let rel = va.checked_sub(place.base)?;
         (rel.checked_add(len)? <= place.bytes).then_some(HostRange { buffer: place.buffer, offset: rel, bda: place.bda + rel, window: false })
@@ -405,7 +409,6 @@ pub fn format(dxgi: u32) -> Option<vk::Format> {
         40 => vk::Format::D32_SFLOAT,
         41 => vk::Format::R32_SFLOAT,
         42 => vk::Format::R32_UINT,
-        45 => vk::Format::D24_UNORM_S8_UINT,
         57 => vk::Format::R16_UINT,
         87 => vk::Format::B8G8R8A8_UNORM,
         _ => return None,
@@ -418,7 +421,7 @@ pub fn texel_bytes(dxgi: u32) -> Option<u32> {
         2 | 3 => 16,
         6 => 12,
         10 | 16 => 8,
-        28 | 30 | 40 | 41 | 42 | 45 | 87 => 4,
+        28 | 30 | 40 | 41 | 42 | 87 => 4,
         57 => 2,
         _ => return None,
     })
@@ -426,5 +429,5 @@ pub fn texel_bytes(dxgi: u32) -> Option<u32> {
 
 /// A depth format.
 pub fn is_depth(f: vk::Format) -> bool {
-    matches!(f, vk::Format::D32_SFLOAT | vk::Format::D24_UNORM_S8_UINT)
+    f == vk::Format::D32_SFLOAT
 }

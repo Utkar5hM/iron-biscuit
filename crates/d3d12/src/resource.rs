@@ -30,9 +30,9 @@ pub(crate) const HEAP_READBACK: u32 = 3;
 const DIM_BUFFER: u32 = 1;
 const DIM_TEX2D: u32 = 3;
 /// `D3D12_RESOURCE_FLAGS` **[A]**.
-const ALLOW_RT: u32 = 1;
-const ALLOW_DS: u32 = 2;
-const ALLOW_UAV: u32 = 4;
+pub(crate) const ALLOW_RT: u32 = 1;
+pub(crate) const ALLOW_DS: u32 = 2;
+pub(crate) const ALLOW_UAV: u32 = 4;
 
 /// `D3D12_HEAP_PROPERTIES`.
 #[repr(C)]
@@ -173,9 +173,11 @@ impl Drop for Place {
         // The last holder is the owner's graveyard, after every submission that could read it retired.
         let x = &self.rt.xmem;
         self.rt.unplace(self.va, self.bytes);
-        if let Some((buf, _place)) = self.host.take() {
+        if let Some((buf, place)) = self.host.take() {
             // SAFETY: no pending GPU work uses it (graveyard contract). Destroyed before the view goes.
             unsafe { buf.destroy(&self.rt.dev) };
+            // A concurrent `Runtime::host` may still hold the page value naming this record.
+            lock(&self.rt.retired_hosts).push(place);
         }
         // `W`: queues the unbinds of whatever view is there now (the device view, or a Slice 6 view the guest mapped
         // in its place); a range the guest already unmapped queued its unbinds then. Nothing is charged to the heap
