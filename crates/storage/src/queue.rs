@@ -5,13 +5,20 @@
 //! [A]\*); an enqueue into a full queue blocks the guest thread until an entry retires [A]. Submitted requests go to
 //! the dispatcher; markers go to the queue's [`Order`]. A request that fails decoding, or that `CancelRequestsWithTag`
 //! caught before submission, is still submitted, already terminal, so the order stays exact. Every terminal
-//! transition goes through [`QueueCore::finish`], which counts it, records the first failure (`RetrieveErrorRecord`,
-//! the error event) and runs the markers it released outside the lock.
+//! transition goes through [`QueueCore::finish`], which counts it and records the first failure (`RetrieveErrorRecord`,
+//! the error event).
+//!
+//! Ordering: a submit hands its requests to the dispatcher and `CancelRequestsWithTag` posts its cancel while holding
+//! the queue lock, so the dispatcher sees requests and cancels in the order the queue assigned them. Released markers
+//! go to the queue's outbox under the lock and one publisher at a time runs them outside it, in release order; an
+//! entry counts as live until its effect (status written, fence signalled) is published, so `Close` never returns
+//! ahead of one. The final release of a queue cancels what it still holds unsubmitted (`E_ABORT`) and publishes the
+//! markers behind those requests in enqueue order.
 
 use crate::StorageError;
 use crate::abi::*;
 use crate::com::{ComRef, Iface, Obj, hand_out, query_interface, unknown};
-use crate::engine::{Job, Shared};
+use crate::engine::Shared;
 use crate::file;
 use crate::order::{Fired, Marker, Order};
 use biscuit_mem::timeline::RetireAt;
@@ -95,7 +102,11 @@ enum Item {
 struct QState {
     pending: Vec<Item>,
     order: Order,
-    /// Entries enqueued and not yet retired (pending, live requests, unfired markers).
+    /// Released markers not yet published, in release order.
+    outbox: Vec<Fired>,
+    /// A thread is publishing the outbox.
+    publishing: bool,
+    /// Entries enqueued and not yet retired (pending, live requests, markers not yet published).
     live: usize,
     closed: bool,
     failures: u32,
@@ -113,12 +124,33 @@ pub struct QueueCore {
 
 impl Drop for QueueCore {
     fn drop(&mut self) {
+        // Final release: no guest reference and no job is left, so nothing would ever submit what is pending. Its
+        // requests end cancelled and the markers behind them fire in enqueue order (spec 21 S8).
+        let fired = {
+            let mut st = self.lock();
+            self.submit_locked(None, &mut st);
+            std::mem::take(&mut st.outbox)
+        };
+        self.run(fired);
         // SAFETY: owned event handle.
         unsafe { CloseHandle(self.event.0) };
     }
 }
 
 impl QueueCore {
+    /// A queue of `desc` (source type, capacity, priority) on `shared`; `None` when its error event cannot be created.
+    fn new(shared: &Arc<Shared>, desc: (u64, u16, i8)) -> Option<Arc<Self>> {
+        // SAFETY: plain call: a manual-reset, unsignalled, unnamed event.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if event.is_null() {
+            return None;
+        }
+        let st = QState { pending: Vec::new(), order: Order::default(), outbox: Vec::new(), publishing: false, live: 0, closed: false, failures: 0, first: None };
+        let q = Arc::new(Self { shared: shared.clone(), desc, state: Mutex::new(st), space: Condvar::new(), event: Raw(event) });
+        shared.track(&q);
+        Some(q)
+    }
+
     fn lock(&self) -> MutexGuard<'_, QState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -133,83 +165,80 @@ impl QueueCore {
     }
 
     fn enqueue(self: &Arc<Self>, item: Item) {
-        let mut jobs = Vec::new();
-        let mut fired = Vec::new();
-        {
-            let mut st = self.lock();
-            while !st.closed && st.live >= usize::from(self.desc.1) {
-                self.submit_locked(&mut st, &mut jobs, &mut fired);
-                self.dispatch(&mut jobs, &mut fired);
+        let mut st = self.lock();
+        while !st.closed && st.live >= usize::from(self.desc.1) {
+            self.submit_locked(Some(self), &mut st);
+            if st.outbox.is_empty() || st.publishing {
                 st = self.space.wait(st).unwrap_or_else(PoisonError::into_inner);
-            }
-            if st.closed {
+            } else {
                 drop(st);
-                match item {
-                    Item::Status(a, i) => a.complete(i, E_DSTORAGE_QUEUE_CLOSED),
-                    Item::Request(_) | Item::Signal(..) => self.fail(E_DSTORAGE_QUEUE_CLOSED, COMMAND_REQUEST, None),
-                }
-                return;
-            }
-            st.live += 1;
-            st.pending.push(item);
-            // After uninstall nothing would submit it: it ends at once (a request cancelled, a marker in order).
-            if st.pending.len() >= self.half() || self.shared.stopped() {
-                self.submit_locked(&mut st, &mut jobs, &mut fired);
+                self.publish();
+                st = self.lock();
             }
         }
-        self.dispatch(&mut jobs, &mut fired);
+        if st.closed {
+            drop(st);
+            match item {
+                Item::Status(a, i) => a.complete(i, E_DSTORAGE_QUEUE_CLOSED),
+                Item::Request(_) | Item::Signal(..) => self.fail(E_DSTORAGE_QUEUE_CLOSED, COMMAND_REQUEST, None),
+            }
+            return;
+        }
+        st.live += 1;
+        st.pending.push(item);
+        // After uninstall nothing would submit it: it ends at once (a request cancelled, a marker in order).
+        if st.pending.len() >= self.half() || self.shared.stopped() {
+            self.submit_locked(Some(self), &mut st);
+        }
+        drop(st);
+        self.publish();
     }
 
-    fn submit_locked(self: &Arc<Self>, st: &mut QState, jobs: &mut Vec<Job>, fired: &mut Vec<Fired>) {
+    /// Submits everything pending. Requests become jobs of `me` (with no queue handle, or after uninstall, they end
+    /// cancelled); the jobs are posted before the lock is released, so the dispatcher receives this queue's requests
+    /// and cancels in the order assigned here.
+    fn submit_locked(&self, me: Option<&Arc<Self>>, st: &mut QState) {
+        let mut jobs = Vec::new();
         for item in std::mem::take(&mut st.pending) {
-            let before = fired.len();
             let marker = match item {
                 Item::Request(p) => {
                     let (req, raw) = *p;
                     let seq = st.order.push_request();
                     match req {
-                        Ok(req) if !self.shared.stopped() => jobs.push(Job::new(self.clone(), seq, req, raw)),
-                        Ok(req) => self.finish_locked(st, seq, Err(StorageError::Cancelled), &raw.0, Some(&req_path(&req)), fired),
-                        Err(e) => self.finish_locked(st, seq, Err(e), &raw.0, None, fired),
+                        Ok(req) => match me.filter(|_| !self.shared.stopped()) {
+                            Some(me) => jobs.push(crate::engine::Job::new(me.clone(), seq, req, raw)),
+                            None => self.finish_locked(st, seq, Err(StorageError::Cancelled), &raw.0, Some(&req_path(&req))),
+                        },
+                        Err(e) => self.finish_locked(st, seq, Err(e), &raw.0, None),
                     }
                     continue;
                 }
                 Item::Status(a, i) => Marker::Status(a, i),
                 Item::Signal(f, v) => Marker::Signal(f, v),
             };
-            st.order.push_marker(marker, fired);
-            st.live -= fired.len() - before;
+            st.order.push_marker(marker, &mut st.outbox);
         }
-    }
-
-    fn dispatch(&self, jobs: &mut Vec<Job>, fired: &mut Vec<Fired>) {
-        if !jobs.is_empty() {
-            self.shared.post_jobs(std::mem::take(jobs));
+        // The dispatcher exited between the check above and the post: these end cancelled here.
+        for j in self.shared.post_jobs(jobs) {
+            self.finish_locked(st, j.seq(), Err(StorageError::Cancelled), j.raw(), j.path());
         }
-        self.run(std::mem::take(fired));
-        self.space.notify_all();
     }
 
     /// Records the terminal transition of request `seq`. `raw` and `path` describe it for the error record.
-    pub fn finish(self: &Arc<Self>, seq: u64, res: Result<RetireAt, StorageError>, raw: &RawRequest, path: Option<&[u16]>) {
-        let mut fired = Vec::new();
-        {
-            let mut st = self.lock();
-            self.finish_locked(&mut st, seq, res, raw, path, &mut fired);
-        }
-        self.dispatch(&mut Vec::new(), &mut fired);
+    pub fn finish(&self, seq: u64, res: Result<RetireAt, StorageError>, raw: &RawRequest, path: Option<&[u16]>) {
+        self.finish_locked(&mut self.lock(), seq, res, raw, path);
+        self.publish();
     }
 
-    fn finish_locked(&self, st: &mut QState, seq: u64, res: Result<RetireAt, StorageError>, raw: &RawRequest, path: Option<&[u16]>, fired: &mut Vec<Fired>) {
+    fn finish_locked(&self, st: &mut QState, seq: u64, res: Result<RetireAt, StorageError>, raw: &RawRequest, path: Option<&[u16]>) {
         let (hr, retire) = match res {
             Ok(r) => (S_OK, r),
             Err(e) => (e.hresult(), RetireAt::NOW),
         };
-        let before = fired.len();
-        if !st.order.finish(seq, hr, retire, fired) {
+        if !st.order.finish(seq, hr, retire, &mut st.outbox) {
             return;
         }
-        st.live -= 1 + (fired.len() - before);
+        st.live -= 1;
         self.shared.count(res.err());
         if hr < 0 {
             let mut req = ErrorRequest { filename: [0; MAX_PATH], request_name: [0; REQUEST_MAX_NAME], request: *raw };
@@ -236,7 +265,27 @@ impl QueueCore {
         }
     }
 
-    /// Runs released markers: status entries are written, fences signalled through the sink.
+    /// Publishes the outbox in release order, one publisher at a time (a caller that finds one running leaves its
+    /// markers to it). A marker stops counting as live only once its effect is published; waiters are woken after.
+    fn publish(&self) {
+        let mut st = self.lock();
+        if !st.publishing {
+            st.publishing = true;
+            while !st.outbox.is_empty() {
+                let batch = std::mem::take(&mut st.outbox);
+                drop(st);
+                let n = batch.len();
+                self.run(batch);
+                st = self.lock();
+                st.live -= n;
+            }
+            st.publishing = false;
+        }
+        drop(st);
+        self.space.notify_all();
+    }
+
+    /// Runs released markers: status entries are written, fences signalled through the sink. Never under the lock.
     fn run(&self, fired: Vec<Fired>) {
         for f in fired {
             match f {
@@ -255,14 +304,15 @@ impl QueueCore {
 
     /// Submits everything pending.
     pub fn submit(self: &Arc<Self>) {
-        let (mut jobs, mut fired) = (Vec::new(), Vec::new());
-        self.submit_locked(&mut self.lock(), &mut jobs, &mut fired);
-        self.dispatch(&mut jobs, &mut fired);
+        self.submit_locked(Some(self), &mut self.lock());
+        self.publish();
     }
 
-    /// `CancelRequestsWithTag`: pending requests now, dispatcher-side ones before they reach the GPU.
+    /// `CancelRequestsWithTag`: pending requests now, dispatcher-side ones before they reach the GPU. Both under the
+    /// queue lock: every request this queue submitted earlier is already posted ahead of the cancel, none later is.
     fn cancel(self: &Arc<Self>, mask: u64, value: u64) {
-        for item in &mut self.lock().pending {
+        let mut st = self.lock();
+        for item in &mut st.pending {
             if let Item::Request(p) = item {
                 if p.0.as_ref().is_ok_and(|r| r.tag & mask == value) {
                     p.0 = Err(StorageError::Cancelled);
@@ -272,7 +322,8 @@ impl QueueCore {
         self.shared.post_cancel(self.key(), mask, value);
     }
 
-    /// `Close`: cancels what it can, submits, and waits until every entry retired (bounded: spec 21 S8).
+    /// `Close`: cancels what it can, submits, and waits until every entry retired and was published (bounded: spec 21
+    /// S8).
     fn close(self: &Arc<Self>) {
         self.lock().closed = true;
         self.cancel(0, 0);
@@ -477,15 +528,7 @@ unsafe extern "system" fn create_queue(this: *mut c_void, desc: *const QueueDesc
     if d.source_type > 1 || !(-1..=2).contains(&d.priority) {
         return E_INVALIDARG;
     }
-    // SAFETY: plain call: a manual-reset, unsignalled, unnamed event.
-    let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
-    if event.is_null() {
-        return E_FAIL;
-    }
-    let st = QState { pending: Vec::new(), order: Order::default(), live: 0, closed: false, failures: 0, first: None };
-    let q = QueueCore { shared: sh.clone(), desc: (d.source_type, d.capacity, d.priority), state: Mutex::new(st), space: Condvar::new(), event: Raw(event) };
-    let q = Arc::new(q);
-    sh.track(&q);
+    let Some(q) = QueueCore::new(sh, (d.source_type, d.capacity, d.priority)) else { return E_FAIL };
     // SAFETY: guest contract.
     unsafe { hand_out::<Queue>(Obj::create(Queue(q)), riid, out) }
 }
@@ -527,4 +570,113 @@ unsafe extern "system" fn set_staging_size(this: *mut c_void, bytes: u32) -> Hre
     let Some(sh) = shared(this) else { return E_POINTER };
     sh.request_staging(u64::from(bytes));
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use biscuit_gpu::{Device, Lane, Place, SinkError, SinkWrite, StreamSink};
+    use biscuit_mem::timeline::{Completed, Point};
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+
+    /// Records fence signals; while `gate` is set, each signal reports entry and waits for a go.
+    #[derive(Default)]
+    struct Sink {
+        signals: Mutex<Vec<u64>>,
+        gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    }
+
+    impl StreamSink for Sink {
+        fn device(&self) -> &Device {
+            unreachable!("the queue bookkeeping records nothing")
+        }
+        fn place(&self, _: u64) -> Result<Place, SinkError> {
+            Err(SinkError::Refused("no resources"))
+        }
+        fn submit(&self, _: Lane, _: &[ash::vk::CommandBuffer], _: &[SinkWrite]) -> Result<Point, SinkError> {
+            Err(SinkError::Refused("no lanes"))
+        }
+        fn fence(&self, _: u64, value: u64, _: RetireAt) -> Result<(), SinkError> {
+            if let Some((entered, go)) = &*self.gate.lock().unwrap_or_else(PoisonError::into_inner) {
+                let _ = entered.send(());
+                let _ = go.recv();
+            }
+            self.signals.lock().unwrap_or_else(PoisonError::into_inner).push(value);
+            Ok(())
+        }
+        fn completed(&self) -> Completed {
+            Completed::default()
+        }
+    }
+
+    struct NoFiles;
+    impl file::Mount for NoFiles {
+        fn open_read(&self, _: &[u16]) -> Result<HANDLE, u32> {
+            Err(ERROR_FILE_NOT_FOUND)
+        }
+    }
+
+    fn queue(sink: &Arc<Sink>) -> Option<Arc<QueueCore>> {
+        QueueCore::new(&Shared::detached(sink.clone(), Arc::new(NoFiles)), (0, 16, 0))
+    }
+
+    fn signal(v: u64) -> Item {
+        // SAFETY: null takes no reference.
+        Item::Signal(unsafe { ComRef::new(std::ptr::null_mut()) }, v)
+    }
+
+    /// A memory-to-memory request (never read: it ends before reaching a dispatcher).
+    fn request() -> Item {
+        let mut raw = RawRequest { options: [0; 2], source: [0; 3], destination: [0; 5], uncompressed_size: 0, cancellation_tag: 0, name: std::ptr::null() };
+        raw.source = [0x1000, 4, 0];
+        let req = Req { codec: Codec::Stored, src: Src::Memory { ptr: 0x1000, len: 4 }, dst: Dst::Memory { ptr: 0x2000, len: 4 }, size: 0, tag: 0, tile: None };
+        Item::Request(Box::new((Ok(req), Raw(raw))))
+    }
+
+    /// The last release of a queue holding a request, a status entry and a fence signal unsubmitted: the request ends
+    /// `E_ABORT` and both markers behind it are published in order instead of being stranded.
+    #[test]
+    fn final_release_cancels_pending_and_publishes_its_markers() {
+        let sink = Arc::new(Sink::default());
+        let Some(q) = queue(&sink) else { return };
+        let s = Arc::new(StatusCore::new(1));
+        assert!(s.arm(0));
+        q.enqueue(request());
+        q.enqueue(Item::Status(s.clone(), 0));
+        q.enqueue(signal(7));
+        assert_eq!(s.get(0), Some(PENDING | u64::from(E_PENDING as u32)), "below the auto-submit threshold: still pending");
+        drop(q);
+        assert_eq!(s.get(0), Some(u64::from(E_ABORT as u32)), "the status entry reports the cancelled request");
+        assert_eq!(*sink.signals.lock().unwrap_or_else(PoisonError::into_inner), [7]);
+    }
+
+    /// A marker stays live until its effect is published, and markers released by different threads are published in
+    /// release order: while the first thread is inside the fence signal, a status entry released after it is neither
+    /// written nor retired.
+    #[test]
+    fn markers_publish_in_order_before_they_retire() {
+        let sink = Arc::new(Sink::default());
+        let Some(q) = queue(&sink) else { return };
+        let (entered_tx, entered) = channel();
+        let (go, go_rx) = channel();
+        *sink.gate.lock().unwrap_or_else(PoisonError::into_inner) = Some((entered_tx, go_rx));
+        q.enqueue(signal(1));
+        let publisher = std::thread::spawn({
+            let q = q.clone();
+            move || q.submit()
+        });
+        assert!(entered.recv().is_ok(), "the signal is being published");
+        assert_eq!(q.lock().live, 1, "the signal retires only once it was published");
+        let s = Arc::new(StatusCore::new(1));
+        assert!(s.arm(0));
+        q.enqueue(Item::Status(s.clone(), 0));
+        q.submit();
+        assert_eq!(s.get(0), Some(PENDING | u64::from(E_PENDING as u32)), "released after the signal: published after it");
+        assert!(go.send(()).is_ok());
+        assert!(publisher.join().is_ok());
+        assert_eq!(s.get(0), Some(0), "S_OK, complete");
+        assert_eq!(q.lock().live, 0);
+        assert_eq!(*sink.signals.lock().unwrap_or_else(PoisonError::into_inner), [1]);
+    }
 }

@@ -7,11 +7,15 @@
 //! Both backends have one waker the queues and the codec pool use to interrupt [`Io::wait`]. Reads complete in any
 //! order; each carries the caller's key. A cancelled read completes with `ERROR_OPERATION_ABORTED`. A read built into
 //! the ring stays queued there until a `SubmitIoRing` succeeds: a failed submit is retried by every later call
-//! ([`Io::backlog`]), so a buffer is never released under a queued entry.
+//! ([`Io::backlog`]), so a buffer is never released under a queued entry. Retries are bounded: once submits have
+//! failed [`MAX_SUBMIT_TRIES`] times over [`MAX_SUBMIT_STALL`], the ring takes no new read, waits for the reads it did
+//! submit to complete, is closed (so no entry can still name a buffer), completes every never-submitted read with the
+//! submit's error and is replaced by a new ring. If no new ring can be created, later reads fail at once.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     HIORING, IORING_BUFFER_REF, IORING_BUFFER_REF_0, IORING_CAPABILITIES, IORING_CQE, IORING_CREATE_FLAGS, IORING_FEATURE_SET_COMPLETION_EVENT,
@@ -26,6 +30,12 @@ pub const ERROR_HANDLE_EOF: u32 = 38;
 /// IoRing submission queue entries (reads in flight are capped below it).
 pub const RING_ENTRIES: u32 = 256;
 const CANCEL_KEY: usize = usize::MAX;
+/// Failed `SubmitIoRing` calls in a row before the ring is given up (with [`MAX_SUBMIT_STALL`]).
+pub const MAX_SUBMIT_TRIES: u32 = 16;
+/// Time since the first failed submit of a run before the ring is given up (with [`MAX_SUBMIT_TRIES`]).
+pub const MAX_SUBMIT_STALL: Duration = Duration::from_millis(100);
+/// `ERROR_READ_FAULT`: the code of a read that a ring which cannot be replaced refuses.
+const ERROR_READ_FAULT: u32 = 30;
 /// Identity of a completion port backend (handle values are reused, port objects are not).
 static PORT_IDS: AtomicU64 = AtomicU64::new(1);
 
@@ -86,6 +96,9 @@ type SetEventFn = unsafe extern "system" fn(HIORING, HANDLE) -> i32;
 type CloseRing = unsafe extern "system" fn(HIORING) -> i32;
 
 struct RingFns {
+    create: Create,
+    set_event: SetEventFn,
+    version: IORING_VERSION,
     build_read: BuildRead,
     build_cancel: BuildCancel,
     submit: Submit,
@@ -102,6 +115,12 @@ pub struct RingIo {
     files: HashMap<u64, HANDLE>,
     /// Entries were built but their `SubmitIoRing` failed.
     unsubmitted: bool,
+    /// Entries built and not yet taken by a submit, in build order: a read's key, or `None` for a cancel.
+    queued: VecDeque<Option<u64>>,
+    /// The current run of failed submits: when it began, how many, the last `HRESULT`.
+    failing: Option<(Instant, u32, i32)>,
+    /// Given up and not replaced: the Win32 code every later read fails with.
+    dead: Option<u32>,
 }
 
 /// The completion-port backend.
@@ -151,9 +170,10 @@ impl RingIo {
             };
         }
         let caps_fn = get!(b"QueryIoRingCapabilities\0", QueryCaps);
-        let create = get!(b"CreateIoRing\0", Create);
-        let set_event = get!(b"SetIoRingCompletionEvent\0", SetEventFn);
         let f = RingFns {
+            create: get!(b"CreateIoRing\0", Create),
+            set_event: get!(b"SetIoRingCompletionEvent\0", SetEventFn),
+            version: IORING_VERSION_1,
             build_read: get!(b"BuildIoRingReadFile\0", BuildRead),
             build_cancel: get!(b"BuildIoRingCancelRequest\0", BuildCancel),
             submit: get!(b"SubmitIoRing\0", Submit),
@@ -165,29 +185,87 @@ impl RingIo {
         if unsafe { caps_fn(&mut caps) } < 0 || caps.MaxVersion < IORING_VERSION_1 || caps.FeatureFlags & IORING_FEATURE_SET_COMPLETION_EVENT == 0 {
             return None;
         }
-        let mut ring: HIORING = std::ptr::null_mut();
-        // SAFETY: valid arguments; the ring is closed in `Drop`.
-        if unsafe { create(caps.MaxVersion, IORING_CREATE_FLAGS::default(), RING_ENTRIES, RING_ENTRIES * 2, &mut ring) } < 0 {
-            return None;
-        }
+        let f = RingFns { version: caps.MaxVersion, ..f };
         // SAFETY: plain calls: two auto-reset events.
         let (done_event, wake_event) = unsafe { (CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()), CreateEventW(std::ptr::null(), 0, 0, std::ptr::null())) };
-        let this = Self { f, ring, done_event, wake_event, files: HashMap::new(), unsubmitted: false };
-        // SAFETY: live ring and event.
-        if done_event.is_null() || wake_event.is_null() || unsafe { set_event(ring, done_event) } < 0 {
+        let mut this = Self { f, ring: std::ptr::null_mut(), done_event, wake_event, files: HashMap::new(), unsubmitted: false, queued: VecDeque::new(), failing: None, dead: None };
+        if done_event.is_null() || wake_event.is_null() {
             return None; // `Drop` releases what was created
         }
+        this.ring = this.open()?;
         Some(this)
+    }
+
+    /// A new ring signalling `done_event`; `None` when it cannot be created.
+    fn open(&self) -> Option<HIORING> {
+        let mut ring: HIORING = std::ptr::null_mut();
+        // SAFETY: valid arguments; the ring is closed in `Drop` or by `give_up`.
+        if unsafe { (self.f.create)(self.f.version, IORING_CREATE_FLAGS::default(), RING_ENTRIES, RING_ENTRIES * 2, &mut ring) } < 0 {
+            return None;
+        }
+        // SAFETY: live ring and event.
+        if unsafe { (self.f.set_event)(ring, self.done_event) } < 0 {
+            // SAFETY: the ring created above, closed once.
+            unsafe { (self.f.close)(ring) };
+            return None;
+        }
+        Some(ring)
     }
 
     fn handle(file: HANDLE) -> IORING_HANDLE_REF {
         IORING_HANDLE_REF { Kind: IORING_REF_RAW, Handle: IORING_HANDLE_REF_0 { Handle: file } }
     }
 
-    /// Submits the entries built since the last successful submit; on failure they stay queued for the next try.
+    /// Submits the entries built since the last successful submit; on failure the ones it did not take stay queued for
+    /// the next try, and the run of failures is counted.
     fn flush(&mut self) {
-        // SAFETY: live ring; no wait.
-        self.unsubmitted = unsafe { (self.f.submit)(self.ring, 0, 0, std::ptr::null_mut()) } < 0;
+        if self.ring.is_null() {
+            return;
+        }
+        let mut taken = 0u32;
+        // SAFETY: live ring; no wait; `taken` is writable.
+        let hr = unsafe { (self.f.submit)(self.ring, 0, 0, &mut taken) };
+        if hr >= 0 {
+            self.queued.clear();
+            self.failing = None;
+            self.unsubmitted = false;
+            return;
+        }
+        // A failed submit may still have taken the first entries: those are in flight and complete normally.
+        self.queued.drain(..(taken as usize).min(self.queued.len()));
+        if self.queued.is_empty() {
+            (self.failing, self.unsubmitted) = (None, false);
+            return;
+        }
+        self.unsubmitted = true;
+        let (since, tries, _) = self.failing.unwrap_or((Instant::now(), 0, hr));
+        self.failing = Some((since, tries + 1, hr));
+    }
+
+    /// Persistent submit failure: once no submitted read is left in flight, closes the ring (no entry can name a
+    /// buffer after that), completes every never-submitted read with the submit's error and opens a new ring.
+    fn give_up(&mut self, done: &mut Vec<Done>) {
+        let Some((since, tries, hr)) = self.failing else { return };
+        if tries < MAX_SUBMIT_TRIES || since.elapsed() < MAX_SUBMIT_STALL {
+            return;
+        }
+        let unsent: Vec<u64> = self.queued.iter().flatten().copied().collect();
+        if self.files.keys().any(|k| !unsent.contains(k)) {
+            return; // a submitted read still owns its buffer: wait for its completion
+        }
+        // SAFETY: the live ring, closed once; nothing in flight references a buffer (checked above).
+        unsafe { (self.f.close)(self.ring) };
+        let code = hr_code(hr);
+        for key in unsent {
+            self.files.remove(&key);
+            done.push(Done { key, result: Err(code) });
+        }
+        self.queued.clear();
+        (self.failing, self.unsubmitted) = (None, false);
+        match self.open() {
+            Some(ring) => self.ring = ring,
+            None => (self.ring, self.dead) = (std::ptr::null_mut(), Some(code)),
+        }
     }
 }
 
@@ -235,7 +313,7 @@ impl Io {
         }
     }
 
-    /// Ring entries wait for a retried submit: wait no longer than a millisecond.
+    /// Ring entries wait for a retried submit (or for the ring to be given up): wait no longer than a millisecond.
     pub fn backlog(&self) -> bool {
         matches!(self, Self::Ring(r) if r.unsubmitted)
     }
@@ -257,6 +335,12 @@ impl Io {
     pub unsafe fn start(&mut self, r: Read<'_>, done: &mut Vec<Done>) -> Result<(), Option<u32>> {
         match self {
             Self::Ring(ring) => {
+                if ring.ring.is_null() {
+                    return Err(Some(ring.dead.unwrap_or(ERROR_READ_FAULT)));
+                }
+                if ring.failing.is_some_and(|(_, tries, _)| tries >= MAX_SUBMIT_TRIES) {
+                    return Err(None); // being given up: no new entry until it was replaced
+                }
                 let buf = IORING_BUFFER_REF { Kind: IORING_REF_RAW, Buffer: IORING_BUFFER_REF_0 { Address: r.buf.cast::<c_void>() } };
                 // SAFETY: caller contract; live ring.
                 let hr = unsafe { (ring.f.build_read)(ring.ring, RingIo::handle(r.file), buf, r.len, r.offset, r.key as usize, 0) };
@@ -265,6 +349,7 @@ impl Io {
                 }
                 // The entry is queued from here on: `buf` must outlive it, so a failed submit is retried, not reported.
                 ring.files.insert(r.key, r.file);
+                ring.queued.push_back(Some(r.key));
                 ring.flush();
                 Ok(())
             }
@@ -299,9 +384,10 @@ impl Io {
     pub fn cancel(&mut self, key: u64) {
         match self {
             Self::Ring(r) => {
-                if let Some(&file) = r.files.get(&key) {
+                if let Some(&file) = r.files.get(&key).filter(|_| !r.ring.is_null()) {
                     // SAFETY: live ring; the cancel entry names the read's own key.
                     if unsafe { (r.f.build_cancel)(r.ring, RingIo::handle(file), key as usize, CANCEL_KEY) } >= 0 {
+                        r.queued.push_back(None);
                         r.unsubmitted = true;
                     }
                     if r.unsubmitted {
@@ -330,7 +416,7 @@ impl Io {
                 unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, ms) };
                 let mut cqe = IORING_CQE::default();
                 // SAFETY: live ring; `cqe` is writable. `S_OK` means one entry was popped.
-                while unsafe { (r.f.pop)(r.ring, &mut cqe) } == 0 {
+                while !r.ring.is_null() && unsafe { (r.f.pop)(r.ring, &mut cqe) } == 0 {
                     if cqe.UserData == CANCEL_KEY {
                         continue;
                     }
@@ -339,6 +425,7 @@ impl Io {
                     let result = if cqe.ResultCode < 0 { Err(hr_code(cqe.ResultCode)) } else { Ok(cqe.Information as u32) };
                     done.push(Done { key, result });
                 }
+                r.give_up(done);
             }
             Self::Port(p) => {
                 let mut entries = [OVERLAPPED_ENTRY::default(); 32];

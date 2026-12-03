@@ -253,6 +253,10 @@ fn tiled_plan(s: &Surface, img: &Img, dst: &Dst) -> Result<(Vec<Detile>, Vec<Cop
         Dst::Multi { first, .. } => (first..).map_while(|s| img.sub(s)).collect(),
         _ => return Err(StorageError::Unsupported),
     };
+    // As the linear path: a selection past the last subresource copies nothing, so it is refused, never a success.
+    if subs.is_empty() {
+        return Err(StorageError::SizeMismatch);
+    }
     let (bpe, px) = (s.format.bpe(), s.format.block_px());
     let (mut det, mut copies, mut end) = (Vec::new(), Vec::new(), 0u64);
     for (mip, slice) in subs {
@@ -734,5 +738,23 @@ impl Gpu {
             self.status.destroy(d);
             self.ext.destroy(d);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `MULTIPLE_SUBRESOURCES` starting at the subresource count selects nothing: the tiled plan refuses it like the
+    /// linear footprints do, instead of reporting a success that copied nothing.
+    #[test]
+    fn tiled_selection_past_the_last_subresource_is_refused() {
+        let img = Img { image: vk::Image::null(), format: vk::Format::R8_UNORM, extent: vk::Extent3D { width: 64, height: 64, depth: 1 }, mips: 2, layers: 3, volume: false, layout: vk::ImageLayout::GENERAL };
+        let s = Surface { mode: SwizzleMode::Sw64KbS, format: Format::R8Unorm, width_px: 64, height_px: 64, slices: 3, mips: 2, pbx: 0, chip: ChipCfg::NAVI21_0X444, dim: Dim::D2, samples: 1 };
+        let past = Dst::Multi { res: 0, first: 6 };
+        assert_eq!(footprints(&img, &past).err(), Some(StorageError::SizeMismatch));
+        assert_eq!(tiled_plan(&s, &img, &past).err(), Some(StorageError::SizeMismatch));
+        let last = Dst::Multi { res: 0, first: 5 };
+        assert!(tiled_plan(&s, &img, &last).is_ok_and(|(det, copies, _)| det.len() == 1 && copies.len() == 1));
     }
 }
