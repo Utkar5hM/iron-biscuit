@@ -89,7 +89,7 @@ pub struct Rec {
     pub generation: u64,
     cb: vk::CommandBuffer,
     rendering: bool,
-    /// A render pass instance of this recording ended: the next one's loads wait for its stores.
+    /// The next rendering instance needs to order attachment loads after earlier stores.
     ended: bool,
     gfx: Bind,
     cmp: Bind,
@@ -124,7 +124,7 @@ impl Rec {
             generation: 0,
             cb: vk::CommandBuffer::null(),
             rendering: false,
-            ended: false,
+            ended: true,
             gfx: Bind::new(),
             cmp: Bind::new(),
             pso: std::ptr::null(),
@@ -154,7 +154,7 @@ impl Rec {
         self.closed = false;
         self.cb = vk::CommandBuffer::null();
         self.rendering = false;
-        self.ended = false;
+        self.ended = true;
         self.gfx = Bind::new();
         self.cmp = Bind::new();
         self.pso = std::ptr::null();
@@ -472,8 +472,8 @@ fn ensure_rendering(l: &List, rec: &mut Rec) -> bool {
     };
     let Some(extent) = extent else { return false };
     if std::mem::take(&mut rec.ended) {
-        // Two dynamic rendering instances have no implicit dependency ([A] Vulkan 1.4): the earlier stores (in an
-        // earlier segment after a cut, whether or not the owner places an alias barrier) precede these loads.
+        // Dynamic rendering has no implicit dependency between instances ([A] Vulkan 1.4). Order attachment stores
+        // from an earlier list or segment before the loads of this instance, using only the bound attachment stages.
         let mut b = [vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
             .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)

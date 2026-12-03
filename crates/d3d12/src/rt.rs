@@ -267,52 +267,56 @@ const W_PAGE: u64 = 1;
 /// cannot take its pages is deferred with every later one, refusing `W` lists. A refusal charges nothing. Lock-free.
 pub struct WindowPages {
     cap: u64,
-    live: AtomicU64,
+    charged: AtomicU64,
     retiring: AtomicU64,
 }
 
 impl WindowPages {
     /// A ledger over `cap` pool pages.
     pub fn new(cap: u64) -> Self {
-        Self { cap, live: AtomicU64::new(0), retiring: AtomicU64::new(0) }
+        Self { cap, charged: AtomicU64::new(0), retiring: AtomicU64::new(0) }
     }
 
     /// Charges `pages` for a new heap; false (nothing charged) when it can never fit or does not fit now.
     pub fn reserve(&self, pages: u64) -> bool {
-        let mut live = self.live.load(Ordering::SeqCst);
-        loop {
-            // `release` adds to `retiring` before it takes from `live`: a stale pair only overcounts.
-            let used = live.saturating_add(self.retiring.load(Ordering::SeqCst));
-            if pages == 0 || used.checked_add(pages).is_none_or(|u| u > self.cap) {
-                return false;
-            }
-            match self.live.compare_exchange_weak(live, live + pages, Ordering::SeqCst, Ordering::SeqCst) {
+        if pages == 0 {
+            return false;
+        }
+        let mut used = self.charged.load(Ordering::SeqCst);
+        while let Some(next) = used.checked_add(pages).filter(|&n| n <= self.cap) {
+            match self.charged.compare_exchange_weak(used, next, Ordering::SeqCst, Ordering::SeqCst) {
                 Ok(_) => return true,
-                Err(now) => live = now,
+                Err(now) => used = now,
             }
         }
+        false
     }
 
     /// Returns a charge whose heap queued no bind.
     pub fn cancel(&self, pages: u64) {
-        self.live.fetch_sub(pages, Ordering::SeqCst);
+        self.charged.fetch_sub(pages, Ordering::SeqCst);
     }
 
     /// Owner only: a heap's pages were unmapped (unbinds queued); they stay charged until [`WindowPages::reclaimed`].
     pub fn release(&self, pages: u64) {
         self.retiring.fetch_add(pages, Ordering::SeqCst);
-        self.live.fetch_sub(pages, Ordering::SeqCst);
     }
 
-    /// Owner only (submission owner seam): no bind is queued and no pool page is pending, so every released page is
-    /// free again.
-    pub fn reclaimed(&self) {
-        self.retiring.store(0, Ordering::SeqCst);
+    /// Retiring charges recorded before the owner checks the bind queue and pool.
+    pub fn retiring(&self) -> u64 {
+        self.retiring.load(Ordering::SeqCst)
+    }
+
+    /// Owner only: clears the sampled charges after pending binds and retirements have drained.
+    pub fn reclaimed(&self, pages: u64) {
+        self.retiring.fetch_sub(pages, Ordering::SeqCst);
+        self.charged.fetch_sub(pages, Ordering::SeqCst);
     }
 
     /// Pages charged to live heaps and to released ones not yet reclaimed.
     pub fn charged(&self) -> (u64, u64) {
-        (self.live.load(Ordering::SeqCst), self.retiring.load(Ordering::SeqCst))
+        let retiring = self.retiring();
+        (self.charged.load(Ordering::SeqCst).saturating_sub(retiring), retiring)
     }
 }
 
@@ -499,9 +503,15 @@ mod tests {
         assert!(w.reserve(6));
         assert!(!w.reserve(3), "overcommitted");
         assert_eq!(w.charged(), (6, 0), "a refusal charges nothing");
+        assert!(w.reserve(2));
         w.release(6);
         assert!(!w.reserve(3), "released pages are not free until the pool reclaims them");
-        w.reclaimed();
+        let sample = w.retiring();
+        w.release(2);
+        w.reclaimed(sample);
+        assert_eq!(w.charged(), (0, 2), "reclamation preserves a release after the sample");
+        assert!(!w.reserve(7));
+        w.reclaimed(w.retiring());
         assert!(w.reserve(8));
         w.cancel(8);
         assert_eq!(w.charged(), (0, 0));

@@ -197,22 +197,53 @@ impl Owner {
         let invalid = biscuit_gpu::Error::Invalid;
         let first = GuestPage::containing(xmem.base()).ok_or(invalid("the guest window is above 2^40"))?;
         let end = u32::try_from((xmem.base() + xmem.bytes()) >> PAGE_SHIFT).map_err(|_| invalid("window end"))?;
-        let bind_tl = Timeline::new(dev)?;
+        let ring = Ring::new(RING_BYTES).ok_or(invalid("ring size"))?;
+        let host_ty = host_memory_type(dev).ok_or(invalid("no host-coherent memory"))?;
         let slab = Slab::new(dev)?;
+        let mut pool = PagePool::new();
+        if pool.add_slab(slab.pages()).is_err() {
+            // SAFETY: the slab has never been bound.
+            unsafe { slab.destroy(dev) };
+            return Err(invalid("page pool"));
+        }
+        let bind_tl = match Timeline::new(dev) {
+            Ok(timeline) => timeline,
+            Err(err) => {
+                // SAFETY: the slab has never been bound.
+                unsafe { slab.destroy(dev) };
+                return Err(err);
+            }
+        };
         let mut binder = SparseBinder::new(dev, window, first);
         if dev.separate_bind_queue {
             binder.set_queue(dev.bind_queue);
         }
         binder.set_slab(0, slab.memory, slab.bytes);
         binder.set_bind_timeline(BIND_Q, bind_tl.semaphore());
-        let mut pool = PagePool::new();
-        pool.add_slab(slab.pages()).map_err(|_| invalid("page pool"))?;
         // Upload copies run on whichever guest queue executes: `CONCURRENT` over the guest families.
         let (families, n) = dev.guest_families();
-        let ring_mem = BoundBuffer::concurrent(dev, RING_BYTES, host_memory_type(dev).ok_or(invalid("no host-coherent memory"))?, &families[..n])?;
-        let swapchain = match cfg.present {
-            Some(extent) => Some(Swapchain::new(dev, extent)?),
-            None => None,
+        let ring_mem = match BoundBuffer::concurrent(dev, RING_BYTES, host_ty, &families[..n]) {
+            Ok(buffer) => buffer,
+            Err(err) => {
+                // SAFETY: no GPU work has been submitted.
+                unsafe {
+                    bind_tl.destroy(dev);
+                    slab.destroy(dev);
+                }
+                return Err(err);
+            }
+        };
+        let swapchain = match cfg.present.map(|extent| Swapchain::new(dev, extent)).transpose() {
+            Ok(swapchain) => swapchain,
+            Err(err) => {
+                // SAFETY: no GPU work has been submitted.
+                unsafe {
+                    ring_mem.destroy(dev);
+                    bind_tl.destroy(dev);
+                    slab.destroy(dev);
+                }
+                return Err(err);
+            }
         };
         Ok(Self {
             queues: Vec::with_capacity(MAX_GUEST_QUEUES),
@@ -222,7 +253,7 @@ impl Owner {
             pool,
             remap: Remap::new(BIND_Q),
             bind_tl,
-            ring: Ring::new(RING_BYTES).ok_or(invalid("ring size"))?,
+            ring,
             ring_mem,
             writers: SlotWriters::new(),
             families: FamilyMap::new(end, cfg.max_images),
@@ -322,6 +353,10 @@ impl Owner {
         self.done = done;
         let writers = &mut self.writers;
         self.pool.reclaim_with(&done, |s| writers.forget_slot(s));
+        let retiring = rt.w_pages.retiring();
+        if retiring != 0 && self.pool.pending_pages() == 0 && rt.xmem.stats().pending_binds == 0 {
+            rt.w_pages.reclaimed(retiring);
+        }
         self.writers.prune(&done);
         self.remap.prune(&done);
         self.ring.retire(&done);
