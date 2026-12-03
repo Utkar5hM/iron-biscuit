@@ -45,8 +45,16 @@ pub struct Config {
 /// Counters the gate reads (spec 19 §8). Each one is bumped where the event happens; none is a constant.
 #[derive(Default, Debug)]
 pub struct Stats {
-    /// First draws or dispatches that waited for a pending pipeline on the recording thread.
+    /// Draws or dispatches that found their pipeline still pending (refused: creation blocks until it is ready).
     pub record_pso_waits: AtomicU64,
+    /// Nanoseconds `Create*PipelineState` blocked its thread until the pipeline was ready or failed (spec 21 R5).
+    pub create_pso_wait_ns: AtomicU64,
+    /// Recording calls whose state equalled the bound state (no dirty bit, no Vulkan call; spec 21 R3).
+    pub binds_elided: AtomicU64,
+    /// Draws that repeated the previous draw's state: nothing resolved or recorded (spec 21 R4).
+    pub draws_repeated: AtomicU64,
+    /// Guest-view publish bytes copied through the staging ring.
+    pub staged_bytes: AtomicU64,
     /// Lists `ExecuteCommandLists` skipped whole.
     pub lists_refused: AtomicU64,
     /// Lists executed.
@@ -80,6 +88,14 @@ pub struct Stats {
 pub struct Report {
     /// See [`Stats::record_pso_waits`].
     pub record_pso_waits: u64,
+    /// See [`Stats::create_pso_wait_ns`].
+    pub create_pso_wait_ns: u64,
+    /// See [`Stats::binds_elided`].
+    pub binds_elided: u64,
+    /// See [`Stats::draws_repeated`].
+    pub draws_repeated: u64,
+    /// See [`Stats::staged_bytes`].
+    pub staged_bytes: u64,
     /// See [`Stats::lists_refused`].
     pub lists_refused: u64,
     /// See [`Stats::lists_executed`].
@@ -167,6 +183,10 @@ impl Stats {
         let l = |c: &AtomicU64| c.load(Ordering::Relaxed);
         Report {
             record_pso_waits: l(&self.record_pso_waits),
+            create_pso_wait_ns: l(&self.create_pso_wait_ns),
+            binds_elided: l(&self.binds_elided),
+            draws_repeated: l(&self.draws_repeated),
+            staged_bytes: l(&self.staged_bytes),
             lists_refused: l(&self.lists_refused),
             lists_executed: l(&self.lists_executed),
             commands: l(&self.commands),
@@ -295,6 +315,9 @@ pub struct Runtime {
     pub aliases: AliasBitmap,
     /// Raw timeline semaphore per queue id (0 = none), for lock-free polls.
     pub timelines: [AtomicU64; MAX_QUEUES],
+    /// Highest value any poll saw each timeline reach (the owner's polls included): a point at or below it completed
+    /// without a driver query.
+    pub seen: [AtomicU64; MAX_QUEUES],
     /// Counters.
     pub stats: Stats,
     /// The submission owner (spec 19 D5).
@@ -380,9 +403,10 @@ impl Runtime {
         (rel.checked_add(len)? <= place.bytes).then_some(HostRange { buffer: place.buffer, offset: rel, bda: place.bda + rel, window: false })
     }
 
-    /// True when `point` completed (a timeline query, never a wait).
+    /// True when `point` completed (a value already seen, else a timeline query; never a wait).
     pub fn completed(&self, point: Point) -> bool {
-        if point.value == 0 {
+        let seen = &self.seen[point.queue.index()];
+        if point.value <= seen.load(Ordering::Acquire) {
             return true;
         }
         let raw = self.timelines[point.queue.index()].load(Ordering::Acquire);
@@ -391,7 +415,9 @@ impl Runtime {
         }
         let sem = vk::Semaphore::from_raw(raw);
         // SAFETY: a live timeline semaphore registered by the owner (destroyed only at uninstall).
-        unsafe { self.dev.device.get_semaphore_counter_value(sem) }.is_ok_and(|v| v >= point.value)
+        let v = unsafe { self.dev.device.get_semaphore_counter_value(sem) }.unwrap_or(0);
+        seen.fetch_max(v, Ordering::Release);
+        v >= point.value
     }
 }
 

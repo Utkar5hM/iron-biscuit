@@ -82,6 +82,12 @@ pub struct Log {
     pub dropped_publishes: u64,
     /// `(ticks, draws)` of every recorded list.
     pub records: Vec<(u64, u64)>,
+    /// `(setup, draw loop, close)` ticks of every recorded list, in `records` order.
+    pub parts: Vec<(u64, u64, u64)>,
+    /// Ticks of every frame, in order.
+    pub frame_ticks: Vec<u64>,
+    /// Ticks the guest's pipeline creations took (they return ready).
+    pub prewarm_ticks: u64,
     pub submits: Vec<u64>,
     pub pso_ticks: u64,
     pub qpf: u64,
@@ -138,6 +144,9 @@ unsafe extern "system" fn note(key: u32, a: u64, b: u64) {
     with(|l| match key {
         N_RESULT => l.result = Some((a, b)),
         N_RECORD => l.records.push((a, b)),
+        N_RECORD_PARTS => l.parts.push((a >> 32, a & 0xFFFF_FFFF, b)),
+        N_FRAME => l.frame_ticks.push(a),
+        N_PREWARM => l.prewarm_ticks = a,
         N_SUBMIT => l.submits.push(a),
         N_PSO => l.pso_ticks = a,
         N_QPF => l.qpf = a,

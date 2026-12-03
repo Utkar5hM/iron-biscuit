@@ -3,8 +3,9 @@
 //! `Create*PipelineState` checks the container framing, the root signature and the fixed-function state on the
 //! caller, then enqueues a deferred request: the compiler worker lifts each stage through the L1 cache, maps the
 //! lifted bindings onto the root layout (renumbering the SPIR-V `Binding` decorations so stages agree), publishes
-//! what the pipeline reads for the recorder, and compiles. The call returns `S_OK` with the pipeline pending; the
-//! first draw that binds it waits on the recording thread (`record_pso_waits`).
+//! what the pipeline reads for the recorder, and compiles. The call blocks its thread until the pipeline is ready or
+//! failed, the PC contract (spec 21 R5): a failed compile is returned there, and recording never sees a pending
+//! pipeline. Creations from several threads still compile in parallel on the workers.
 //!
 //! Struct layouts **[A]\*** from `d3d12.h` v1.619.5 (x64): `D3D12_GRAPHICS_PIPELINE_STATE_DESC` 656 bytes,
 //! `D3D12_COMPUTE_PIPELINE_STATE_DESC` 56; enum values from the same header.
@@ -16,7 +17,7 @@ use crate::rt::{Descriptors, Runtime, format, is_depth};
 use ash::vk;
 use biscuit_gpu::heap::root::{RangeKind, RootBackend, RootLayout, RootParam, RootSlot};
 use biscuit_gpu::pipeline::{DeferredDesc, Stages};
-use biscuit_gpu::{BlendState, DescBinding, DescKind, DescSource, GraphicsDesc, PipelineId, ShaderId, StageBindings};
+use biscuit_gpu::{BlendState, DescBinding, DescKind, DescSource, GraphicsDesc, PipelineId, PipelineState, ShaderId, StageBindings};
 use biscuit_lift::{
     ConstantPath, DescSource as LiftSource, ImageDim, ImageKind, L1Cache, LiftConfig, LiftOutput, PushLayout, SgprSource, Stage, UserSgprBinding,
 };
@@ -617,6 +618,7 @@ pub unsafe fn create_graphics(rt: &Arc<Runtime>, d: &GraphicsPsoDesc) -> Result<
         Ok(Stages::Graphics { vs, fs, vs_bindings, fs_bindings })
     });
     let id = rt.compiler.request_deferred(job, DeferredDesc::Graphics(g)).map_err(|_| E_INVALIDARG)?;
+    ready(rt, id)?;
     Ok(Com::create(Pso { rt: rt.clone(), id, compute: false, root, used, topology, targets }))
 }
 
@@ -641,7 +643,17 @@ pub unsafe fn create_compute(rt: &Arc<Runtime>, d: &ComputePsoDesc) -> Result<*m
         Ok(Stages::Compute { cs, bindings })
     });
     let id = rt.compiler.request_deferred(job, DeferredDesc::Compute).map_err(|_| E_INVALIDARG)?;
+    ready(rt, id)?;
     Ok(Com::create(Pso { rt: rt.clone(), id, compute: true, root, used, topology: 0, targets: Targets::default() }))
+}
+
+/// Blocks until `id` is built (spec 21 R5); a failed build is the creation's `E_INVALIDARG`.
+fn ready(rt: &Runtime, id: PipelineId) -> Result<(), Hresult> {
+    let from = std::time::Instant::now();
+    let state = rt.compiler.wait(id);
+    let ns = u64::try_from(from.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    rt.stats.create_pso_wait_ns.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+    if matches!(state, PipelineState::Ready(_)) { Ok(()) } else { Err(E_INVALIDARG) }
 }
 
 /// Push backend: the pipeline's descriptors must fit one push (spec 19 G2: refused at creation otherwise).

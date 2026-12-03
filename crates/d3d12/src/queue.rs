@@ -358,6 +358,7 @@ impl Owner {
         for q in &self.queues {
             if let Ok(v) = q.tl.completed(&rt.dev) {
                 done.observe(q.id, v);
+                rt.seen[q.id.index()].fetch_max(v, Ordering::Release);
             }
         }
         if let Ok(v) = self.bind_tl.completed(&rt.dev) {
@@ -564,6 +565,7 @@ impl Owner {
             if unsafe { self.ring_mem.write(span.offset, bytes) }.is_err() || self.up.record(&[Use::write(va, len)], &rt.aliases).is_err() {
                 break;
             }
+            rt.stats.staged_bytes.fetch_add(len, Ordering::Relaxed);
             let dst = (u64::from(u.page.number()) - u64::from(self.first_page)) * PAGE_SIZE;
             regions.push(vk::BufferCopy::default().src_offset(span.offset).dst_offset(dst).size(len));
         }
