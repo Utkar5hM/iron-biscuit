@@ -47,8 +47,9 @@ pub const MAX_SHADERS: usize = 4096;
 pub const CANCELLED: vk::Result = vk::Result::NOT_READY;
 const SPIRV_MAGIC: u32 = 0x0723_0203;
 
-/// A deduplicated SPIR-V module of one compiler.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// A deduplicated SPIR-V module of one compiler. `Default` (index 0) is only a placeholder in the
+/// [`DeferredDesc::Graphics`] state, whose shader ids the job's stages replace.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ShaderId(u32);
 
 impl ShaderId {
@@ -112,6 +113,16 @@ pub enum DescSource {
     PushAddress {
         /// Push-data byte offset.
         push_offset: u32,
+    },
+    /// Descriptor heap at `heap_offset + index * stride`, `index` being the 4-byte value at push-data `push_offset`
+    /// (`HEAP_WITH_PUSH_INDEX`, spec 19 G2: one independently resolved host slot per count-one range).
+    PushIndex {
+        /// Byte offset of slot 0 in the heap.
+        heap_offset: u32,
+        /// Push-data byte offset of the index.
+        push_offset: u32,
+        /// Bytes between slots.
+        stride: u32,
     },
 }
 
@@ -345,17 +356,23 @@ fn plan(desc: &GraphicsDesc, ctx: &Ctx) -> Result<LayoutPlan> {
         return Err(Error::Invalid("sample count must be exactly one bit"));
     }
     let stages = [(vk::ShaderStageFlags::VERTEX, &desc.vs_bindings), (vk::ShaderStageFlags::FRAGMENT, &desc.fs_bindings)];
+    plan_stages(&stages, ctx)
+}
+
+/// Plans the set-0 layout and push range of `stages` (any stage set: graphics or one compute stage).
+fn plan_stages(stages: &[(vk::ShaderStageFlags, &StageBindings)], ctx: &Ctx) -> Result<LayoutPlan> {
     if stages.iter().any(|(_, s)| s.bindings.iter().any(|b| b.count == 0)) {
         return Err(Error::Invalid("a descriptor binding has count 0"));
     }
     if let Some(max) = ctx.heap_push {
-        for (_, s) in &stages {
+        for (_, s) in stages {
             for b in &s.bindings {
                 let ok = matches!(
                     (b.kind, b.source),
                     (DescKind::SampledImage | DescKind::StorageImage | DescKind::Sampler, DescSource::Heap { .. })
                         | (DescKind::UniformBuffer | DescKind::StorageBuffer, DescSource::PushAddress { .. })
-                );
+                        | (_, DescSource::PushIndex { .. })
+                ) && (b.count == 1 || !matches!(b.source, DescSource::PushIndex { .. }));
                 if !ok {
                     return Err(Error::Invalid("descriptor-heap path: images and samplers map to the heap, buffers to a push address"));
                 }
@@ -367,7 +384,7 @@ fn plan(desc: &GraphicsDesc, ctx: &Ctx) -> Result<LayoutPlan> {
         return Ok(LayoutPlan { mode: SetMode::Heap, bindings: Vec::new(), push: (vk::ShaderStageFlags::empty(), 0) });
     }
     let mut merged: Vec<PlannedBinding> = Vec::new();
-    for (stage, s) in &stages {
+    for (stage, s) in stages {
         for b in &s.bindings {
             if b.source != DescSource::Set {
                 return Err(Error::Invalid("descriptor-set path: every binding has source Set"));
@@ -390,7 +407,7 @@ fn plan(desc: &GraphicsDesc, ctx: &Ctx) -> Result<LayoutPlan> {
         let sampling = matches!(m.1, DescKind::SampledImage | DescKind::Sampler);
         if mode == SetMode::Sets && m.2 > 1 && sampling && ctx.sampled_update_after_bind {
             m.4 |= vk::DescriptorBindingFlags::UPDATE_AFTER_BIND;
-            for (i, (stage, _)) in stages.iter().enumerate() {
+            for (i, (stage, _)) in stages.iter().enumerate().take(2) {
                 if m.3.contains(*stage) && m.1 == DescKind::SampledImage {
                     sampled_uab[i] = sampled_uab[i].saturating_add(m.2);
                 }
@@ -401,7 +418,7 @@ fn plan(desc: &GraphicsDesc, ctx: &Ctx) -> Result<LayoutPlan> {
         return Err(Error::Invalid("update-after-bind sampled images above the per-stage limit"));
     }
     let mut push = (vk::ShaderStageFlags::empty(), 0u32);
-    for (stage, s) in &stages {
+    for (stage, s) in stages {
         if s.push_bytes > 0 {
             push = (push.0 | *stage, push.1.max(s.push_bytes));
         }
@@ -434,10 +451,33 @@ impl Built {
     }
 }
 
+/// What one request builds.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Kind {
+    Graphics(GraphicsDesc),
+    Compute(ComputeDesc),
+}
+
 /// One accepted request.
 struct Request {
-    desc: GraphicsDesc,
+    kind: Kind,
     plan: LayoutPlan,
+}
+
+#[cfg(test)]
+impl Request {
+    /// The graphics description, if any.
+    fn graphics(&self) -> Option<&GraphicsDesc> {
+        match &self.kind {
+            Kind::Graphics(d) => Some(d),
+            Kind::Compute(_) => None,
+        }
+    }
+}
+
+/// Validates a compute description and plans its layout.
+fn plan_compute(desc: &ComputeDesc, ctx: &Ctx) -> Result<LayoutPlan> {
+    plan_stages(&[(vk::ShaderStageFlags::COMPUTE, &desc.bindings)], ctx)
 }
 
 #[derive(Default)]
@@ -448,8 +488,10 @@ struct Shaders {
 
 #[derive(Default)]
 struct Requests {
-    map: HashMap<GraphicsDesc, u32>,
-    list: Vec<Arc<Request>>,
+    map: HashMap<Kind, u32>,
+    /// `None` while a deferred request's job has not run.
+    list: Vec<Option<Arc<Request>>>,
+    jobs: HashMap<u32, (DeferredJob, DeferredDesc)>,
 }
 
 #[derive(Default)]
@@ -509,6 +551,53 @@ impl Core {
             stats: Counters::default(),
             l2,
         }
+    }
+
+    /// Registers a SPIR-V module, deduplicated by full word compare.
+    fn shader(&self, spirv: &[u32]) -> Result<ShaderId> {
+        if spirv.first() != Some(&SPIRV_MAGIC) {
+            return Err(Error::Invalid("not a SPIR-V module"));
+        }
+        self.stats.shaders.fetch_add(1, Ordering::Relaxed);
+        let mut t = lock(&self.shaders);
+        if let Some(&id) = t.map.get(spirv) {
+            self.stats.shader_dedup_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(ShaderId(id));
+        }
+        if t.words.len() >= MAX_SHADERS {
+            return Err(Error::Invalid("shader table full"));
+        }
+        let id = t.words.len() as u32;
+        let words: Arc<[u32]> = Arc::from(spirv);
+        t.words.push(words.clone());
+        t.map.insert(words, id);
+        Ok(ShaderId(id))
+    }
+
+    /// Checks the shader ids of `kind` and plans its layout.
+    fn plan_kind(&self, kind: &Kind) -> Result<LayoutPlan> {
+        let shaders = lock(&self.shaders).words.len();
+        let known = |s: ShaderId| (s.0 as usize) < shaders;
+        match kind {
+            Kind::Graphics(d) if known(d.vs) && known(d.fs) => plan(d, &self.ctx),
+            Kind::Compute(d) if known(d.cs) => plan_compute(d, &self.ctx),
+            _ => Err(Error::Invalid("unknown shader id")),
+        }
+    }
+
+    /// Runs a deferred job on a worker: registers its modules, completes the description and plans it.
+    fn resolve_deferred(&self, job: DeferredJob, desc: DeferredDesc) -> Result<Request> {
+        let kind = match (job()?, desc) {
+            (Stages::Graphics { vs, fs, vs_bindings, fs_bindings }, DeferredDesc::Graphics(mut d)) => {
+                (d.vs, d.fs) = (self.shader(&vs)?, self.shader(&fs)?);
+                (d.vs_bindings, d.fs_bindings) = (vs_bindings, fs_bindings);
+                Kind::Graphics(d)
+            }
+            (Stages::Compute { cs, bindings }, DeferredDesc::Compute) => Kind::Compute(ComputeDesc { cs: self.shader(&cs)?, bindings }),
+            _ => return Err(Error::Invalid("deferred job stages do not match the request")),
+        };
+        let plan = self.plan_kind(&kind)?;
+        Ok(Request { kind, plan })
     }
 
     /// The words of `id`.
@@ -573,41 +662,21 @@ impl<B: Backend> Engine<B> {
     }
 
     fn shader(&self, spirv: &[u32]) -> Result<ShaderId> {
-        if spirv.first() != Some(&SPIRV_MAGIC) {
-            return Err(Error::Invalid("not a SPIR-V module"));
-        }
-        let c = self.core();
-        c.stats.shaders.fetch_add(1, Ordering::Relaxed);
-        let mut t = lock(&c.shaders);
-        if let Some(&id) = t.map.get(spirv) {
-            c.stats.shader_dedup_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(ShaderId(id));
-        }
-        if t.words.len() >= MAX_SHADERS {
-            return Err(Error::Invalid("shader table full"));
-        }
-        let id = t.words.len() as u32;
-        let words: Arc<[u32]> = Arc::from(spirv);
-        t.words.push(words.clone());
-        t.map.insert(words, id);
-        Ok(ShaderId(id))
+        self.core().shader(spirv)
     }
 
-    fn request(&self, desc: &GraphicsDesc) -> Result<PipelineId> {
+    /// Validates and enqueues `kind` once (deduplicated by full equality).
+    fn request_kind(&self, kind: Kind) -> Result<PipelineId> {
         let c = self.core();
         c.stats.requests.fetch_add(1, Ordering::Relaxed);
-        if let Some(&id) = lock(&c.requests).map.get(desc) {
+        if let Some(&id) = lock(&c.requests).map.get(&kind) {
             c.stats.dedup_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(PipelineId(id));
         }
-        let shaders = lock(&c.shaders).words.len();
-        if desc.vs.0 as usize >= shaders || desc.fs.0 as usize >= shaders {
-            return Err(Error::Invalid("unknown shader id"));
-        }
-        let plan = plan(desc, &c.ctx)?;
+        let plan = c.plan_kind(&kind)?;
         let id = {
             let mut r = lock(&c.requests);
-            if let Some(&id) = r.map.get(desc) {
+            if let Some(&id) = r.map.get(&kind) {
                 c.stats.dedup_hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(PipelineId(id));
             }
@@ -615,10 +684,42 @@ impl<B: Backend> Engine<B> {
                 return Err(Error::Invalid("pipeline slab full"));
             }
             let id = r.list.len() as u32;
-            r.list.push(Arc::new(Request { desc: desc.clone(), plan }));
-            r.map.insert(desc.clone(), id);
+            r.list.push(Some(Arc::new(Request { kind: kind.clone(), plan })));
+            r.map.insert(kind, id);
             id
         };
+        self.enqueue(id);
+        Ok(PipelineId(id))
+    }
+
+    fn request(&self, desc: &GraphicsDesc) -> Result<PipelineId> {
+        self.request_kind(Kind::Graphics(desc.clone()))
+    }
+
+    fn request_compute(&self, desc: &ComputeDesc) -> Result<PipelineId> {
+        self.request_kind(Kind::Compute(desc.clone()))
+    }
+
+    /// Enqueues `job` (never deduplicated: the caller keys its own requests); returns at once in `Pending`.
+    fn request_deferred(&self, job: DeferredJob, desc: DeferredDesc) -> Result<PipelineId> {
+        let c = self.core();
+        c.stats.requests.fetch_add(1, Ordering::Relaxed);
+        let id = {
+            let mut r = lock(&c.requests);
+            if r.list.len() >= MAX_PIPELINES {
+                return Err(Error::Invalid("pipeline slab full"));
+            }
+            let id = r.list.len() as u32;
+            r.list.push(None);
+            r.jobs.insert(id, (job, desc));
+            id
+        };
+        self.enqueue(id);
+        Ok(PipelineId(id))
+    }
+
+    fn enqueue(&self, id: u32) {
+        let c = self.core();
         let stopped = {
             let mut q = lock(&c.queue);
             if q.stop {
@@ -629,11 +730,11 @@ impl<B: Backend> Engine<B> {
             }
         };
         if stopped {
+            lock(&c.requests).jobs.remove(&id);
             c.finish(id, Built::failed(CANCELLED));
         } else {
             c.work.notify_one();
         }
-        Ok(PipelineId(id))
     }
 
     fn get(&self, id: PipelineId) -> Option<Built> {
@@ -690,6 +791,7 @@ impl<B: Backend> Engine<B> {
             q.jobs.drain(..).collect()
         };
         c.work.notify_all();
+        lock(&c.requests).jobs.clear();
         for id in queued {
             c.finish(id, Built::failed(CANCELLED));
         }
@@ -722,9 +824,30 @@ fn worker<B: Backend>(s: &Shared<B>) {
                 q = c.work.wait(q).unwrap_or_else(PoisonError::into_inner);
             }
         };
-        let Some(req) = lock(&c.requests).list.get(id as usize).cloned() else {
-            c.finish(id, Built::failed(vk::Result::ERROR_UNKNOWN));
-            continue;
+        let (ready, job) = {
+            let mut r = lock(&c.requests);
+            let ready = r.list.get(id as usize).cloned().flatten();
+            (ready, r.jobs.remove(&id))
+        };
+        let req = match (ready, job) {
+            (Some(req), _) => req,
+            (None, Some((job, desc))) => match c.resolve_deferred(job, desc) {
+                Ok(req) => {
+                    let req = Arc::new(req);
+                    if let Some(slot) = lock(&c.requests).list.get_mut(id as usize) {
+                        *slot = Some(req.clone());
+                    }
+                    req
+                }
+                Err(_) => {
+                    c.finish(id, Built::failed(vk::Result::ERROR_INITIALIZATION_FAILED));
+                    continue;
+                }
+            },
+            (None, None) => {
+                c.finish(id, Built::failed(vk::Result::ERROR_UNKNOWN));
+                continue;
+            }
         };
         let t = Instant::now();
         let built = s.backend.compile(c, &req);
@@ -765,40 +888,6 @@ fn descriptor_type(k: DescKind) -> vk::DescriptorType {
         DescKind::StorageImage => vk::DescriptorType::STORAGE_IMAGE,
         DescKind::Sampler => vk::DescriptorType::SAMPLER,
     }
-}
-
-/// The heap mappings of one stage (`plan` checked every binding's source).
-fn heap_mappings(s: &StageBindings) -> Vec<ext::DescriptorSetAndBindingMapping> {
-    s.bindings
-        .iter()
-        .map(|b| {
-            let mask = match b.kind {
-                DescKind::UniformBuffer => ext::SPIRV_RESOURCE_TYPE_UNIFORM_BUFFER_BIT,
-                DescKind::StorageBuffer => ext::SPIRV_RESOURCE_TYPE_READ_ONLY_STORAGE_BUFFER_BIT | ext::SPIRV_RESOURCE_TYPE_READ_WRITE_STORAGE_BUFFER_BIT,
-                DescKind::SampledImage => ext::SPIRV_RESOURCE_TYPE_SAMPLED_IMAGE_BIT,
-                DescKind::StorageImage => ext::SPIRV_RESOURCE_TYPE_READ_ONLY_IMAGE_BIT | ext::SPIRV_RESOURCE_TYPE_READ_WRITE_IMAGE_BIT,
-                DescKind::Sampler => ext::SPIRV_RESOURCE_TYPE_SAMPLER_BIT,
-            };
-            match b.source {
-                DescSource::PushAddress { push_offset } => ext::DescriptorSetAndBindingMapping::push_address(0, b.binding, mask, push_offset),
-                DescSource::Heap { offset, stride } => ext::DescriptorSetAndBindingMapping {
-                    source: ext::DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_CONSTANT_OFFSET,
-                    // A sampler binding names the sampler heap; both offset pairs carry it.
-                    source_data: ext::DescriptorMappingSourceData {
-                        constant_offset: ext::DescriptorMappingSourceConstantOffset {
-                            heap_offset: offset,
-                            heap_array_stride: stride,
-                            p_embedded_sampler: std::ptr::null(),
-                            sampler_heap_offset: if b.kind == DescKind::Sampler { offset } else { 0 },
-                            sampler_heap_array_stride: if b.kind == DescKind::Sampler { stride } else { 0 },
-                        },
-                    },
-                    ..ext::DescriptorSetAndBindingMapping::push_address(0, b.binding, mask, 0)
-                },
-                DescSource::Set => ext::DescriptorSetAndBindingMapping::push_address(0, b.binding, mask, 0),
-            }
-        })
-        .collect()
 }
 
 /// Has a depth aspect / a stencil aspect.
@@ -884,7 +973,10 @@ impl VkBackend {
     }
 
     fn build(&self, core: &Core, req: &Request) -> std::result::Result<Built, vk::Result> {
-        let desc = &req.desc;
+        let desc = match &req.kind {
+            Kind::Graphics(d) => d,
+            Kind::Compute(d) => return self.build_compute(core, d, &req.plan),
+        };
         let (vs, fs) = (self.module(core, desc.vs)?, self.module(core, desc.fs)?);
         let (set_layout, layout) = self.layout(&req.plan)?;
         let heap = req.plan.mode == SetMode::Heap;
@@ -1090,12 +1182,26 @@ impl PipelineCompiler {
         self.engine.request(desc)
     }
 
+    /// Requests a compute pipeline, deduplicated by full `ComputeDesc` equality (spec 19 G1). Returns at once in
+    /// `Pending`.
+    pub fn request_compute(&self, desc: &ComputeDesc) -> Result<PipelineId> {
+        self.engine.request_compute(desc)
+    }
+
+    /// Requests a pipeline whose stages `job` produces on a compiler worker before the Vulkan compile (spec 19 G1):
+    /// lifting runs off the caller. Never deduplicated. Returns at once in `Pending`; a failing job, or stages that do
+    /// not fit `desc`, end in `Failed(ERROR_INITIALIZATION_FAILED)`.
+    pub fn request_deferred(&self, job: DeferredJob, desc: DeferredDesc) -> Result<PipelineId> {
+        self.engine.request_deferred(job, desc)
+    }
+
     /// The state of `id`: one atomic load, no lock, no Vulkan call. What to do with `Pending` is the caller's policy.
     pub fn poll(&self, id: PipelineId) -> PipelineState {
         self.engine.poll(id)
     }
 
-    /// Blocks until `id` is built or failed. Load screens and harness warm-up only, never the submit thread.
+    /// Blocks until `id` is built or failed. Load screens, harness warm-up and recording threads (spec 19 C5) only,
+    /// never the submit thread.
     pub fn wait(&self, id: PipelineId) -> PipelineState {
         self.engine.wait(id)
     }
@@ -1134,6 +1240,11 @@ const _: () = {
     const fn send_sync<T: Send + Sync>() {}
     send_sync::<PipelineCompiler>();
 };
+
+mod compute;
+
+pub use compute::{ComputeDesc, DeferredDesc, DeferredJob, Stages};
+use compute::heap_mappings;
 
 #[cfg(test)]
 mod tests {
@@ -1227,15 +1338,16 @@ mod tests {
 
     impl Backend for Gate {
         fn compile(&self, _: &Core, req: &Request) -> Built {
-            let _ = lock(&self.started).send(req.desc.vs.0);
+            let Some(desc) = req.graphics() else { return Built::failed(vk::Result::ERROR_UNKNOWN) };
+            let _ = lock(&self.started).send(desc.vs.0);
             let mut g = lock(&self.open);
             while !*g {
                 g = self.cv.wait(g).unwrap_or_else(PoisonError::into_inner);
             }
-            if req.desc.color_formats.is_empty() {
+            if desc.color_formats.is_empty() {
                 return Built::failed(vk::Result::ERROR_UNKNOWN);
             }
-            let raw = 0x1000 + u64::from(req.desc.vs.0);
+            let raw = 0x1000 + u64::from(desc.vs.0);
             Built { state: PipelineState::Ready(ash::vk::Handle::from_raw(raw)), layout: vk::PipelineLayout::null(), set_layout: vk::DescriptorSetLayout::null() }
         }
 

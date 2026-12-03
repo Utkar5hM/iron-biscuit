@@ -16,6 +16,8 @@
 //! same slot from two threads at once is excluded by the `unsafe` contract of each `write_*` method. Every object here is destroyed on drop: drop it after the
 //! GPU has finished every submission that used it. Each holds the device's owner, so the `VkDevice` outlives it.
 
+pub mod root;
+
 use crate::caps::{HeapCaps, pick};
 use crate::constants::PushTarget;
 use crate::device::{Device, DeviceOwner, Error, Result};
@@ -178,6 +180,21 @@ impl DescriptorHeaps {
         }
     }
 
+    /// Pushes `bytes` of push data at `offset` (`vkCmdPushDataEXT`): root constants, addresses and slot indices.
+    ///
+    /// # Safety
+    /// `cb` is a recording command buffer of this device; `offset + bytes.len()` is within `maxPushDataSize`.
+    pub unsafe fn push_data(&self, cb: vk::CommandBuffer, offset: u32, bytes: &[u8]) {
+        let info = ext::PushDataInfo {
+            s_type: ext::STRUCTURE_TYPE_PUSH_DATA_INFO,
+            p_next: std::ptr::null(),
+            offset,
+            data: ext::HostAddressRangeConst { address: bytes.as_ptr().cast(), size: bytes.len() },
+        };
+        // SAFETY: caller contract; `info` borrows `bytes` for the call.
+        unsafe { (self.fns.cmd_push_data)(cb, &info) };
+    }
+
     /// Slot layout of the sampler heap, above the embedded-sampler reserve.
     pub fn sampler_layout(&self) -> SpaceLayout {
         SpaceLayout { reserved: self.sampler.reserved, size: self.caps.sampler_size, align: self.caps.sampler_align, heap_bytes: self.sampler.range.size }
@@ -323,6 +340,58 @@ impl PushImages {
             .collect();
         // SAFETY: caller contract; `writes` borrows `images` for the call.
         unsafe { self.push.cmd_push_descriptor_set(cb, target.bind_point, target.layout, target.set, &writes) };
+        Ok(())
+    }
+}
+
+/// What one push-descriptor write holds (spec 19 G2, push backend).
+#[derive(Clone, Copy, Debug)]
+pub enum PushInfo {
+    /// An image or sampler.
+    Image(vk::DescriptorImageInfo),
+    /// A buffer range.
+    Buffer(vk::DescriptorBufferInfo),
+}
+
+/// One push-descriptor write of any kind.
+#[derive(Clone, Copy, Debug)]
+pub struct PushWrite {
+    /// Binding in the push set.
+    pub binding: u32,
+    /// Descriptor type.
+    pub ty: vk::DescriptorType,
+    /// Contents.
+    pub info: PushInfo,
+}
+
+/// Most writes [`PushImages::push_writes`] takes in one call (no allocation: a fixed array on the stack).
+pub const MAX_PUSH_WRITES: usize = 32;
+
+impl PushImages {
+    /// The device's `maxPushDescriptors`.
+    pub fn max_descriptors(&self) -> u32 {
+        self.max
+    }
+
+    /// Pushes `writes` (images, samplers and buffers) into the push set of `target`, without allocating.
+    ///
+    /// # Safety
+    /// As [`PushImages::push`]; buffers are live with the usage their type needs.
+    pub unsafe fn push_writes(&self, cb: vk::CommandBuffer, target: &PushTarget, writes: &[PushWrite]) -> Result<()> {
+        if writes.is_empty() || writes.len() > (self.max as usize).min(MAX_PUSH_WRITES) {
+            return Err(Error::Invalid("push-descriptor count outside 1..=min(maxPushDescriptors, 32)"));
+        }
+        let mut sets = [vk::WriteDescriptorSet::default(); MAX_PUSH_WRITES];
+        for (out, w) in sets.iter_mut().zip(writes) {
+            *out = vk::WriteDescriptorSet::default().dst_binding(w.binding).descriptor_type(w.ty);
+            out.descriptor_count = 1;
+            match &w.info {
+                PushInfo::Image(i) => out.p_image_info = i,
+                PushInfo::Buffer(b) => out.p_buffer_info = b,
+            }
+        }
+        // SAFETY: caller contract; every write points into `writes`, which outlives the call.
+        unsafe { self.push.cmd_push_descriptor_set(cb, target.bind_point, target.layout, target.set, &sets[..writes.len()]) };
         Ok(())
     }
 }
