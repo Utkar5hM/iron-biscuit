@@ -13,7 +13,8 @@
 //!   presented) and dirty; `TIMEOUT` / `NOT_READY` `Busy`; `ERROR_OUT_OF_DATE_KHR` (no image, semaphore untouched)
 //!   recreates now and retries once, then `Busy`. Present `SUBOPTIMAL_KHR` / `ERROR_OUT_OF_DATE_KHR` releases the image
 //!   and still runs the semaphore wait [A]: dirty. Anything else (surface lost, device lost) is `Error::Vk`.
-//! - **Recreate** only inside `acquire` and never with a frame outstanding. A `0x0` current or maximum extent creates
+//! - **Recreate** only inside `acquire`, never with a frame outstanding, and only once the polled `Completed` reached every
+//!   submit of the live generation (else `Busy`). A `0x0` current or maximum extent creates
 //!   nothing (VUID-VkSwapchainCreateInfoKHR-imageExtent-01689): `Acquire::Minimized` until it is nonzero. Otherwise the
 //!   new swapchain takes `oldSwapchain`, `generation` is bumped, and the old swapchain, views and semaphores park in a
 //!   retired entry holding the merged `RetireAt` of its `submitted` points.
@@ -248,7 +249,7 @@ impl Swapchain {
     /// `timeout_ns` bounds the acquire itself; the slot check before it is a query of `done`, never a wait.
     pub fn acquire(&mut self, done: &Completed, timeout_ns: u64) -> Result<Acquire> {
         if self.dirty || self.live.is_none() {
-            if self.outstanding > 0 {
+            if !self.can_recreate(done) {
                 return Ok(Acquire::Busy);
             }
             match self.recreate()? {
@@ -276,7 +277,7 @@ impl Swapchain {
                 Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => return Ok(Acquire::Busy),
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                     self.dirty = true;
-                    if !retry || self.outstanding > 0 {
+                    if !retry || !self.can_recreate(done) {
                         return Ok(Acquire::Busy);
                     }
                     match self.recreate()? {
@@ -419,6 +420,13 @@ impl Swapchain {
             // SAFETY: the queue is idle; each handle is destroyed once.
             unsafe { destroy_generation(device, fns, g) };
         }
+    }
+
+    /// No frame is outstanding and `done` has reached every submit of the live generation (a query, never a wait).
+    /// Creating with `oldSwapchain` while frame submits of it (each waiting an acquire semaphore) are still queued blocked
+    /// `vkCreateSwapchainKHR` in one desktop driver indefinitely [M: `slice5-load --mode present`], so recreate polls.
+    fn can_recreate(&self, done: &Completed) -> bool {
+        self.outstanding == 0 && self.live.as_ref().is_none_or(|g| g.uses.is_retired(done))
     }
 
     /// Re-queries the surface and creates a new generation (retiring the live one).
