@@ -12,6 +12,10 @@
 //! stage) and one binary signal (the image's present semaphore) to the same single batch, still without allocating.
 //! With the `fault-injection` feature, [`Submitter::plant_wsi_semaphore`] drops the acquire wait (`--plant-wsi-semaphore`,
 //! Gate 5 check 13: VVL / SyncVal must report it).
+//!
+//! Slice 7 (spec 19 G4, G5): a submitter knows its queue family ([`Submitter::family`]) for ownership transfers, and
+//! [`Submitter::submit_segments`] submits one guest list's host segments in one batch with the submitter's own
+//! [`alias_barrier`] command buffer placed before each flagged segment ([`Submitter::prepare_segments`] records it).
 
 use crate::device::{Device, DeviceOwner, Error, Result};
 use crate::wsi::WsiSync;
@@ -25,6 +29,10 @@ pub struct Submitter {
     device: ash::Device,
     queue: vk::Queue,
     queue_id: QueueId,
+    /// Family of `queue` (`QUEUE_FAMILY_IGNORED` when `dev` does not know the queue).
+    family: u32,
+    /// Command pool of `family` and its one [`alias_barrier`] buffer (simultaneous use), once prepared.
+    segments: Option<(vk::CommandPool, vk::CommandBuffer)>,
     timelines: [vk::Semaphore; MAX_QUEUES],
     cbs: Vec<vk::CommandBufferSubmitInfo<'static>>,
     /// `--plant-wsi-semaphore`: `submit_frame` omits the acquire wait.
@@ -53,6 +61,8 @@ impl Submitter {
             device: dev.device.clone(),
             queue,
             queue_id,
+            family: dev.family_of(queue).unwrap_or(vk::QUEUE_FAMILY_IGNORED),
+            segments: None,
             timelines: [vk::Semaphore::null(); MAX_QUEUES],
             cbs: Vec::with_capacity(4),
             #[cfg(feature = "fault-injection")]
@@ -76,6 +86,90 @@ impl Submitter {
     /// The queue this submitter submits on.
     pub fn queue(&self) -> vk::Queue {
         self.queue
+    }
+
+    /// The queue family of [`Submitter::queue`] (the source or destination family of an ownership transfer), or
+    /// `QUEUE_FAMILY_IGNORED` for a queue its device did not hand out (`biscuit_gpu::qfot` then refuses it).
+    pub fn family(&self) -> u32 {
+        self.family
+    }
+
+    /// Records this submitter's [`alias_barrier`] command buffer (`SIMULTANEOUS_USE`, so one buffer may sit before
+    /// several segments of one batch and stay pending across batches), from a pool of its own family. Idempotent; not
+    /// for the submit path. Dropping the submitter then waits for its queue to go idle before freeing the pool
+    /// (teardown only; the queue is externally synchronized by the caller, as for every submit).
+    pub fn prepare_segments(&mut self) -> Result<()> {
+        if self.segments.is_some() {
+            return Ok(());
+        }
+        if self.family == vk::QUEUE_FAMILY_IGNORED {
+            return Err(Error::Invalid("segments need a queue of a known family"));
+        }
+        let info = vk::CommandPoolCreateInfo::default().queue_family_index(self.family);
+        // SAFETY: valid create info; destroyed in `Drop` or below.
+        let pool = unsafe { self.device.create_command_pool(&info, None)? };
+        let alloc = vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1);
+        let begin = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::SIMULTANEOUS_USE);
+        // SAFETY: `pool` is live; the buffer is recorded once, outside any render pass, and freed with the pool.
+        let recorded = unsafe {
+            self.device.allocate_command_buffers(&alloc).and_then(|cbs| {
+                let cb = cbs[0];
+                self.device.begin_command_buffer(cb, &begin)?;
+                alias_barrier(&self.device, cb);
+                self.device.end_command_buffer(cb)?;
+                Ok(cb)
+            })
+        };
+        match recorded {
+            Ok(cb) => {
+                self.segments = Some((pool, cb));
+                Ok(())
+            }
+            Err(e) => {
+                // SAFETY: nothing from `pool` was submitted.
+                unsafe { self.device.destroy_command_pool(pool, None) };
+                Err(e.into())
+            }
+        }
+    }
+
+    /// One guest list execution (spec 19 G5, D3): one `vkQueueSubmit2` batch of `pre` (upload copies, acquire halves),
+    /// then `segments` in list order with this submitter's [`alias_barrier`] buffer before each segment whose index is
+    /// in `barrier_before` (strictly increasing, in range). Waits and the signal as [`Submitter::submit_with_stages`].
+    /// No heap allocation after warm-up, no CPU wait.
+    ///
+    /// # Safety
+    /// As [`Submitter::submit_with_stages`]; every buffer of `pre` and `segments` was allocated for this submitter's
+    /// family and ends outside any render pass instance.
+    pub unsafe fn submit_segments(
+        &mut self,
+        pre: &[vk::CommandBuffer],
+        segments: &[vk::CommandBuffer],
+        barrier_before: &[u32],
+        waits: &RetireAt,
+        stages: &[(QueueId, vk::PipelineStageFlags2)],
+        signal: Point,
+    ) -> Result<()> {
+        let sorted = barrier_before.windows(2).all(|w| w[0] < w[1]) && barrier_before.last().is_none_or(|&i| (i as usize) < segments.len());
+        if !sorted {
+            return Err(Error::Invalid("barrier_before must be strictly increasing segment indices"));
+        }
+        let barrier = match (self.segments, barrier_before.is_empty()) {
+            (Some((_, cb)), _) => cb,
+            (None, true) => vk::CommandBuffer::null(),
+            (None, false) => return Err(Error::Invalid("segment barriers need prepare_segments")),
+        };
+        self.cbs.clear();
+        self.cbs.extend(pre.iter().map(|&cb| vk::CommandBufferSubmitInfo::default().command_buffer(cb)));
+        let mut flagged = barrier_before.iter().peekable();
+        for (i, &cb) in segments.iter().enumerate() {
+            if flagged.next_if(|&&f| f as usize == i).is_some() {
+                self.cbs.push(vk::CommandBufferSubmitInfo::default().command_buffer(barrier));
+            }
+            self.cbs.push(vk::CommandBufferSubmitInfo::default().command_buffer(cb));
+        }
+        // SAFETY: caller contract.
+        unsafe { self.submit_prepared(waits, stages, signal, None) }
     }
 
     /// Registers the timeline semaphore of `queue` (the work timeline, the bind timeline, ...).
@@ -126,6 +220,17 @@ impl Submitter {
     /// # Safety
     /// As [`Submitter::submit_frame`] (with `wsi`) or [`Submitter::submit_with_stages`] (without).
     unsafe fn submit_inner(&mut self, cbs: &[vk::CommandBuffer], waits: &RetireAt, stages: &[(QueueId, vk::PipelineStageFlags2)], signal: Point, wsi: Option<WsiSync>) -> Result<()> {
+        self.cbs.clear();
+        self.cbs.extend(cbs.iter().map(|&cb| vk::CommandBufferSubmitInfo::default().command_buffer(cb)));
+        // SAFETY: caller contract.
+        unsafe { self.submit_prepared(waits, stages, signal, wsi) }
+    }
+
+    /// [`Submitter::submit_inner`] over the command buffers already in `self.cbs`.
+    ///
+    /// # Safety
+    /// As [`Submitter::submit_inner`], for the buffers in `self.cbs`.
+    unsafe fn submit_prepared(&mut self, waits: &RetireAt, stages: &[(QueueId, vk::PipelineStageFlags2)], signal: Point, wsi: Option<WsiSync>) -> Result<()> {
         if signal.queue != self.queue_id {
             return Err(Error::Invalid("signal on foreign queue timeline"));
         }
@@ -164,8 +269,6 @@ impl Submitter {
             signals[1] = vk::SemaphoreSubmitInfo::default().semaphore(w.present).stage_mask(all);
             m = 2;
         }
-        self.cbs.clear();
-        self.cbs.extend(cbs.iter().map(|&cb| vk::CommandBufferSubmitInfo::default().command_buffer(cb)));
         let info = vk::SubmitInfo2::default().wait_semaphore_infos(&wait[..n]).command_buffer_infos(&self.cbs).signal_semaphore_infos(&signals[..m]);
         // SAFETY: caller contract; synchronization2 is enabled at device creation; every array outlives the call.
         unsafe { self.device.queue_submit2(self.queue, &[info], vk::Fence::null())? };
@@ -183,6 +286,20 @@ impl Submitter {
             }
         }
         Ok(done)
+    }
+}
+
+impl Drop for Submitter {
+    /// Frees the segment pool, once the queue is idle (its barrier buffer may still be pending). Teardown only.
+    fn drop(&mut self) {
+        if let Some((pool, _)) = self.segments.take() {
+            // SAFETY: the caller externally synchronizes the queue (as for every submit); after the idle wait no
+            // buffer of `pool` is pending.
+            unsafe {
+                let _ = self.device.queue_wait_idle(self.queue);
+                self.device.destroy_command_pool(pool, None);
+            }
+        }
     }
 }
 

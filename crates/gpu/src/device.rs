@@ -8,9 +8,10 @@
 //! Validation layers are enabled from the environment (`VK_INSTANCE_LAYERS`), never by this code.
 //!
 //! Queues: up to three on the main family (work, binds, async stream), plus queue 0 of the first compute-only and
-//! the first transfer-only family when the device has them (`dedicated_compute`, `dedicated_transfer`, Slice 4.5).
-//! Those are for future D3D12 compute / copy queues; nothing in the runtime submits on them yet, and work on a
-//! different family needs queue-family ownership transfers for exclusive resources.
+//! the first transfer-only family when the device has them (`dedicated_compute`, `dedicated_transfer`, Slice 4.5),
+//! plus up to two further main-family queues (`main_extra`) when the family has them. Slice 7 (spec 19 G5): guest
+//! DIRECT / COMPUTE / COPY queues map onto these ([`Device::guest_queue`], [`Device::guest_submitter`]); work on a
+//! different family needs queue family ownership transfers for exclusive resources (`qfot`).
 //!
 //! Presentation (Slice 5, spec 15 §5): [`Device::new_presenting`] enables the surface instance extensions, creates the
 //! surface from the caller's window first, and qualifies only devices whose main family can present to it. The surface
@@ -19,8 +20,12 @@
 use crate::caps::{BindFacts, BindingCaps, DeviceIdentity, Facts, GraphicsCaps, HeapCaps, IndexingCaps, MemCaps, ShaderCaps};
 use crate::ext;
 use crate::image_caps::{self, ImageCaps};
+use crate::memory::Timeline;
+use crate::submit::Submitter;
 use crate::wsi::{Window, Wsi};
 use ash::vk;
+use biscuit_mem::policy::Coherency;
+use biscuit_mem::timeline::QueueId;
 use std::ffi::{CStr, c_char};
 use std::sync::Arc;
 
@@ -110,6 +115,8 @@ struct Opened {
     graphics: GraphicsCaps,
     import: bool,
     queue_count: u32,
+    /// Main-family queues requested beyond `queue_count` (0..=2; only when `queue_count` is 3).
+    extra: u32,
     image_caps: ImageCaps,
     swapchain: bool,
     swapchain_maintenance1: bool,
@@ -177,6 +184,9 @@ pub struct Device {
     pub dedicated_compute: Option<(u32, vk::Queue)>,
     /// (family, queue 0) of the first transfer family without graphics or compute, when the device has one.
     pub dedicated_transfer: Option<(u32, vk::Queue)>,
+    /// Queues 3 and 4 of `family`, when it has them: guest COMPUTE / COPY queues on devices without dedicated
+    /// families (spec 19 G5).
+    pub main_extra: [Option<vk::Queue>; 2],
     /// `VK_EXT_external_memory_host` functions, when enabled.
     pub host_import: Option<ash::ext::external_memory_host::Device>,
     /// `VK_KHR_swapchain` is enabled on the device (Slice 5). Always true for a [`Device::new_presenting`] device; a
@@ -192,6 +202,74 @@ pub struct Device {
     pub push_descriptor: Option<ash::khr::push_descriptor::Device>,
     /// `VK_EXT_descriptor_heap` functions, when enabled (`binding.heap` is `Some`).
     pub heap_fns: Option<ext::DescriptorHeapFns>,
+}
+
+/// A guest D3D12 queue type (spec 19 G5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestQueue {
+    /// DIRECT: graphics, compute and copy.
+    Direct,
+    /// COMPUTE: compute and copy.
+    Compute,
+    /// COPY: copy only.
+    Copy,
+}
+
+/// The host queue a guest queue submits on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueuePick {
+    /// The queue.
+    pub queue: vk::Queue,
+    /// Its family.
+    pub family: u32,
+    /// Shared with DIRECT (`Device::queue`): every submit on it must be serialized with DIRECT's by the caller (the
+    /// submission owner's lock, spec 19 D5), since a `VkQueue` is externally synchronized.
+    pub shared: bool,
+}
+
+impl Device {
+    /// The host queue of a guest queue of type `kind` (spec 19 G5): DIRECT on the work queue; COMPUTE on
+    /// `dedicated_compute`, else a further main-family queue, else shared with DIRECT; COPY on `dedicated_transfer`,
+    /// else a further main-family queue COMPUTE does not use, else shared with DIRECT. Every guest queue of one
+    /// type shares its host queue.
+    pub fn guest_queue(&self, kind: GuestQueue) -> QueuePick {
+        let direct = QueuePick { queue: self.queue, family: self.family, shared: false };
+        let main = |q: Option<vk::Queue>| q.map(|queue| QueuePick { queue, family: self.family, shared: false });
+        let own = |d: Option<(u32, vk::Queue)>| d.map(|(family, queue)| QueuePick { queue, family, shared: false });
+        let shared = QueuePick { shared: true, ..direct };
+        let compute_extra = usize::from(self.dedicated_compute.is_none());
+        match kind {
+            GuestQueue::Direct => direct,
+            GuestQueue::Compute => own(self.dedicated_compute).or(main(self.main_extra[0])).unwrap_or(shared),
+            GuestQueue::Copy => own(self.dedicated_transfer).or(main(self.main_extra.get(compute_extra).copied().flatten())).unwrap_or(shared),
+        }
+    }
+
+    /// One [`Submitter`] plus its timeline for a guest queue of type `kind` signalling `id` (spec 19 G5): the
+    /// submitter's segment barrier is prepared and the timeline registered under `id`. Register the other timelines it
+    /// waits on with [`Submitter::set_timeline`]. Destroy the timeline after the submitter's last submission completed.
+    pub fn guest_submitter(&self, kind: GuestQueue, id: QueueId) -> Result<(Submitter, Timeline)> {
+        let mut sub = Submitter::with_queue(self, self.guest_queue(kind).queue, id);
+        sub.prepare_segments()?;
+        let timeline = Timeline::new(self)?;
+        sub.set_timeline(id, timeline.semaphore());
+        Ok((sub, timeline))
+    }
+
+    /// The family of `queue` when it is one of this device's queues.
+    pub fn family_of(&self, queue: vk::Queue) -> Option<u32> {
+        let main = [Some(self.queue), Some(self.bind_queue), self.async_queue, self.main_extra[0], self.main_extra[1]];
+        if main.contains(&Some(queue)) {
+            return Some(self.family);
+        }
+        [self.dedicated_compute, self.dedicated_transfer].into_iter().flatten().find(|&(_, q)| q == queue).map(|(f, _)| f)
+    }
+
+    /// How CPU-written guest data reaches the GPU window (spec 05, spec 06): `Direct` when the sparse window takes a
+    /// host-visible memory type ([`MemCaps::direct`]), else `Staged`.
+    pub fn coherency(&self) -> Coherency {
+        if self.caps.direct { Coherency::Direct } else { Coherency::Staged }
+    }
 }
 
 /// Requirements and preference score of one physical device; `None` when it does not qualify.
@@ -543,10 +621,12 @@ impl Device {
         }
         // Main family: 0 = work, 1 = binds, 2 = async stream (`image_caps::main_queue_count`). Dedicated compute and
         // transfer families (never the main family: it has graphics): queue 0 each.
+        // Up to two more main-family queues for guest COMPUTE / COPY (spec 19 G5).
         let count = image_caps::main_queue_count(s4.main.count);
-        let prio = [1.0f32; 3];
+        let extra = s4.main.count.saturating_sub(count).min(2);
+        let prio = [1.0f32; 5];
         let mut queues = [vk::DeviceQueueCreateInfo::default(); 3];
-        queues[0] = vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio[..count as usize]);
+        queues[0] = vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio[..(count + extra) as usize]);
         let mut nq = 1;
         for role in [s4.compute, s4.transfer].into_iter().flatten().filter(|r| r.count > 0 && r.family != family) {
             queues[nq] = vk::DeviceQueueCreateInfo::default().queue_family_index(role.family).queue_priorities(&prio[..1]);
@@ -571,7 +651,7 @@ impl Device {
                 };
                 // `imageCubeArray` is enabled by the image probe's decision (same feature bit).
                 let graphics = GraphicsCaps { image_cube_array: s4.image_cube_array, ..graphics };
-                Ok(Opened { physical: pd, family, device, props, caps, binding, shader, graphics, import, queue_count: count, image_caps: s4, swapchain, swapchain_maintenance1 })
+                Ok(Opened { physical: pd, family, device, props, caps, binding, shader, graphics, import, queue_count: count, extra, image_caps: s4, swapchain, swapchain_maintenance1 })
             }
             Err(e) => {
                 // SAFETY: no child objects exist.
@@ -696,7 +776,7 @@ impl Device {
     }
 
     fn assemble(entry: ash::Entry, instance: ash::Instance, parts: Opened, surface: Option<(ash::khr::surface::Instance, vk::SurfaceKHR)>) -> Self {
-        let Opened { physical, family, device, props, caps, binding, shader, graphics, import, queue_count, image_caps, swapchain, swapchain_maintenance1 } = parts;
+        let Opened { physical, family, device, props, caps, binding, shader, graphics, import, queue_count, extra, image_caps, swapchain, swapchain_maintenance1 } = parts;
         // SAFETY: queue 0 of `family` was requested at device creation.
         let queue = unsafe { device.get_device_queue(family, 0) };
         // SAFETY: queue 1 of `family` was requested when `queue_count` ≥ 2.
@@ -706,6 +786,8 @@ impl Device {
         // SAFETY: queue 0 of each dedicated family was requested at device creation (same filter as `open`).
         let dedicated = |r: Option<image_caps::QueueRole>| r.filter(|r| r.count > 0 && r.family != family).map(|r| (r.family, unsafe { device.get_device_queue(r.family, 0) }));
         let (dedicated_compute, dedicated_transfer) = (dedicated(image_caps.compute), dedicated(image_caps.transfer));
+        // SAFETY: queues 3 .. 3 + `extra` of `family` were requested at device creation.
+        let main_extra = [0, 1].map(|i| (i < extra).then(|| unsafe { device.get_device_queue(family, queue_count + i) }));
         // SAFETY: `physical` came from `instance`.
         let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
         let mut driver_props = vk::PhysicalDeviceDriverProperties::default();
@@ -746,6 +828,7 @@ impl Device {
             async_queue,
             dedicated_compute,
             dedicated_transfer,
+            main_extra,
             host_import,
             swapchain,
             wsi,

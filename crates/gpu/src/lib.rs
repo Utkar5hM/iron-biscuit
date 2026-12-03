@@ -7,7 +7,9 @@
 //! (`detile`), the stream staging buffer (`staging`), sparse / plain texture slots (`texture`) and the sync2 copy and
 //! barrier helpers (`transfer`), with image / queue capability probes in `image_caps`. Slice 4.5 adds the plain-image
 //! slab suballocator (`alloc`). Slice 5 adds presentation (`wsi`, `swapchain`, `Submitter::submit_frame`) and the L2
-//! pipeline cache (`l2`) with asynchronous graphics-pipeline compiles (`pipeline`).
+//! pipeline cache (`l2`) with asynchronous graphics-pipeline compiles (`pipeline`). Slice 7 adds guest queue picks
+//! (`Device::guest_queue`), queue family ownership transfers (`qfot`) and segmented list submission
+//! (`Submitter::submit_segments`).
 //!
 //! Must not track guest memory and must never wait on a fence in the submit path. Design: RFC §5–6, specs 03, 05, 15.
 
@@ -23,6 +25,7 @@ pub mod image_caps;
 pub mod l2;
 pub mod memory;
 pub mod pipeline;
+pub mod qfot;
 pub mod staging;
 pub mod submit;
 pub mod swapchain;
@@ -37,7 +40,7 @@ pub use caps::{
 };
 pub use constants::{CONSTANT_PUSH_OFFSET, ConstantBinder, ConstantSource, IMAGE_PUSH_BYTES, IMAGE_PUSH_OFFSET, PushTarget};
 pub use detile::{DETILE_GROUP, DETILE_PUSH_BYTES, DetileMode, DetilePipeline};
-pub use device::{Candidate, Choice, Device, Error, Result, list};
+pub use device::{Candidate, Choice, Device, Error, GuestQueue, QueuePick, Result, list};
 pub use heap::{DescriptorHeaps, ImageBackend, ImageUse, PushImage, PushImages, layout_for};
 pub use image_caps::{FORMATS, FormatCaps, ImageCaps, ImageMemory, QueueRole, TEXTURE_USAGE};
 pub use l2::{L2Reject, L2Status};
@@ -47,6 +50,7 @@ pub use pipeline::{
     StageBindings,
 };
 pub use staging::StagingBuffer;
+pub use qfot::{Qfot, QfotRange};
 pub use submit::{Submitter, alias_barrier};
 pub use swapchain::{Acquire, Frame, Swapchain};
 pub use texture::{ImageTile, ResidentImage, SparseLayout, TailPage, TextureDesc, TextureSpec, texel_block};
