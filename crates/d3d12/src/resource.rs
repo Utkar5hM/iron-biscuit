@@ -119,13 +119,13 @@ impl Place {
         }
         let bytes = bytes.checked_next_multiple_of(PAGE_SIZE).ok_or(E_INVALIDARG)?;
         let x = &rt.xmem;
-        let va = x.reserve_in(bytes, PAGE_SIZE, x.base(), x.base() + x.bytes()).map_err(|_| E_OUTOFMEMORY)?;
+        let va = x.reserve_placement(bytes).map_err(|_| E_OUTOFMEMORY)?;
         if ty == HEAP_DEFAULT {
             // `map_device` admits the heap's binds against the pool pages that are free beside every bind already
             // queued, Slice 6 views included (spec 19 X8): a heap whose binds could never be satisfied is refused here,
             // never left queued to defer every later bind. A refusal queued no bind.
             if x.map_device(va, bytes).is_err() {
-                let _ = x.release(va);
+                let _ = x.release_placement(va);
                 return Err(E_OUTOFMEMORY);
             }
             rt.place_window(va, bytes);
@@ -133,7 +133,7 @@ impl Place {
         }
         // A refused `map_host` leaves the placeholder and no allocation; a refused import unmaps (freeing the pages).
         if x.map_host(va, bytes).is_err() {
-            let _ = x.release(va);
+            let _ = x.release_placement(va);
             return Err(E_OUTOFMEMORY);
         }
         // SAFETY: `[va, va + bytes)` is a committed read-write view of this process that stays mapped until the
@@ -142,7 +142,7 @@ impl Place {
             Ok(b) => b,
             Err(_) => {
                 let _ = x.unmap(va);
-                let _ = x.release(va);
+                let _ = x.release_placement(va);
                 return Err(E_OUTOFMEMORY);
             }
         };
@@ -183,7 +183,7 @@ impl Drop for Place {
         // itself: the pool pages count as free again when the owner has them back (spec 19 X8). `H`: unmaps the view
         // and frees its private pages.
         let _ = x.unmap(self.va);
-        let _ = x.release(self.va);
+        let _ = x.release_placement(self.va);
     }
 }
 

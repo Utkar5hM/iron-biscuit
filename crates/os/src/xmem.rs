@@ -168,6 +168,7 @@ enum Kind {
 struct Region {
     bytes: u64,
     kind: Kind,
+    placement: bool,
 }
 
 struct PhysRec {
@@ -565,6 +566,15 @@ impl Xmem {
     /// it may use, as `MEM_ADDRESS_REQUIREMENTS` gives them). Every free gap is searched, lowest address first.
     /// `OutOfWindow`: the bounds lie wholly outside the window; `NoSpace`: no free gap inside them fits.
     pub fn reserve_in(&self, bytes: u64, align: u64, lowest: u64, highest: u64) -> Result<u64, XmemError> {
+        self.reserve_region(bytes, align, lowest, highest, false)
+    }
+
+    /// Reserves a heap's range until the frontend releases it. Guest mappings may replace the whole view.
+    pub fn reserve_placement(&self, bytes: u64) -> Result<u64, XmemError> {
+        self.reserve_region(bytes, PAGE_SIZE, 0, u64::MAX, true)
+    }
+
+    fn reserve_region(&self, bytes: u64, align: u64, lowest: u64, highest: u64, placement: bool) -> Result<u64, XmemError> {
         let align = match align {
             0 => PAGE_SIZE,
             a if a.is_power_of_two() && a >= PAGE_SIZE => a,
@@ -593,15 +603,24 @@ impl Xmem {
             cursor = start + len;
         }
         let at = found.ok_or(XmemError::NoSpace)?;
-        inner.regions.insert(at, Region { bytes, kind: Kind::Placeholder });
+        inner.regions.insert(at, Region { bytes, kind: Kind::Placeholder, placement });
         Ok(at)
     }
 
-    /// Releases the guest placeholder that starts at `at`.
+    /// Releases a guest-owned placeholder that starts at `at`.
     pub fn release(&self, at: u64) -> Result<(), XmemError> {
+        self.release_region(at, false)
+    }
+
+    /// Releases the placeholder for a frontend heap after unmapping its view.
+    pub fn release_placement(&self, at: u64) -> Result<(), XmemError> {
+        self.release_region(at, true)
+    }
+
+    fn release_region(&self, at: u64, placement: bool) -> Result<(), XmemError> {
         let mut inner = self.lock();
         inner.in_window(at, PAGE_SIZE)?;
-        if inner.regions.get(&at).is_none_or(|r| r.kind != Kind::Placeholder) {
+        if inner.regions.get(&at).is_none_or(|r| r.kind != Kind::Placeholder || r.placement != placement) {
             return Err(XmemError::NotPlaceholder);
         }
         inner.regions.remove(&at);
@@ -613,7 +632,7 @@ impl Xmem {
     pub fn split(&self, at: u64, bytes: u64) -> Result<(), XmemError> {
         let mut inner = self.lock();
         inner.in_window(at, bytes)?;
-        let whole = inner.containing(at).filter(|(_, r)| r.kind == Kind::Placeholder).map(|(s, r)| (s, r.bytes));
+        let whole = inner.containing(at).filter(|(_, r)| r.kind == Kind::Placeholder && !r.placement).map(|(s, r)| (s, r.bytes));
         let (start, len) = whole.ok_or(XmemError::NotPlaceholder)?;
         if at + bytes > start + len || (at == start && bytes == len) {
             return Err(XmemError::NotPlaceholder);
@@ -621,7 +640,7 @@ impl Xmem {
         inner.regions.remove(&start);
         for (s, e) in [(start, at), (at, at + bytes), (at + bytes, start + len)] {
             if s < e {
-                inner.regions.insert(s, Region { bytes: e - s, kind: Kind::Placeholder });
+                inner.regions.insert(s, Region { bytes: e - s, kind: Kind::Placeholder, placement: false });
             }
         }
         Ok(())
@@ -633,7 +652,7 @@ impl Xmem {
         inner.in_window(at, bytes)?;
         let (mut cursor, mut parts) = (at, Vec::new());
         for (&s, r) in inner.regions.range(at..at + bytes) {
-            if s != cursor || r.kind != Kind::Placeholder {
+            if s != cursor || r.kind != Kind::Placeholder || r.placement {
                 return Err(XmemError::NotPlaceholder);
             }
             cursor = s + r.bytes;
@@ -645,7 +664,7 @@ impl Xmem {
         for s in parts {
             inner.regions.remove(&s);
         }
-        inner.regions.insert(at, Region { bytes, kind: Kind::Placeholder });
+        inner.regions.insert(at, Region { bytes, kind: Kind::Placeholder, placement: false });
         Ok(())
     }
 
@@ -943,6 +962,22 @@ pub fn stats() -> Option<XmemStats> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unmapped_placement_stays_reserved_until_heap_release() -> Result<(), XmemError> {
+        const P: u64 = PAGE_SIZE;
+        let x = Xmem::new(XmemConfig { window_bytes: 8 * P, lowest: 1 << 32, phys_budget: 4 * P })?;
+        let placement = x.reserve_placement(2 * P)?;
+        x.map_device(placement, 2 * P)?;
+        x.unmap_guest(placement)?;
+        assert_eq!(x.release(placement), Err(XmemError::NotPlaceholder));
+        assert_eq!(x.split(placement, P), Err(XmemError::NotPlaceholder));
+        assert_eq!(x.reserve(P, 0)?, placement + 2 * P);
+        assert_eq!(x.coalesce(placement, 3 * P), Err(XmemError::NotPlaceholder));
+        x.release_placement(placement)?;
+        assert_eq!(x.reserve(2 * P, 0)?, placement);
+        Ok(())
+    }
 
     /// Gate findings 9 and 10 of Stage 6D: a bounded reserve skips a free gap that starts below its lower bound and
     /// uses a later one; a publish is refused outside mapped views; and a mark never crosses from one mapping of a
