@@ -254,6 +254,14 @@ impl Lanes {
     pub(crate) fn new(rt: Arc<Runtime>) -> Self {
         Self { rt, lost: AtomicBool::new(false) }
     }
+
+    /// A lane call that found the device lost (or the runtime broken) latches the loss, so [`StreamSink::lost`] and
+    /// every later fence see it, even when no timeline query has failed yet.
+    fn latch<T>(&self, r: &Result<T, SinkError>) {
+        if matches!(r, Err(SinkError::DeviceLost)) {
+            self.lost.store(true, Ordering::Release);
+        }
+    }
 }
 
 impl StreamSink for Lanes {
@@ -284,7 +292,9 @@ impl StreamSink for Lanes {
     }
 
     fn submit(&self, lane: Lane, cbs: &[vk::CommandBuffer], writes: &[SinkWrite]) -> Result<Point, SinkError> {
-        lock(&self.rt.owner).stream_submit(&self.rt, lane, cbs, writes)
+        let r = lock(&self.rt.owner).stream_submit(&self.rt, lane, cbs, writes);
+        self.latch(&r);
+        r
     }
 
     fn fence(&self, fence: u64, value: u64, after: RetireAt) -> Result<(), SinkError> {
@@ -294,17 +304,21 @@ impl StreamSink for Lanes {
         if !std::ptr::eq(Arc::as_ptr(&f.rt), Arc::as_ptr(&self.rt)) {
             return Err(SinkError::Refused("a fence of another runtime"));
         }
-        if after == RetireAt::NOW {
-            f.core.signal(value, Point { queue: QueueId::MAIN, value: 0 }, 0);
-            return Ok(());
-        }
+        // Loss first: a signal behind requests that failed on the lost device has nothing to wait for, yet it must
+        // still complete to `u64::MAX` like every lost fence (spec 21 S8), never to `value`.
         if self.lost() {
             f.core.lose();
             return Err(SinkError::DeviceLost);
         }
+        if after == RetireAt::NOW {
+            f.core.signal(value, Point { queue: QueueId::MAIN, value: 0 }, 0);
+            return Ok(());
+        }
         // A point even when `after` already retired: a queue `Wait` on this value must carry the lanes' writes. A lost
         // device completes the fence (as every lost fence does), so no guest wait on this value hangs.
-        let p = lock(&self.rt.owner).stream_point(&self.rt, &after).inspect_err(|e| {
+        let p = lock(&self.rt.owner).stream_point(&self.rt, &after);
+        self.latch(&p);
+        let p = p.inspect_err(|e| {
             if *e == SinkError::DeviceLost {
                 f.core.lose();
             }

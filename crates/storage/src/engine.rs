@@ -8,6 +8,10 @@
 //! their lane point is polled complete (the entropy status words are checked then), or fail on device loss. While any
 //! request waits on the GPU or on a full ring the thread wakes at least every millisecond; it never waits on a Vulkan
 //! object. Every path ends in exactly one [`QueueCore::finish`].
+//!
+//! Device loss is latched at the start of a turn and by any lane call that reports it: from then on every live
+//! request fails `DeviceLost` whatever its state (a read or decode in flight when its completion returns, since its
+//! buffer is in use until then), and so does every request posted later.
 
 use crate::abi::{Codec, Dst, RawRequest, Req, Src};
 use crate::file::Mount;
@@ -197,22 +201,23 @@ impl Shared {
         self.stopped.load(Ordering::Acquire)
     }
 
-    /// Hands submitted requests to the dispatcher (cancelled at once when it has exited).
-    pub fn post_jobs(&self, jobs: Vec<Job>) {
-        if let Some(jobs) = self.post(|ib| match ib {
+    /// Hands submitted requests to the dispatcher; returns them when it has exited (the caller cancels them). The
+    /// queue posts under its own lock, so its requests and cancels reach the inbox in the order it assigned them.
+    pub fn post_jobs(&self, jobs: Vec<Job>) -> Vec<Job> {
+        if jobs.is_empty() {
+            return jobs;
+        }
+        self.post(|ib| match ib {
             Some(ib) => {
                 ib.jobs.extend(jobs);
-                None
+                Vec::new()
             }
-            None => Some(jobs),
-        }) {
-            for j in jobs {
-                j.finish(Err(StorageError::Cancelled));
-            }
-        }
+            None => jobs,
+        })
     }
 
-    /// `CancelRequestsWithTag` for the requests of queue `key` the dispatcher holds.
+    /// `CancelRequestsWithTag` for the requests of queue `key` the dispatcher holds (posted under the queue lock, after
+    /// every request that queue submitted before it).
     pub fn post_cancel(&self, key: usize, mask: u64, value: u64) {
         self.post(|ib| {
             if let Some(ib) = ib {
@@ -313,6 +318,25 @@ enum St {
     Gpu(RetireAt, Option<(u64, u32)>),
 }
 
+#[cfg(test)]
+impl Shared {
+    /// A runtime with no dispatcher (its inbox refuses every post, as after exit): the queue bookkeeping alone.
+    pub fn detached(sink: Arc<dyn StreamSink>, mount: Arc<dyn Mount>) -> Arc<Self> {
+        Arc::new(Self {
+            sink,
+            mount,
+            inbox: Mutex::new(Inbox { closed: true, ..Inbox::default() }),
+            waker: Waker::Event(0),
+            stats: Mutex::new(Stats::default()),
+            stopped: AtomicBool::new(false),
+            staging: AtomicU64::new(0),
+            queues: Mutex::new(Vec::new()),
+            #[cfg(feature = "fault-injection")]
+            delay: Mutex::new(None),
+        })
+    }
+}
+
 /// One submitted request.
 pub struct Job {
     q: Arc<QueueCore>,
@@ -320,7 +344,8 @@ pub struct Job {
     req: Req,
     raw: Raw<RawRequest>,
     st: St,
-    cancel: bool,
+    /// Ends with this error when its read or decode returns (cancelled, or the device was lost meanwhile).
+    cancel: Option<StorageError>,
     data: Vec<u8>,
     frame: Option<Frame>,
     /// Stored bytes were read straight into a memory destination.
@@ -332,15 +357,29 @@ pub struct Job {
 impl Job {
     /// A request submitted on `q` as `seq`.
     pub fn new(q: Arc<QueueCore>, seq: u64, req: Req, raw: Raw<RawRequest>) -> Self {
-        Self { q, seq, req, raw, st: St::New, cancel: false, data: Vec::new(), frame: None, direct: false, stalled: false, t: Instant::now() }
+        Self { q, seq, req, raw, st: St::New, cancel: None, data: Vec::new(), frame: None, direct: false, stalled: false, t: Instant::now() }
+    }
+
+    /// Its sequence number on its queue.
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// The guest request, for the error record.
+    pub fn raw(&self) -> &RawRequest {
+        &self.raw.0
+    }
+
+    /// Its file path, for the error record.
+    pub fn path(&self) -> Option<&[u16]> {
+        match &self.req.src {
+            Src::File { file, .. } => Some(file.path.as_slice()),
+            Src::Memory { .. } => None,
+        }
     }
 
     fn finish(self, res: Result<RetireAt, StorageError>) {
-        let path = match &self.req.src {
-            Src::File { file, .. } => Some(file.path.as_slice()),
-            Src::Memory { .. } => None,
-        };
-        self.q.finish(self.seq, res, &self.raw.0, path);
+        self.q.finish(self.seq, res, &self.raw.0, self.path());
     }
 }
 
@@ -468,6 +507,10 @@ pub fn start(sink: Arc<dyn StreamSink>, mount: Arc<dyn Mount>) -> Result<(Arc<Sh
 impl Engine {
     fn run(mut self) {
         loop {
+            // Loss first: nothing posted this turn may start on a lost device.
+            if !self.lost && self.sh.sink.lost() {
+                self.lose();
+            }
             let ib = std::mem::take(&mut *self.sh.inbox());
             let first = self.next;
             for j in ib.jobs {
@@ -530,8 +573,32 @@ impl Engine {
             }
         }
         j.t = Instant::now();
-        self.jobs.insert(self.next, j);
+        let id = self.next;
+        // Every posted job takes an id, so the cancel cut (`first + posted`) stays exact.
         self.next += 1;
+        if self.lost {
+            j.finish(Err(StorageError::DeviceLost));
+            return;
+        }
+        self.jobs.insert(id, j);
+    }
+
+    /// Latches device loss (spec 21 S8): every live request fails `DeviceLost`, whatever its state. A read or decode
+    /// in flight still owns its buffer, so it ends when its completion or worker returns.
+    fn lose(&mut self) {
+        self.lost = true;
+        let ids: Vec<u64> = self.jobs.keys().copied().collect();
+        for id in ids {
+            let Some(j) = self.jobs.get_mut(&id) else { continue };
+            match j.st {
+                St::Reading => {
+                    j.cancel = Some(StorageError::DeviceLost);
+                    self.io.cancel(id);
+                }
+                St::Decoding => j.cancel = Some(StorageError::DeviceLost),
+                _ => self.end(id, Err(StorageError::DeviceLost)),
+            }
+        }
     }
 
     /// A held request became releasable after this turn's [`Engine::start`] (its count ran out, or nothing else is
@@ -562,10 +629,12 @@ impl Engine {
             match j.st {
                 St::New | St::Held(_) | St::Ready => self.end(id, Err(StorageError::Cancelled)),
                 St::Reading => {
-                    j.cancel = true;
+                    j.cancel.get_or_insert(StorageError::Cancelled);
                     self.io.cancel(id);
                 }
-                St::Decoding => j.cancel = true,
+                St::Decoding => {
+                    j.cancel.get_or_insert(StorageError::Cancelled);
+                }
                 St::Recorded(..) | St::Gpu(..) => {}
             }
         }
@@ -601,8 +670,8 @@ impl Engine {
 
     fn decoded(&mut self, id: u64, r: Result<Decoded, StorageError>) {
         let Some(j) = self.jobs.get_mut(&id) else { return };
-        if j.cancel {
-            return self.end(id, Err(StorageError::Cancelled));
+        if let Some(e) = j.cancel {
+            return self.end(id, Err(e));
         }
         match r {
             Ok(d) => {
@@ -621,8 +690,8 @@ impl Engine {
         self.reads -= 1;
         self.read_bytes -= u64::from(len);
         sample(&mut self.sh.stats().io, j.t);
-        if j.cancel {
-            return self.end(d.key, Err(StorageError::Cancelled));
+        if let Some(e) = j.cancel {
+            return self.end(d.key, Err(e));
         }
         match d.result {
             Ok(n) if n == len => {
@@ -802,12 +871,7 @@ impl Engine {
         }
         let done = self.sh.sink.completed();
         if self.sh.sink.lost() {
-            self.lost = true;
-            let ids: Vec<u64> = self.jobs.iter().filter(|(_, j)| matches!(j.st, St::Gpu(..))).map(|(&id, _)| id).collect();
-            for id in ids {
-                self.end(id, Err(StorageError::DeviceLost));
-            }
-            return;
+            return self.lose();
         }
         let ids: Vec<(u64, RetireAt, Words)> =
             self.jobs.iter().filter_map(|(&id, j)| if let St::Gpu(at, st) = j.st { at.is_retired(&done).then_some((id, at, st)) } else { None }).collect();
