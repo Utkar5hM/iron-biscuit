@@ -141,7 +141,6 @@ impl Place {
         let buf = match unsafe { HostBuffer::import(&rt.dev, va as *mut u8, bytes) } {
             Ok(b) => b,
             Err(_) => {
-                let _ = x.unmap(va);
                 let _ = x.release_placement(va);
                 return Err(E_OUTOFMEMORY);
             }
@@ -182,7 +181,6 @@ impl Drop for Place {
         // in its place); a range the guest already unmapped queued its unbinds then. Nothing is charged to the heap
         // itself: the pool pages count as free again when the owner has them back (spec 19 X8). `H`: unmaps the view
         // and frees its private pages.
-        let _ = x.unmap(self.va);
         let _ = x.release_placement(self.va);
     }
 }

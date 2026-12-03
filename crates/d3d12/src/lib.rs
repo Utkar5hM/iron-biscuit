@@ -37,6 +37,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 pub const DLL: &str = "biscuit_d3d12.dll";
 
 static RT: RwLock<Option<Arc<Runtime>>> = RwLock::new(None);
+static LIFECYCLE: Mutex<()> = Mutex::new(());
 
 /// Why [`install`] failed. Nothing stays installed.
 #[derive(Debug)]
@@ -90,6 +91,7 @@ fn target_caps(dev: &Device) -> TargetCaps {
 
 /// Installs the runtime over `dev` and the guest window of `xmem`.
 pub fn install(dev: Device, xmem: Arc<Xmem>, cfg: Config) -> Result<(), InstallError> {
+    let _lifecycle = LIFECYCLE.lock().unwrap_or_else(PoisonError::into_inner);
     let mut slot = RT.write().unwrap_or_else(PoisonError::into_inner);
     if slot.is_some() {
         return Err(InstallError::Installed);
@@ -177,6 +179,7 @@ pub fn install(dev: Device, xmem: Arc<Xmem>, cfg: Config) -> Result<(), InstallE
 /// carries the final counters, the cache counters and [`Teardown`]: every host object is destroyed, or, when the guest
 /// still holds objects, nothing is (their host objects stay for process exit) and the leaks are counted per class.
 pub fn uninstall() -> Option<Report> {
+    let _lifecycle = LIFECYCLE.lock().unwrap_or_else(PoisonError::into_inner);
     let rt = RT.write().unwrap_or_else(PoisonError::into_inner).take()?;
     rt.watch.stop();
     let mut teardown = Teardown::default();

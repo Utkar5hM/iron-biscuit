@@ -609,19 +609,22 @@ impl Xmem {
 
     /// Releases a guest-owned placeholder that starts at `at`.
     pub fn release(&self, at: u64) -> Result<(), XmemError> {
-        self.release_region(at, false)
-    }
-
-    /// Releases the placeholder for a frontend heap after unmapping its view.
-    pub fn release_placement(&self, at: u64) -> Result<(), XmemError> {
-        self.release_region(at, true)
-    }
-
-    fn release_region(&self, at: u64, placement: bool) -> Result<(), XmemError> {
         let mut inner = self.lock();
         inner.in_window(at, PAGE_SIZE)?;
-        if inner.regions.get(&at).is_none_or(|r| r.kind != Kind::Placeholder || r.placement != placement) {
+        if inner.regions.get(&at).is_none_or(|r| r.kind != Kind::Placeholder || r.placement) {
             return Err(XmemError::NotPlaceholder);
+        }
+        inner.regions.remove(&at);
+        Ok(())
+    }
+
+    /// Unmaps and releases a frontend heap's reservation in one engine transaction.
+    pub fn release_placement(&self, at: u64) -> Result<(), XmemError> {
+        let mut inner = self.lock();
+        inner.in_window(at, PAGE_SIZE)?;
+        let region = inner.regions.get(&at).filter(|r| r.placement).ok_or(XmemError::NotPlaceholder)?;
+        if region.kind != Kind::Placeholder {
+            self.unmap_locked(&mut inner, at, true)?;
         }
         inner.regions.remove(&at);
         Ok(())
@@ -770,7 +773,10 @@ impl Xmem {
 
     fn unmap_view(&self, at: u64, allow_host: bool) -> Result<(), XmemError> {
         let mut inner = self.lock();
-        let inner = &mut *inner;
+        self.unmap_locked(&mut inner, at, allow_host)
+    }
+
+    fn unmap_locked(&self, inner: &mut Inner, at: u64, allow_host: bool) -> Result<(), XmemError> {
         inner.in_window(at, PAGE_SIZE)?;
         let region = inner.regions.get_mut(&at).ok_or(XmemError::NotView)?;
         if let Kind::Host { phys: id } = region.kind {
@@ -974,6 +980,7 @@ mod tests {
         assert_eq!(x.split(placement, P), Err(XmemError::NotPlaceholder));
         assert_eq!(x.reserve(P, 0)?, placement + 2 * P);
         assert_eq!(x.coalesce(placement, 3 * P), Err(XmemError::NotPlaceholder));
+        x.map_device(placement, 2 * P)?;
         x.release_placement(placement)?;
         assert_eq!(x.reserve(2 * P, 0)?, placement);
         Ok(())
