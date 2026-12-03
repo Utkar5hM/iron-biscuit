@@ -188,7 +188,11 @@ unsafe impl Send for Owner {}
 fn host_memory_type(dev: &Device) -> Option<u32> {
     let hvc = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
     let none = vk::MemoryPropertyFlags::empty();
-    biscuit_gpu::caps::pick(&dev.memory, u32::MAX, &[(hvc | vk::MemoryPropertyFlags::HOST_CACHED, none), (hvc, none)])
+    biscuit_gpu::caps::pick(&dev.memory, u32::MAX, &[
+        (hvc | vk::MemoryPropertyFlags::DEVICE_LOCAL, none),
+        (hvc | vk::MemoryPropertyFlags::HOST_CACHED, none),
+        (hvc, none),
+    ])
 }
 
 impl Owner {
