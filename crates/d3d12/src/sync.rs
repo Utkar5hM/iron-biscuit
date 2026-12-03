@@ -6,7 +6,9 @@
 //! GPU wait on those points, which makes the producer's writes visible to the consumer queue [A] Vulkan 1.4 (semaphore
 //! signal and wait memory dependencies). The wait is already satisfied, so it never stalls. `SetEventOnCompletion` registers with one watcher thread per device, which sets the
 //! guest's event (a Win32 event handle from the kernel shims) once the value completed; a null event blocks the caller
-//! until then, as on PC [A].
+//! until then, as on PC [A]. The watcher sleeps in one wait-any `vkWaitSemaphores` [A] on the pending points plus a
+//! timeline semaphore of its own that registration, loss and stop signal from the host (`vkSignalSemaphore`), so an
+//! event is set as soon as its point completes rather than at the next OS timer tick (spec 24 B4).
 //!
 //! Device loss (spec 21 T1) is one latch per runtime, [`Watch::lose`], set by whoever sees `VK_ERROR_DEVICE_LOST`
 //! first: every fence then reports `u64::MAX` at its next poll, whether or not it has a point pending, and the watcher
@@ -25,9 +27,10 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use windows_sys::Win32::System::Threading::SetEvent;
 
-/// Watcher poll period while events are pending.
+/// Watcher poll period while a registered value has no signal bound yet (nothing to wait on), and without its own
+/// semaphore.
 const POLL: Duration = Duration::from_millis(1);
-/// Longest single semaphore wait of a blocking `SetEventOnCompletion`.
+/// Longest single semaphore wait of a blocking `SetEventOnCompletion`, and of the watcher.
 const BLOCK_NS: u64 = 100_000_000;
 
 #[derive(Default)]
@@ -301,6 +304,8 @@ unsafe extern "system" fn set_event(this: *mut c_void, v: u64, event: *mut c_voi
 
 type Waiters = (bool, Vec<(Arc<FenceCore>, u64, usize)>);
 type Wake = dyn Fn() + Send + Sync;
+/// The watcher's own timeline semaphore and the last value the host signalled on it.
+type Bell = Option<(ash::Device, vk::Semaphore, u64)>;
 
 /// The per-device event watcher, and the device-loss latch every fence reads (spec 21 T1).
 #[derive(Default)]
@@ -310,12 +315,20 @@ pub struct Watch {
     storage: Mutex<Vec<Weak<Wake>>>,
     list: Mutex<Waiters>,
     cv: Condvar,
+    /// Taken after `list` when both are held, never before it.
+    bell: Mutex<Bell>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Watch {
-    /// Starts the watcher thread over `device` (a clone of the runtime's device handle).
+    /// Starts the watcher thread over `device` (a clone of the runtime's device handle). Without its own semaphore
+    /// (creation failed) the watcher polls every [`POLL`] while events are pending.
     pub fn start(self: &Arc<Self>, device: ash::Device) {
+        let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+        // SAFETY: a valid create info on a live device; destroyed by `stop` after the watcher joined.
+        if let Ok(sem) = unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) } {
+            *lock(&self.bell) = Some((device.clone(), sem, 0));
+        }
         let w = self.clone();
         let h = std::thread::Builder::new().name("biscuit-d3d12-fences".into()).spawn(move || w.run(&device));
         *lock(&self.thread) = h.ok();
@@ -351,6 +364,7 @@ impl Watch {
     pub fn lose(&self) {
         if !self.lost.swap(true, Ordering::AcqRel) {
             self.cv.notify_all();
+            self.ring();
             let storage = std::mem::take(&mut *lock(&self.storage));
             for wake in storage.into_iter().filter_map(|w| w.upgrade()) {
                 wake();
@@ -361,36 +375,87 @@ impl Watch {
     fn add(&self, core: Arc<FenceCore>, v: u64, event: usize) {
         lock(&self.list).1.push((core, v, event));
         self.cv.notify_one();
+        self.ring();
+    }
+
+    /// Wakes the watcher from its semaphore wait: one host signal of the next value. Values rise under the lock, as
+    /// `vkSignalSemaphore` requires [A]; the watcher waits for one above the value it read with the list locked, so a
+    /// registration or a stop made after that read always ends the wait.
+    fn ring(&self) {
+        if let Some((d, sem, value)) = lock(&self.bell).as_mut() {
+            *value += 1;
+            // SAFETY: a live timeline semaphore of this device with no pending GPU signal; the value rises. On a lost
+            // device this may fail: the watcher's wait then returns in finite time anyway [A] (Lost Device).
+            let _ = unsafe { d.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(*sem).value(*value)) };
+        }
     }
 
     fn run(&self, d: &ash::Device) {
+        // The watcher's semaphore first, then one entry per pending timeline (its lowest pending value).
+        let mut sems = [vk::Semaphore::null(); MAX_QUEUES + 1];
+        let mut values = [0u64; MAX_QUEUES + 1];
         let mut g = lock(&self.list);
         loop {
             if g.0 {
                 break;
             }
-            g.1.retain(|(core, v, event)| {
-                let hit = core.completed(self, d) >= *v;
-                if hit {
+            let bell = lock(&self.bell).as_ref().map(|b| (b.1, b.2));
+            let (mut n, mut unsignalled) = (0, false);
+            if let Some((sem, value)) = bell {
+                (sems[0], values[0], n) = (sem, value + 1, 1);
+            }
+            g.1.retain(|(core, v, event)| match core.point_for(self, d, *v) {
+                Reach::Done(_) => {
                     // SAFETY: a guest event handle registered by `SetEventOnCompletion`.
                     unsafe { SetEvent(*event as *mut c_void) };
+                    false
                 }
-                !hit
+                Reach::At(_, p, sem) => {
+                    use ash::vk::Handle;
+                    let sem = vk::Semaphore::from_raw(sem);
+                    match sems[1..n].iter().position(|&s| s == sem) {
+                        Some(i) => values[1 + i] = values[1 + i].min(p.value),
+                        None if n < sems.len() => (sems[n], values[n], n) = (sem, p.value, n + 1),
+                        None => unsignalled = true,
+                    }
+                    true
+                }
+                Reach::Unsignalled => {
+                    unsignalled = true;
+                    true
+                }
             });
-            g = if g.1.is_empty() {
-                self.cv.wait(g).unwrap_or_else(std::sync::PoisonError::into_inner)
-            } else {
-                self.cv.wait_timeout(g, POLL).map_or_else(|e| e.into_inner().0, |r| r.0)
-            };
+            if bell.is_none() {
+                g = if g.1.is_empty() {
+                    self.cv.wait(g).unwrap_or_else(std::sync::PoisonError::into_inner)
+                } else {
+                    self.cv.wait_timeout(g, POLL).map_or_else(|e| e.into_inner().0, |r| r.0)
+                };
+                continue;
+            }
+            drop(g);
+            // A value with nothing bound yet completes only after a later `Signal`, which wakes nobody: re-polled.
+            let timeout = if unsignalled { POLL.as_nanos() as u64 } else { BLOCK_NS };
+            let info = vk::SemaphoreWaitInfo::default().flags(vk::SemaphoreWaitFlags::ANY).semaphores(&sems[..n]).values(&values[..n]);
+            // SAFETY: live timeline semaphores (the guest queues' are destroyed only after the watcher stopped).
+            if unsafe { d.wait_semaphores(&info, timeout) } == Err(vk::Result::ERROR_DEVICE_LOST) {
+                self.lose();
+            }
+            g = lock(&self.list);
         }
     }
 
-    /// Stops and joins the watcher (uninstall, before the device goes).
+    /// Stops and joins the watcher (uninstall, before the device goes), then destroys its semaphore.
     pub fn stop(&self) {
         lock(&self.list).0 = true;
         self.cv.notify_one();
+        self.ring();
         if let Some(h) = lock(&self.thread).take() {
             let _ = h.join();
+        }
+        if let Some((d, sem, _)) = lock(&self.bell).take() {
+            // SAFETY: the watcher joined and nothing else waits on it; signals are host operations, all returned.
+            unsafe { d.destroy_semaphore(sem, None) };
         }
     }
 }

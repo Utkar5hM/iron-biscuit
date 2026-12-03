@@ -18,7 +18,9 @@
 //!
 //! Slice 7 (spec 19 F1): a list is preallocated once ([`RecordList::with_caps`]); [`RecordList::record`],
 //! [`RecordList::barrier`] and [`RecordList::desc`] never allocate, lock or touch shared mutable state, and a full
-//! list returns [`DrawError::Full`] with nothing recorded. A command with an aliased run is a *cut*
+//! list returns [`DrawError::Full`] with nothing recorded. Between stretches of commands the recorder may call
+//! [`RecordList::grow`] (spec 24 B1): capacity grows in fixed chunks up to [`RecordCaps::MAX`] and is kept by
+//! [`RecordList::clear`], so a list that recorded as much before grows no more. A command with an aliased run is a *cut*
 //! ([`RecordList::is_cut`]): the recorder starts a new host segment before it, so an execute-time barrier has a
 //! place to go (spec 19 D3).
 
@@ -131,8 +133,11 @@ pub struct RecordCaps {
 }
 
 impl RecordCaps {
-    /// The capacities of [`RecordList::new`].
+    /// The capacities of [`RecordList::new`], and the chunk [`RecordList::grow`] adds per step.
     pub const DEFAULT: Self = Self { items: 16384, runs: 65536, descs: 16384, cuts: 4096 };
+    /// The most [`RecordList::grow`] reaches (the documented cap): 32,768 commands and barriers, 8 guest ranges and 4
+    /// descriptor handles per entry on average (a list past it is refused whole). About 5 MiB of buffers at the cap.
+    pub const MAX: Self = Self { items: 32768, runs: 262_144, descs: 131_072, cuts: 4096 };
 }
 
 /// A descriptor handle a command read, resolved at record time (spec 19 D2).
@@ -180,6 +185,25 @@ impl RecordList {
 
     /// The capacities.
     pub fn caps(&self) -> RecordCaps {
+        self.caps
+    }
+
+    /// Makes room for at least `headroom` more of each kind, in [`RecordCaps::DEFAULT`] chunks, never past
+    /// [`RecordCaps::MAX`]: the only call that allocates, made outside the per-command path. Returns the new
+    /// capacities (a kind already at its cap stays there and refuses with [`DrawError::Full`] once full).
+    pub fn grow(&mut self, headroom: RecordCaps) -> RecordCaps {
+        fn to(v: &mut Vec<impl Sized>, cap: &mut u32, need: u32, chunk: u32, max: u32) {
+            let want = v.len() as u32 + need;
+            if want > *cap && *cap < max {
+                *cap = (want.div_ceil(chunk) * chunk).min(max);
+                v.reserve_exact(*cap as usize - v.len());
+            }
+        }
+        let (c, d, m) = (&mut self.caps, RecordCaps::DEFAULT, RecordCaps::MAX);
+        to(&mut self.items, &mut c.items, headroom.items, d.items, m.items);
+        to(&mut self.runs, &mut c.runs, headroom.runs, d.runs, m.runs);
+        to(&mut self.descs, &mut c.descs, headroom.descs, d.descs, m.descs);
+        to(&mut self.cuts, &mut c.cuts, headroom.cuts, d.cuts, m.cuts);
         self.caps
     }
 

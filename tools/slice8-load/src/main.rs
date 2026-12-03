@@ -18,6 +18,8 @@ mod cli;
 mod entropy;
 mod host;
 mod parent;
+#[path = "../../slice7-load/src/profile.rs"]
+mod profile;
 mod verify;
 
 use biscuit_d3d12::InstallError;
@@ -283,6 +285,7 @@ fn run_device(args: &Args, c: &Candidate, work: &Path) -> Res<Outcome> {
     host::begin();
     let textures: Vec<Tex> = assets.textures.iter().map(|t| t.tex).collect();
     let table = host::table(&assets, &textures, args.draws);
+    let sampler = args.profile.then(profile::start);
     // SAFETY: the entry of a loaded `guest3` image has exactly the `Guest3Entry` signature; the table and the texture
     // list outlive the call.
     let code = unsafe {
@@ -294,6 +297,9 @@ fn run_device(args: &Args, c: &Candidate, work: &Path) -> Res<Outcome> {
         // (the runtime, the storage plane, the host log) is uninstalled or freed. The process ends here instead.
         println!("guest3: a guest thread did not join; exiting without unloading the image");
         std::process::exit(i32::from(Outcome::Fail.code()));
+    }
+    if let Some(s) = sampler {
+        s.stop();
     }
     let mut log = host::finish();
     // The guest's last scenario uninstalls storage; a run that stopped earlier is uninstalled here.
@@ -342,6 +348,10 @@ fn run_device(args: &Args, c: &Candidate, work: &Path) -> Res<Outcome> {
         process.traps(),
         process.probes()
     );
+    let sample: Vec<String> = log.stream_sample.iter().map(|&(n, t)| format!("scenario {n} {:.2} ms", t as f64 * 1.0e3 / log.qpf.max(1) as f64)).collect();
+    let worst = log.stream_sample.iter().map(|s| s.1).max().unwrap_or(0) as f64 * 1.0e3 / log.qpf.max(1) as f64;
+    println!("telemetry (report only): stream to sample, first enqueue to the sampled readback, per texture scenario: {}; p99 (the worst of {}) {worst:.2} ms", sample.join(", "), sample.len());
+    profile::report(30);
     // Spec 21 R1a: `--gate-r1` runs only (layers off, no plant; enforced by the command line).
     if let Some(why) = record_gate(&log, args.gate_r1) {
         println!("problem: {why}");

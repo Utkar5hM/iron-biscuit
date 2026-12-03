@@ -62,6 +62,21 @@ pub const DRAWS_PER_LIST: u32 = 3;
 /// past the first [`DRAWS_PER_LIST`] repeats one of them with both root CBVs changed since the previous draw; the
 /// depth test (`LESS`) rejects every repeated fragment, so the frame does not change.
 pub const FLAG_DRAWS_SHIFT: u32 = 8;
+/// Most draws per list (`slice7-load --draws`; spec 24 H0).
+pub const MAX_DRAWS: u32 = 16384;
+/// `Host2::flags`: after the frames, time [`FENCE_ROUNDS`] COPY submissions per fence wait path ([`N_FENCE`]).
+pub const FLAG_FENCES: u32 = 2;
+/// Submissions timed per fence wait path.
+pub const FENCE_ROUNDS: u32 = 500;
+/// One timed submission (spec 24 H0 item 4): `a` = QPC ticks from `ExecuteCommandLists` to the waiter's return, `b` =
+/// the path ([`FENCE_SPIN`], [`FENCE_BLOCK`], [`FENCE_EVENT`]).
+pub const N_FENCE: u32 = 16;
+/// `N_FENCE` path: `GetCompletedValue` polled in a loop (the completion as soon as the CPU can see it).
+pub const FENCE_SPIN: u64 = 0;
+/// `N_FENCE` path: `SetEventOnCompletion` with a null event (the blocking path).
+pub const FENCE_BLOCK: u64 = 1;
+/// `N_FENCE` path: `SetEventOnCompletion` with an event, then `WaitForSingleObject` (the event path).
+pub const FENCE_EVENT: u64 = 2;
 /// All draws of a frame.
 pub const DRAWS: u32 = THREADS * DRAWS_PER_LIST;
 /// Descriptors of the guest's shader-visible heap.

@@ -40,6 +40,13 @@ pub const MAX_EXT: usize = 512;
 pub const MAX_LIST_HEAPS: usize = 16;
 /// Most guest ranges one command reads or writes through its pipeline (descriptors, root CBVs, vertex slots).
 const MAX_USES: usize = 96;
+/// The most one replay adds to a recording (spec 24 B1): a stretch is under [`CALL_WORDS`] words of calls, a command
+/// that records takes at least three of them (a barrier one), and records at most `MAX_USES + 1` ranges (the index
+/// buffer) and `MAX_USES` descriptor handles. Each replay first grows the recording to hold this much more.
+const STRETCH: RecordCaps = {
+    let commands = CALL_WORDS as u32 / 3 + 1;
+    RecordCaps { items: CALL_WORDS as u32, runs: commands * (MAX_USES as u32 + 1), descs: commands * MAX_USES as u32, cuts: 0 }
+};
 
 // Dirty bits of `Rec::dirty` (spec 21 R3): state a setter stored and the next draw has not flushed. Root arguments
 // carry their own bits per bind point (`Bind::dirty`).
@@ -91,6 +98,9 @@ struct Bind {
     n_packed: usize,
     /// Heap backend: per descriptor entry, the handle and list heap the owner checks at execute.
     descs: [Option<(GuestDesc, u8)>; MAX_USES],
+    /// Entries of `descs` that changed since the last command recorded them (spec 24 B1: the owner's check reads
+    /// a list's handles as a set, so a handle is recorded once per change, not once per command).
+    fresh: u128,
     /// Push backend: per descriptor entry, its pushed descriptor; `writes_dirty` until pushed.
     writes: [PushWrite; MAX_PUSH_WRITES],
     nw: usize,
@@ -118,6 +128,7 @@ impl Bind {
             packed: [Use::read(0, 0); MAX_USES + 1],
             n_packed: 0,
             descs: [None; MAX_USES],
+            fresh: 0,
             writes: [w; MAX_PUSH_WRITES],
             nw: 0,
             writes_dirty: false,
@@ -129,6 +140,9 @@ impl Bind {
         self.root = root;
         self.set = 0;
         self.dirty = u64::MAX;
+        // A new recording starts with no handle recorded (`begin` rebinds both bind points).
+        self.descs = [None; MAX_USES];
+        self.fresh = 0;
         self.pso = std::ptr::null();
         self.touch();
     }
@@ -528,14 +542,16 @@ fn resolve(l: &List, rec: &mut Rec, compute: bool) -> Result<(), Hresult> {
         bind.uses[k] = range.unwrap_or(bind.uses[k]);
         bind.has = bind.has & !(1 << k) | u128::from(range.is_some()) << k;
         if heap_backend {
-            bind.descs[k] = None;
+            let mut handle = None;
             if let (Some(slots), Some(at)) = (slots, u.push_offset) {
                 let (gd, slot) = snap.also.ok_or(E_INVALIDARG)?;
                 let host_index = (slots.slot_offset_of(slot) / heap.stride.max(1)) as u32;
                 let hi = heap_slot(heaps, n_heaps, heap).ok_or(E_OUTOFMEMORY)?;
-                bind.descs[k] = Some((gd, hi));
+                handle = Some((gd, hi));
                 bind.store(at as usize, &host_index.to_le_bytes())?;
             }
+            bind.fresh = bind.fresh & !(1 << k) | u128::from(handle.is_some() && handle != bind.descs[k]) << k;
+            bind.descs[k] = handle;
         } else if let Some((ty, info)) = write {
             *bind.writes.get_mut(k).ok_or(E_INVALIDARG)? = PushWrite { binding: u.binding, ty, info };
             bind.writes_dirty = true;
@@ -593,7 +609,12 @@ fn record(l: &List, rec: &mut Rec, compute: bool, ib: Option<Use>) -> Result<(),
     if matches!(l.rt.desc, Descriptors::Heap(_)) {
         // SAFETY: `flush_pso` checked the pipeline.
         let nd = unsafe { (*bind.pso).body.used.get() }.map_or(0, |u| u.descs.len().min(MAX_USES));
-        for &(gd, hi) in bind.descs[..nd].iter().flatten() {
+        let mut fresh = bind.fresh & ((1u128 << nd) - 1);
+        while fresh != 0 {
+            let k = fresh.trailing_zeros() as usize;
+            fresh &= fresh - 1;
+            let Some((gd, hi)) = bind.descs[k] else { continue };
+            // `desc_heap` holds as many entries as the recording's descriptor capacity (`grow`): no allocation.
             if rl.desc(gd).is_err() {
                 rl.drop_pending_descs();
                 desc_heap.truncate(rl.descs().len());
@@ -601,6 +622,7 @@ fn record(l: &List, rec: &mut Rec, compute: bool, ib: Option<Use>) -> Result<(),
             }
             desc_heap.push(hi);
         }
+        bind.fresh = 0;
     }
     let mut n = bind.n_packed;
     if let Some(u) = ib {
@@ -962,8 +984,14 @@ fn call(l: &List, rec: &mut Rec, code: u32, arg: u32, p: &[u64]) -> Result<(), H
     Ok(())
 }
 
-/// Replays the recorded calls `w` into `rec`, up to the first refusal.
+/// Replays the recorded calls `w` into `rec`, up to the first refusal. The recording first grows to hold what the
+/// stretch can add ([`STRETCH`]): a no-op unless a recording of this list ran this long before, so the steady state
+/// allocates nothing; past [`RecordCaps::MAX`] the list is refused whole (`E_OUTOFMEMORY`, counted at execution).
 pub(super) fn replay(l: &List, rec: &mut Rec, w: &[u64]) {
+    let caps = rec.rl.grow(STRETCH);
+    if rec.desc_heap.capacity() < caps.descs as usize {
+        rec.desc_heap.reserve_exact(caps.descs as usize - rec.desc_heap.len());
+    }
     let mut at = 0;
     while rec.error == S_OK && at < w.len() {
         let Some((code, arg, p, next)) = ops::op(w, at) else { return rec.fail(E_FAIL) };

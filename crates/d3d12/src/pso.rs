@@ -613,7 +613,13 @@ pub unsafe fn create_graphics(rt: &Arc<Runtime>, d: &GraphicsPsoDesc) -> Result<
     let used = Arc::new(OnceLock::new());
     let (l1, r2, u2, backend, st) = (rt.l1.clone(), root.clone(), used.clone(), rt.cfg.backend, strides(rt));
     let job = Box::new(move || {
-        let (vo, po) = (lift(&l1, &vs, &vcfg)?, lift(&l1, &ps, &pcfg)?);
+        // The two stages lift independently: the pixel stage on a scoped thread while this worker lifts the vertex
+        // stage, so a blocking create waits for the longer lift, not their sum (measured [M]: 0.8 + 1.1 ms cold).
+        let (vo, po) = std::thread::scope(|t| {
+            let po = t.spawn(|| lift(&l1, &ps, &pcfg));
+            (lift(&l1, &vs, &vcfg), po.join())
+        });
+        let (vo, po) = (vo?, po.map_err(|_| biscuit_gpu::Error::Invalid("lift panicked"))??);
         let mut u = Used::default();
         let (vs, vs_bindings) = map_stage(&vo, &r2, &cbv, backend, st, &mut u)?;
         let (fs, fs_bindings) = map_stage(&po, &r2, &cbv, backend, st, &mut u)?;

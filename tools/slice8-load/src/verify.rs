@@ -272,6 +272,16 @@ pub fn scenarios(log: &Log, a: &Assets, plant: Option<Plant>) -> (Vec<String>, u
     wrong += tiled(log, a, 6, "6 tiled 3D upload", "R8G8 64KB_R_X 96x80x24, R8 64KB_Z_X 200x144x16, RGBA8 64KB_R_X 64x64x9 (entropy); first, middle and last depth slice of every mip, each with its own pattern", &mut all, plant);
     shutdown(log, a, SCENE_CLOSE, "7 shutdown in flight (queue Close)", &mut all);
     shutdown(log, a, SCENE_UNINSTALL, "8 shutdown in flight (runtime uninstall)", &mut all);
+    // Spec 22 §7 evidence gap (spec 24 H0 item 5): a full staging ring is forced by scenario 3 (shrunken ring) and by
+    // the two shutdown fixtures, which keep bulk requests queued behind a delayed one; never by the streaming scenarios.
+    let forced = [3, u64::from(SCENE_CLOSE), u64::from(SCENE_UNINSTALL)];
+    let per: Vec<(u64, u64)> = log.phases.iter().zip(log.phases.iter().skip(1)).map(|((&n, a), (_, b))| (n, b.ring_full - a.ring_full)).collect();
+    let outside: u64 = per.iter().filter(|(n, _)| !forced.contains(n)).map(|p| p.1).sum();
+    let listed: Vec<String> = per.iter().map(|(n, k)| format!("{n}: {k}")).collect();
+    println!("storage: ring_full per scenario {} (3, 7 and 8 forced); {outside} outside the forced scenarios", listed.join(", "));
+    if outside > 0 || per.len() < 8 {
+        all.push(format!("ring_full {outside} outside the forced scenarios ({} scenario boundaries recorded)", per.len()));
+    }
     let hung = log.fences.iter().filter(|(_, ok)| !ok).count();
     if hung > 0 || log.fences.is_empty() {
         all.push(format!("{hung} of {} fence waits timed out", log.fences.len()));
