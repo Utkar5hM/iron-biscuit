@@ -208,6 +208,7 @@ dependencies = [
  "biscuit-mem",
  "biscuit-os",
  "biscuit-stream",
+ "miniz_oxide",
  "windows-sys",
 ]
 
