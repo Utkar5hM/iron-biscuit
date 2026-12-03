@@ -363,6 +363,7 @@ impl Owner {
         sub.set_timeline(BIND_Q, self.bind_tl.semaphore());
         self.binder.set_timeline(id, sem);
         rt.timelines[id.index()].store(sem.as_raw(), Ordering::Release);
+        self.swapchain.iter_mut().for_each(|sc| sc.set_timeline(id, sem));
         let waits = self.acquire_waits(family, sub.queue());
         let i = self.queues.len();
         self.queues.push(GuestQ {
