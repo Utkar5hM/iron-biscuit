@@ -1,0 +1,26 @@
+[package]
+name = "biscuit-slice8-load"
+description = "Slice 8 gate harness (Stage 8C): the source-built storage guest on a live device, its streamed bytes and sampled textures compared with the plaintext generated first, planted faults and counters. Not part of the runtime."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "slice8-load"
+path = "src/main.rs"
+
+[dependencies]
+biscuit-d3d12 = { path = "../../crates/d3d12", features = ["fault-injection"] }
+biscuit-gpu = { path = "../../crates/gpu" }
+biscuit-guests = { path = "../guests" }
+biscuit-os = { path = "../../crates/os" }
+biscuit-storage = { path = "../../crates/storage", features = ["fault-injection"] }
+biscuit-stream = { path = "../../crates/stream" }
+biscuit-svc = { path = "../../crates/svc" }
+# Tool-only: the reference deflate compressor and inflate (spec 21 §1).
+miniz_oxide = "0.8"
+
+[lints]
+workspace = true

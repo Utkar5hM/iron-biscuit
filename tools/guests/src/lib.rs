@@ -10,6 +10,10 @@
 #![no_std]
 
 pub mod slice7;
+pub mod slice8;
+
+/// Path of the built `guest3.exe` (Slice 8, spec 21 §8).
+pub const GUEST3_EXE: &str = env!("BISCUIT_GUEST3_EXE");
 
 /// Path of the built `guest2.exe` (Slice 7, spec 19 §7).
 pub const GUEST2_EXE: &str = env!("BISCUIT_GUEST2_EXE");

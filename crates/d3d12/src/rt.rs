@@ -81,6 +81,10 @@ pub struct Stats {
     pub unsignalled_waits: AtomicU64,
     /// Unrecoverable Vulkan failures; after the first the runtime refuses all GPU work.
     pub fatal: AtomicU64,
+    /// Storage lane batches submitted (spec 21 L4).
+    pub storage_submits: AtomicU64,
+    /// Queue family ownership transfers storage lane batches needed.
+    pub storage_transfers: AtomicU64,
 }
 
 /// Snapshot of [`Stats`].
@@ -122,6 +126,10 @@ pub struct Report {
     pub unsignalled_waits: u64,
     /// See [`Stats::fatal`].
     pub fatal: u64,
+    /// See [`Stats::storage_submits`].
+    pub storage_submits: u64,
+    /// See [`Stats::storage_transfers`].
+    pub storage_transfers: u64,
     /// Lift (L1) results served from memory, from disk, and lifted cold (misses), since install.
     pub l1_memory: u64,
     /// See [`Report::l1_memory`].
@@ -200,6 +208,8 @@ impl Stats {
             readback_lists: l(&self.readback_lists),
             unsignalled_waits: l(&self.unsignalled_waits),
             fatal: l(&self.fatal),
+            storage_submits: l(&self.storage_submits),
+            storage_transfers: l(&self.storage_transfers),
             ..Report::default()
         }
     }
@@ -435,7 +445,9 @@ pub fn format(dxgi: u32) -> Option<vk::Format> {
         40 => vk::Format::D32_SFLOAT,
         41 => vk::Format::R32_SFLOAT,
         42 => vk::Format::R32_UINT,
+        49 => vk::Format::R8G8_UNORM,
         57 => vk::Format::R16_UINT,
+        61 => vk::Format::R8_UNORM,
         87 => vk::Format::B8G8R8A8_UNORM,
         _ => return None,
     })
@@ -448,7 +460,8 @@ pub fn texel_bytes(dxgi: u32) -> Option<u32> {
         6 => 12,
         10 | 16 => 8,
         28 | 30 | 40 | 41 | 42 | 87 => 4,
-        57 => 2,
+        49 | 57 => 2,
+        61 => 1,
         _ => return None,
     })
 }

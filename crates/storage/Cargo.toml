@@ -20,7 +20,7 @@ windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem", "Win32
 [features]
 # Planted-fault hooks for the gate harnesses (spec 21 §8; owner amendment: deterministic per-tag request delay); never
 # in production builds.
-fault-injection = []
+fault-injection = ["biscuit-stream/fault-injection"]
 
 [lints]
 workspace = true

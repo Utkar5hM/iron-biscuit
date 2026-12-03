@@ -1,0 +1,331 @@
+//! The frontend side of storage streaming (spec 21 S7, L3, L4): [`Lanes`] implements `biscuit_gpu::StreamSink` over
+//! the installed runtime. The two storage lanes are owner queues of their own (lane T takes the queue id spec 19 D6
+//! reserved for the async stream, lane C one guest id), on the host queues of the guest COPY and COMPUTE picks, so
+//! every submit is serialized by the owner lock like any other.
+//!
+//! A lane submission is the fifth taker of that lock: poll, apply the queued window binds, merge the batch's writes as
+//! one recorded list of the lane, submit the release halves of every ownership transfer on a queue of the source
+//! family, then the storage command buffers after the acquire halves (and the first-use layout of images nothing has
+//! used). Every wait is a timeline wait.
+
+use super::*;
+use biscuit_frame::track::Use as PageUse;
+use biscuit_gpu::{Place as SinkPlace, SinkError, SinkWrite, StreamSink};
+use biscuit_gpu::Lane;
+use crate::com::Com;
+use crate::sync::Fence;
+use std::sync::atomic::AtomicBool;
+
+/// Lane T's queue id (spec 19 D6's async stream id).
+const LANE_T: QueueId = match QueueId::new(6) {
+    Some(q) => q,
+    None => QueueId::MAIN,
+};
+/// Lane C's queue id.
+const LANE_C: QueueId = match QueueId::new(5) {
+    Some(q) => q,
+    None => QueueId::MAIN,
+};
+
+const fn lane_id(lane: Lane) -> QueueId {
+    match lane {
+        Lane::Transfer => LANE_T,
+        Lane::Compute => LANE_C,
+    }
+}
+
+#[cfg(feature = "fault-injection")]
+mod plant {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    static ARMED: AtomicBool = AtomicBool::new(false);
+    static DROPPED: AtomicU64 = AtomicU64::new(0);
+
+    /// `--plant-qfot-drop-release` of the Slice 8 gate: while armed, a storage lane submission records no release half
+    /// (its acquire halves and waits stay). Arming resets the count.
+    pub fn arm_drop_storage_release(on: bool) {
+        if on {
+            DROPPED.store(0, Ordering::Relaxed);
+        }
+        ARMED.store(on, Ordering::Release);
+    }
+
+    /// Release halves dropped since the plant was armed.
+    pub fn dropped_storage_releases() -> u64 {
+        DROPPED.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn drops(n: usize) -> bool {
+        let armed = ARMED.load(Ordering::Acquire);
+        if armed {
+            DROPPED.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        armed
+    }
+}
+#[cfg(feature = "fault-injection")]
+pub use plant::{arm_drop_storage_release, dropped_storage_releases};
+
+impl Owner {
+    fn lane_index(&self, lane: Lane) -> Option<usize> {
+        self.queues.iter().position(|q| q.id == lane_id(lane))
+    }
+
+    /// Creates the two lane queues once.
+    pub(crate) fn ensure_lanes(&mut self, rt: &Runtime) -> Result<(), Hresult> {
+        for lane in [Lane::Transfer, Lane::Compute] {
+            if self.lane_index(lane).is_none() {
+                self.new_queue(rt, lane.guest_queue(), lane_id(lane))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Submits the lane batch `cbs` writing `writes` (spec 21 L4). Nothing reaches the GPU on a refusal before the
+    /// release halves.
+    fn stream_submit(&mut self, rt: &Runtime, lane: Lane, cbs: &[vk::CommandBuffer], writes: &[SinkWrite]) -> Result<Point, SinkError> {
+        let _submit = Section::enter(Section::SUBMIT, &rt.stats);
+        self.poll(rt);
+        if self.broken {
+            return Err(SinkError::DeviceLost);
+        }
+        let qi = self.lane_index(lane).ok_or(SinkError::Refused("no lane queue"))?;
+        let (qid, family) = (self.queues[qi].id, self.queues[qi].family);
+        // A destination heap may have no memory behind it yet: its bind applies at this boundary.
+        let blocked = {
+            let mut b = rt.xmem.boundary(MAX_RUN);
+            self.apply_binds(rt, &mut b).ok_or(SinkError::DeviceLost)?
+        };
+        self.up.clear();
+        let mut imgs: Vec<&Texture> = Vec::new();
+        for w in writes {
+            match *w {
+                SinkWrite::Buffer { resource: handle, offset, len } => {
+                    // SAFETY: `place` validated the handle; the guest keeps it alive until the request completes.
+                    let r = unsafe { resource(rt, handle) }?;
+                    if blocked {
+                        return Err(SinkError::Refused("a window bind is deferred"));
+                    }
+                    self.up.record(&[PageUse::write(r.va + offset, len)], &rt.aliases).map_err(|_| SinkError::Refused("destination range"))?;
+                }
+                SinkWrite::Image { resource: handle, .. } => {
+                    // SAFETY: as above.
+                    let t = unsafe { resource(rt, handle) }?.texture().ok_or(SinkError::Refused("not a texture"))?;
+                    if !imgs.iter().any(|x| x.id == t.id) {
+                        imgs.push(t);
+                    }
+                }
+            }
+        }
+        let batch = self.writers.merge_recorded(qid, family as u8, &[&self.up], &self.table, &self.remap, &rt.aliases, &self.families, |_, _| false, &mut self.merge);
+        if self.merge.refused(0) {
+            return Err(SinkError::Refused("destination pages are in flight"));
+        }
+        // The lane buffers are ordered inside by their own barriers: one alias barrier ahead of them covers the rest.
+        let barriers: &[u32] = if self.merge.syncs.iter().any(|s| s.result == Ok(DrawSync { barrier: true })) { &[0] } else { &[] };
+        let mut waits = batch.wait(&self.remap);
+        let mut xf: Vec<(u8, Qfot, RetireAt)> = Vec::new();
+        let mut xf_pages: Vec<PageSpan> = Vec::new();
+        for t in &self.merge.transfers {
+            let (x, span) = page_qfot(rt, self.first_page, t).ok_or(SinkError::Refused("page transfer"))?;
+            xf.push(x);
+            xf_pages.push(span);
+        }
+        let mut xf_imgs: Vec<u32> = Vec::new();
+        for t in &imgs {
+            let users = self.img_users.get(t.id as usize).copied().unwrap_or(RetireAt::NOW);
+            waits = waits.merge(users);
+            if t.initialized.load(Ordering::Acquire)
+                && let Ok(Some(tr)) = self.families.image_transfer(t.id, family as u8, users)
+            {
+                let qf = Qfot::new(image_range(t), u32::from(tr.from), family).map_err(|_| SinkError::Refused("image transfer"))?;
+                xf.push((tr.from, qf, users));
+                xf_imgs.push(t.id);
+            }
+        }
+        #[cfg(feature = "fault-injection")]
+        let dropped = !xf.is_empty() && plant::drops(xf.len());
+        #[cfg(not(feature = "fault-injection"))]
+        let dropped = false;
+        let rel = if dropped {
+            // The planted fault: the releases are never recorded, their waits stay.
+            waits = xf.iter().fold(waits, |w, x| w.merge(x.2));
+            Vec::new()
+        } else {
+            record_releases(&mut self.queues, rt, &xf).ok_or(SinkError::Refused("release halves"))?
+        };
+        let d = &rt.dev.device;
+        let q = &mut self.queues[qi];
+        let pre = q.cb(d);
+        if let Some(pre) = pre {
+            // SAFETY: `pre` is recording, outside rendering, for the lane's family.
+            unsafe {
+                for (_, qf, _) in &xf {
+                    qf.acquire(&rt.dev, pre, DST);
+                }
+                for t in imgs.iter().filter(|t| !t.initialized.load(Ordering::Acquire)) {
+                    init_image(d, pre, t);
+                }
+            }
+        }
+        // SAFETY: `pre` was begun by `cb`.
+        let Some(pre) = pre.filter(|&pre| unsafe { d.end_command_buffer(pre) }.is_ok() || { q.spare.push(pre); false }) else {
+            give_back(&mut self.queues, &rel);
+            return Err(SinkError::Refused("acquire halves"));
+        };
+        let released = match submit_releases(&mut self.queues, &rel) {
+            Ok(r) => r,
+            Err(sent) => {
+                self.queues[qi].spare.push(pre);
+                if sent > 0 {
+                    self.fail(rt);
+                }
+                return Err(SinkError::DeviceLost);
+            }
+        };
+        let q = &mut self.queues[qi];
+        let point = Point { queue: qid, value: q.tl.peek_next() };
+        let all = waits.merge(released).merge(q.waits);
+        // SAFETY: storage ended its buffers outside rendering and allocated them for the lane's family; timelines are
+        // registered.
+        if unsafe { q.sub.submit_segments(&[pre], cbs, barriers, &all, &[], point) }.is_err() {
+            q.spare.push(pre);
+            drop(batch);
+            if !xf.is_empty() {
+                self.roll_forward(rt, qi, &xf, &xf_pages, &xf_imgs, released);
+            }
+            return Err(SinkError::Refused("lane submit"));
+        }
+        q.tl.next_value();
+        q.last = point;
+        q.waits = RetireAt::NOW;
+        q.retire(pre, point);
+        batch.finish(point, &mut self.table);
+        self.families.commit(&self.merge);
+        if !xf_pages.is_empty() {
+            self.order_after_acquire(family, point);
+        }
+        for t in &imgs {
+            let _ = self.families.claim_image(t.id, family as u8);
+            t.initialized.store(true, Ordering::Release);
+            if let Some(u) = self.img_users.get_mut(t.id as usize) {
+                *u = u.after(point);
+            }
+        }
+        Stats::bump(&rt.stats.storage_submits);
+        rt.stats.storage_transfers.fetch_add(xf.len() as u64, Ordering::Relaxed);
+        Ok(point)
+    }
+
+    /// An empty lane C batch waiting for `after`: the one point a guest fence value can name.
+    fn stream_point(&mut self, rt: &Runtime, after: &RetireAt) -> Result<Point, SinkError> {
+        let _submit = Section::enter(Section::SUBMIT, &rt.stats);
+        self.poll(rt);
+        let qi = self.lane_index(Lane::Compute).filter(|_| !self.broken).ok_or(SinkError::DeviceLost)?;
+        let q = &mut self.queues[qi];
+        let all = after.merge(q.waits);
+        let p = q.submit(&[], &all).ok_or(SinkError::DeviceLost)?;
+        q.waits = RetireAt::NOW;
+        Ok(p)
+    }
+}
+
+/// The resource behind a storage handle: a live resource of `rt`.
+///
+/// # Safety
+/// `handle` is null or a live COM object pointer.
+unsafe fn resource<'a>(rt: &Runtime, handle: u64) -> Result<&'a Res, SinkError> {
+    // SAFETY: caller contract.
+    let r = unsafe { Com::<Res>::from(handle as *mut c_void) }.ok_or(SinkError::Refused("not a resource"))?;
+    if !std::ptr::eq(Arc::as_ptr(&r.body.rt), rt) {
+        return Err(SinkError::Refused("a resource of another runtime"));
+    }
+    Ok(&r.body)
+}
+
+/// The storage sink of one installed runtime.
+pub struct Lanes {
+    rt: Arc<Runtime>,
+    lost: AtomicBool,
+}
+
+impl Lanes {
+    /// The sink over `rt`, whose lane queues exist.
+    pub(crate) fn new(rt: Arc<Runtime>) -> Self {
+        Self { rt, lost: AtomicBool::new(false) }
+    }
+}
+
+impl StreamSink for Lanes {
+    fn device(&self) -> &Device {
+        &self.rt.dev
+    }
+
+    fn place(&self, handle: u64) -> Result<SinkPlace, SinkError> {
+        // SAFETY: guest contract: a destination is a live resource until its request completes.
+        let r = unsafe { resource(&self.rt, handle) }?;
+        match &r.kind {
+            ResKind::Texture(t) => {
+                let d = &t.image.desc;
+                let spec = t.image.spec();
+                let extent = vk::Extent3D { width: t.extent.width, height: t.extent.height, depth: spec.depth };
+                let volume = spec.image_type == vk::ImageType::TYPE_3D;
+                Ok(SinkPlace::Image { id: t.id, image: t.image.image, format: d.format, extent, mips: d.mips, layers: d.layers, volume, layout: vk::ImageLayout::GENERAL })
+            }
+            ResKind::Buffer => {
+                let h = self.rt.host(r.va, r.bytes).ok_or(SinkError::Refused("unplaced buffer"))?;
+                Ok(if h.window {
+                    SinkPlace::Buffer { buffer: h.buffer, offset: h.offset, bda: h.bda, bytes: r.bytes }
+                } else {
+                    SinkPlace::Host { ptr: r.va as *mut u8, bytes: r.bytes }
+                })
+            }
+        }
+    }
+
+    fn submit(&self, lane: Lane, cbs: &[vk::CommandBuffer], writes: &[SinkWrite]) -> Result<Point, SinkError> {
+        lock(&self.rt.owner).stream_submit(&self.rt, lane, cbs, writes)
+    }
+
+    fn fence(&self, fence: u64, value: u64, after: RetireAt) -> Result<(), SinkError> {
+        // SAFETY: guest contract: the fence named by `EnqueueSignal` is live until it was signalled.
+        let f = unsafe { Com::<Fence>::from(fence as *mut c_void) }.ok_or(SinkError::Refused("not a fence"))?;
+        let f = &f.body;
+        if !std::ptr::eq(Arc::as_ptr(&f.rt), Arc::as_ptr(&self.rt)) {
+            return Err(SinkError::Refused("a fence of another runtime"));
+        }
+        if after == RetireAt::NOW {
+            f.core.signal(value, Point { queue: QueueId::MAIN, value: 0 }, 0);
+            return Ok(());
+        }
+        if self.lost() {
+            f.core.lose();
+            return Err(SinkError::DeviceLost);
+        }
+        // A point even when `after` already retired: a queue `Wait` on this value must carry the lanes' writes.
+        let p = lock(&self.rt.owner).stream_point(&self.rt, &after)?;
+        f.core.signal(value, p, self.rt.timelines[p.queue.index()].load(Ordering::Acquire));
+        Ok(())
+    }
+
+    fn completed(&self) -> Completed {
+        let mut done = Completed::default();
+        for q in (0..MAX_QUEUES as u8).filter_map(QueueId::new) {
+            let raw = self.rt.timelines[q.index()].load(Ordering::Acquire);
+            if raw == 0 {
+                continue;
+            }
+            // SAFETY: a live timeline semaphore registered by the owner (destroyed only at uninstall).
+            match unsafe { self.rt.dev.device.get_semaphore_counter_value(vk::Semaphore::from_raw(raw)) } {
+                Ok(v) => done.observe(q, v),
+                Err(vk::Result::ERROR_DEVICE_LOST) => self.lost.store(true, Ordering::Release),
+                Err(_) => {}
+            }
+        }
+        done
+    }
+
+    fn lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
+    }
+}

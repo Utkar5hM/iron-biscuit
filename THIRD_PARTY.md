@@ -7,6 +7,7 @@ for Rust dependencies (`deny.toml`); copyleft licences are rejected.
 |---|---|---|
 | `ash` (Rust Vulkan bindings) | MIT OR Apache-2.0 | Dependency of `tools/vkprobe` only |
 | `cc` (Rust build helper) | MIT OR Apache-2.0 | Build dependency of `tools/addrlib-sys` only |
+| `miniz_oxide`, `adler2` | MIT OR Zlib OR Apache-2.0 | Dependency of `tools/slice8-load` only: the reference deflate compressor and inflate. Notice in `THIRD_PARTY_NOTICES` |
 | AMD AddrLib (`mesa/src/amd/addrlib`) | MIT, Copyright Advanced Micro Devices, Inc. | Not vendored. Compiled from a path the user supplies (`BISCUIT_ADDRLIB_DIR`) into the `addrlib-oracle` test tool |
 | LLVM `llvm-mc`, `llvm-objdump` | Apache-2.0 WITH LLVM-exception | External tools run by `tools/oracle`; not distributed |
 | SPIRV-Tools `spirv-val` | Apache-2.0 | External tool run by `tools/oracle`; not distributed |

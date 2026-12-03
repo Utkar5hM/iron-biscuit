@@ -5,7 +5,7 @@
 //! GPU-only (`Map` is `E_INVALIDARG` [A] PC). UPLOAD and READBACK heaps are `H`: an `Xmem::map_host` view (private
 //! pages at the guest address, no sparse binds, publish a no-op) imported as a `HostBuffer`; `Map` returns the guest
 //! address itself and `Unmap` is a no-op (the import is host-coherent or refused). UPLOAD is GPU read-only and
-//! READBACK a copy destination only [A] PC; a list that writes READBACK makes its writes visible to the host before its signal (`list.rs`, `Close`). Textures are their own `VkImage` (GPU address 0), tracked by image id, and committed only: a placed texture is `E_INVALIDARG`.
+//! READBACK a copy destination only [A] PC; a list that writes READBACK makes its writes visible to the host before its signal (`list.rs`, `Close`). Textures (2D, and 3D without attachment flags) are their own `VkImage` (GPU address 0), tracked by image id, and committed only: a placed texture is `E_INVALIDARG`.
 //!
 //! Struct layouts **[A]\*** from `d3d12.h` v1.619.5 (x64): `D3D12_HEAP_PROPERTIES` 20 bytes, `D3D12_HEAP_DESC` 48,
 //! `D3D12_RESOURCE_DESC` 56.
@@ -29,6 +29,7 @@ pub(crate) const HEAP_READBACK: u32 = 3;
 /// `D3D12_RESOURCE_DIMENSION` **[A]**.
 const DIM_BUFFER: u32 = 1;
 const DIM_TEX2D: u32 = 3;
+const DIM_TEX3D: u32 = 4;
 /// `D3D12_RESOURCE_FLAGS` **[A]**.
 pub(crate) const ALLOW_RT: u32 = 1;
 pub(crate) const ALLOW_DS: u32 = 2;
@@ -318,7 +319,9 @@ unsafe extern "system" fn gpu_va(this: *mut c_void) -> u64 {
 fn texture(rt: &Arc<Runtime>, d: &ResDesc) -> Result<Texture, Hresult> {
     let fmt = format(d.format).ok_or(E_INVALIDARG)?;
     let target = d.flags & (ALLOW_RT | ALLOW_DS) != 0;
-    if d.depth != 1 || d.mips == 0 || d.samples != 1 || d.height == 0 || d.width == 0 || (target && d.mips != 1) {
+    // A volume is sampled or written by shaders and copies; it is never an attachment here.
+    let volume = d.dimension == DIM_TEX3D;
+    if (!volume && d.depth != 1) || (volume && target) || d.depth == 0 || d.mips == 0 || d.samples != 1 || d.height == 0 || d.width == 0 || (target && d.mips != 1) {
         return Err(E_INVALIDARG);
     }
     if (d.flags & ALLOW_DS != 0) != is_depth(fmt) {
@@ -337,7 +340,8 @@ fn texture(rt: &Arc<Runtime>, d: &ResDesc) -> Result<Texture, Hresult> {
     }
     let desc = TextureDesc { format: fmt, width, height: d.height, mips: u32::from(d.mips), layers: 1, array_view: false };
     let id = lock(&rt.owner).take_image_id().ok_or(E_OUTOFMEMORY)?;
-    match ResidentImage::new_with_spec(&rt.dev, None, TextureSpec::from(desc).usage(usage)) {
+    let spec = TextureSpec::from(desc).usage(usage);
+    match ResidentImage::new_with_spec(&rt.dev, None, if volume { spec.volume(u32::from(d.depth)) } else { spec }) {
         Ok(image) => Ok(Texture { image, id, extent: vk::Extent2D { width, height: d.height }, initialized: AtomicBool::new(false) }),
         Err(_) => {
             lock(&rt.owner).free_image_id(id);
@@ -368,7 +372,7 @@ pub fn create(rt: &Arc<Runtime>, heap_type: u32, place: Option<Arc<Place>>, offs
         }
         // A placed texture would need its image bound over the heap's pages (the overlap semantics of placed
         // resources); a separate image is not that, so only committed textures exist until then.
-        DIM_TEX2D if heap_type == HEAP_DEFAULT && place.is_none() => {
+        DIM_TEX2D | DIM_TEX3D if heap_type == HEAP_DEFAULT && place.is_none() => {
             let t = texture(rt, d)?;
             Ok(Com::create(Res { rt: rt.clone(), place, va: 0, bytes: 0, kind: ResKind::Texture(Box::new(t)), desc: *d, heap_type }))
         }

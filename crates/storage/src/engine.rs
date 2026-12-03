@@ -476,7 +476,7 @@ impl Engine {
                 break;
             }
             let busy = !self.gpu.idle() || self.jobs.values().any(|j| matches!(j.st, St::Ready | St::Gpu(..)));
-            self.io.wait(if busy { 1 } else { u32::MAX }, &mut self.done);
+            self.io.wait(if self.releasable() { 0 } else if busy { 1 } else { u32::MAX }, &mut self.done);
         }
         // Exit: no request may be posted after this point without being cancelled by the poster.
         let rest = {
@@ -503,6 +503,13 @@ impl Engine {
         j.t = Instant::now();
         self.jobs.insert(self.next, j);
         self.next += 1;
+    }
+
+    /// A held request became releasable after this turn's [`Engine::start`] (its count ran out, or nothing else is
+    /// live): nothing would wake the dispatcher for it.
+    fn releasable(&self) -> bool {
+        let held = |j: &Job| matches!(j.st, St::Held(_));
+        self.jobs.values().any(|j| j.st == St::Held(0)) || (!self.jobs.is_empty() && self.jobs.values().all(held))
     }
 
     /// Terminal transition of job `id`.
