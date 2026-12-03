@@ -99,19 +99,40 @@ pub enum SinkWrite {
     },
 }
 
-/// Why the sink refused a call. Storage fails the request with `StorageError::Sink` (or `DeviceLost`).
+/// Why the sink refused a call. Storage fails the request with `StorageError::Sink`, `Vulkan` or `DeviceLost`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SinkError {
     /// The handle is not a live resource or fence of this frontend, or not usable as a storage destination.
     Refused(&'static str),
-    /// The device was lost.
+    /// A Vulkan call failed with exactly this result, which is not `ERROR_DEVICE_LOST` (spec 21 T1): the call
+    /// submitted nothing and work submitted earlier still completes.
+    Vulkan(vk::Result),
+    /// A Vulkan call returned `ERROR_DEVICE_LOST`, now or earlier.
     DeviceLost,
+}
+
+impl SinkError {
+    /// The error of a failed Vulkan call. Only `ERROR_DEVICE_LOST` is device loss; every other result is kept as it is.
+    pub fn vk(r: vk::Result) -> Self {
+        if r == vk::Result::ERROR_DEVICE_LOST { Self::DeviceLost } else { Self::Vulkan(r) }
+    }
+}
+
+impl From<crate::Error> for SinkError {
+    fn from(e: crate::Error) -> Self {
+        match e {
+            crate::Error::Vk(r) => Self::vk(r),
+            crate::Error::Invalid(why) => Self::Refused(why),
+            _ => Self::Refused("device error"),
+        }
+    }
 }
 
 impl std::fmt::Display for SinkError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Refused(why) => write!(f, "sink refused: {why}"),
+            Self::Vulkan(r) => write!(f, "Vulkan: {r}"),
             Self::DeviceLost => write!(f, "device lost"),
         }
     }
@@ -132,7 +153,8 @@ pub trait StreamSink: Send + Sync {
     fn fence(&self, fence: u64, value: u64, after: RetireAt) -> Result<(), SinkError>;
     /// Completed timeline values, polled (never a wait).
     fn completed(&self) -> Completed;
-    /// The device was lost: no point submitted from now on, and none outstanding, will complete. Default `false`.
+    /// The device was lost (a Vulkan call returned `ERROR_DEVICE_LOST`, never any other failure): no point submitted
+    /// from now on, and none outstanding, will complete. Latched before the observing call returns. Default `false`.
     fn lost(&self) -> bool {
         false
     }
