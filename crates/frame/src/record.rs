@@ -15,8 +15,15 @@
 //! possible". The memory owner sets both pages' bits when it publishes an alias, and clears a page's bit only through
 //! [`AliasBitmap::refresh`] (slot bound once and no hazard entry left). A run's tag is a recording-time snapshot:
 //! the merge re-checks it against the bitmap, so an alias published after recording is never missed.
+//!
+//! Slice 7 (spec 19 F1): a list is preallocated once ([`RecordList::with_caps`]); [`RecordList::record`],
+//! [`RecordList::barrier`] and [`RecordList::desc`] never allocate, lock or touch shared mutable state, and a full
+//! list returns [`DrawError::Full`] with nothing recorded. A command with an aliased run is a *cut*
+//! ([`RecordList::is_cut`]): the recorder starts a new host segment before it, so an execute-time barrier has a
+//! place to go (spec 19 D3).
 
 use crate::cbv::PageSpan;
+use crate::slots::GuestDesc;
 use crate::track::{Access, DrawError, SlotWriters, Use};
 use biscuit_mem::page::{GuestPage, PageTable};
 use biscuit_mem::pool::PagePool;
@@ -110,23 +117,78 @@ pub(crate) enum Item {
     Barrier,
 }
 
-/// The access summary of one guest command list, recorded on its own thread.
-#[derive(Clone, Debug, Default)]
+/// Capacities of one [`RecordList`], fixed at creation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordCaps {
+    /// Commands and barriers.
+    pub items: u32,
+    /// Page runs across every command (a command needs at most one per use before coalescing).
+    pub runs: u32,
+    /// Descriptor handles ([`RecordList::desc`]).
+    pub descs: u32,
+    /// Commands that start a new segment.
+    pub cuts: u32,
+}
+
+impl RecordCaps {
+    /// The capacities of [`RecordList::new`].
+    pub const DEFAULT: Self = Self { items: 16384, runs: 65536, descs: 16384, cuts: 4096 };
+}
+
+/// A descriptor handle a command read, resolved at record time (spec 19 D2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DescUse {
+    /// Item index of the command that reads it (the next command when recorded before it).
+    pub item: u32,
+    /// The handle.
+    pub desc: GuestDesc,
+}
+
+/// The access summary of one guest command list, recorded on its own thread. Storage is allocated once.
+#[derive(Clone, Debug)]
 pub struct RecordList {
     pub(crate) items: Vec<Item>,
     pub(crate) runs: Vec<PageRun>,
+    pub(crate) descs: Vec<DescUse>,
+    pub(crate) cuts: Vec<u32>,
+    caps: RecordCaps,
+}
+
+impl Default for RecordList {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RecordList {
-    /// Empty.
+    /// Empty, with [`RecordCaps::DEFAULT`].
     pub fn new() -> Self {
-        Self::default()
+        Self::with_caps(RecordCaps::DEFAULT)
+    }
+
+    /// Empty, with every buffer allocated once at `caps`. Nothing allocates afterwards.
+    pub fn with_caps(caps: RecordCaps) -> Self {
+        let n = |c: u32| c as usize;
+        Self {
+            items: Vec::with_capacity(n(caps.items)),
+            runs: Vec::with_capacity(n(caps.runs)),
+            descs: Vec::with_capacity(n(caps.descs)),
+            cuts: Vec::with_capacity(n(caps.cuts)),
+            caps,
+        }
+    }
+
+    /// The capacities.
+    pub fn caps(&self) -> RecordCaps {
+        self.caps
     }
 
     /// Empties the list, keeping its allocations (command-list reset).
     pub fn clear(&mut self) {
         self.items.clear();
         self.runs.clear();
+        self.descs.clear();
+        self.cuts.clear();
     }
 
     /// Items recorded (commands and barriers).
@@ -144,10 +206,32 @@ impl RecordList {
         self.runs.len()
     }
 
+    /// Every descriptor handle recorded, in order.
+    pub fn descs(&self) -> &[DescUse] {
+        &self.descs
+    }
+
+    /// Item indices of the commands that start a new segment (ascending).
+    pub fn cuts(&self) -> &[u32] {
+        &self.cuts
+    }
+
+    /// True when the command at `item` starts a new segment.
+    pub fn is_cut(&self, item: u32) -> bool {
+        self.cuts.last() == Some(&item) || self.cuts.binary_search(&item).is_ok()
+    }
+
     /// Records one command's `uses`; returns its item index (what [`crate::track::CommandSync`] reports). A bad range
-    /// records nothing. Costs O(uses log uses) plus one bitmap word per 64 pages: no map lookups.
+    /// or a full list records nothing ([`DrawError::Range`], [`DrawError::Full`]). When a run is aliased the command
+    /// is a cut ([`RecordList::is_cut`]). Costs O(uses log uses) plus one bitmap word per 64 pages: no map lookups
+    /// and no allocation.
     pub fn record(&mut self, uses: &[Use], aliases: &AliasBitmap) -> Result<u32, DrawError> {
         let start = self.runs.len();
+        let index = self.items.len();
+        if index >= self.caps.items as usize || start + uses.len() > self.caps.runs as usize {
+            return Err(DrawError::Full);
+        }
+        let index = u32::try_from(index).map_err(|_| DrawError::Full)?;
         for u in uses {
             match PageSpan::of(u.addr, u.len) {
                 Ok(span) => self.runs.push(PageRun { span, write: u.access == Access::Write, aliased: aliases.any_in(span) }),
@@ -156,6 +240,11 @@ impl RecordList {
                     return Err(DrawError::Range(e));
                 }
             }
+        }
+        let cut = self.runs[start..].iter().any(|r| r.aliased);
+        if cut && self.cuts.len() >= self.caps.cuts as usize {
+            self.runs.truncate(start);
+            return Err(DrawError::Full);
         }
         let cmd = &mut self.runs[start..];
         cmd.sort_unstable_by_key(|r| (r.write, r.aliased, r.span.first));
@@ -174,14 +263,40 @@ impl RecordList {
             }
         }
         self.runs.truncate(start + kept);
-        let index = u32::try_from(self.items.len()).map_err(|_| DrawError::Range(crate::cbv::CbvError::OutOfRange))?;
         self.items.push(Item::Draw { start: start as u32, end: self.runs.len() as u32 });
+        if cut {
+            self.cuts.push(index);
+        }
         Ok(index)
     }
 
-    /// Records the guest's barrier between the commands before and after it.
-    pub fn barrier(&mut self) {
+    /// Records that the next command reads `desc` (call before that command's [`RecordList::record`]). A full list
+    /// records nothing and returns [`DrawError::Full`].
+    pub fn desc(&mut self, desc: GuestDesc) -> Result<(), DrawError> {
+        if self.descs.len() >= self.caps.descs as usize {
+            return Err(DrawError::Full);
+        }
+        let item = u32::try_from(self.items.len()).map_err(|_| DrawError::Full)?;
+        self.descs.push(DescUse { item, desc });
+        Ok(())
+    }
+
+    /// Drops the descriptor handles recorded after the last command (the command that would read them was refused).
+    pub fn drop_pending_descs(&mut self) {
+        let next = self.items.len() as u32;
+        while self.descs.last().is_some_and(|d| d.item >= next) {
+            self.descs.pop();
+        }
+    }
+
+    /// Records the guest's barrier between the commands before and after it; false (nothing recorded) when the
+    /// list is full, which the recorder treats as [`DrawError::Full`].
+    pub fn barrier(&mut self) -> bool {
+        if self.items.len() >= self.caps.items as usize {
+            return false;
+        }
         self.items.push(Item::Barrier);
+        true
     }
 }
 
@@ -231,11 +346,17 @@ mod tests {
         let big = Use::read(0, 64 << 20);
         assert_eq!(l.record(&[big, Use::read(0x10, 32), big], &b)?, 0);
         assert_eq!((l.runs(), l.runs[0].span), (1, PageSpan { first: 0, count: 1024 }));
-        l.barrier();
+        assert!(l.barrier());
         assert_eq!(l.record(&[Use::write(0x2_0000, 16), Use::read(0x1_0000, 0x2_0000)], &b)?, 2);
         assert_eq!(l.runs(), 3, "a read run and a write run");
         assert!(l.record(&[Use::read(0, 0)], &b).is_err());
         assert_eq!((l.len(), l.runs()), (3, 3));
+        // Preallocated: a full list refuses and stays valid.
+        let mut f = RecordList::with_caps(RecordCaps { items: 1, runs: 1, descs: 0, cuts: 0 });
+        assert_eq!((f.record(&[big, big], &b), f.record(&[big], &b), f.record(&[big], &b)), (Err(DrawError::Full), Ok(0), Err(DrawError::Full)));
+        b.set(GuestPage::new(0).unwrap_or_else(|| unreachable!()));
+        f.clear();
+        assert_eq!((f.record(&[big], &b), f.len()), (Err(DrawError::Full), 0), "an aliased command needs a cut slot");
         Ok(())
     }
 

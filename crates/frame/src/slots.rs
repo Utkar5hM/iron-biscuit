@@ -13,11 +13,13 @@
 //! (including [`SlotSpace::offset`]). A full space returns [`SlotError::Exhausted`] with the conditions that free a
 //! slot: nothing waits (I9).
 //!
-//! A [`GuestSlotTable`] puts guest-owned indices (a guest descriptor heap the guest may overwrite at any time) on top
-//! of a `SlotSpace`: overwriting an in-flight index renames it to a fresh slot, and stale handles are refused.
+//! A [`GuestSlotTable`] puts guest-owned indices (a guest descriptor heap the guest may overwrite at any time) over a
+//! preallocated, lock-free host slot array (spec 19 F2): overwriting an in-flight index renames it to a fresh slot,
+//! and stale handles are refused.
 
 use biscuit_mem::timeline::{Completed, MAX_QUEUES, Point, QueueId, RetireAt};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Where a heap's slots lie: `reserved` bytes belong to the driver, then slots of `size` bytes at `align`, up to
 /// `heap_bytes`.
@@ -64,6 +66,8 @@ pub enum SlotError {
     GuestIndex(u32),
     /// A guest handle whose index was overwritten or cleared since it was resolved.
     GuestStale(GuestDesc),
+    /// Another thread changed the guest index between the read and the compare-exchange; nothing changed.
+    Race,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,19 +158,6 @@ impl SlotSpace {
             State::Free | State::Retiring => return Err(SlotError::NotLive(slot)),
         };
         Ok(())
-    }
-
-    /// Makes a `Live` slot whose every reader `done` shows completed writable again in place (state `Written`, same
-    /// handle); true on success. False for any other state or while a reader may still run.
-    fn rewrite_retired(&mut self, slot: DescSlot, done: &Completed) -> bool {
-        let Some(i) = self.current(slot) else { return false };
-        match self.state[i] {
-            State::Live(r) if r.is_retired(done) => {
-                self.state[i] = State::Written;
-                true
-            }
-            _ => false,
-        }
     }
 
     /// Gives the slot back; it becomes free once every submission that used it has completed. Returns that condition.
@@ -270,41 +261,136 @@ pub struct GuestWrite {
     pub slot: DescSlot,
     /// Its byte offset in the host heap.
     pub offset: u64,
-    /// `Some(at)` when the previous host slot was in flight: the write went to a fresh slot (rename) and the old
-    /// one frees once `at` retires. `None` when the slot was rewritten in place (no submission had used it).
-    pub renamed: Option<RetireAt>,
+    /// `Some(seq)` when the previous host slot was in flight: the write went to a fresh slot (rename) and the old one
+    /// frees once submission `seq` completed. `None` when the slot was rewritten in place.
+    pub renamed: Option<u64>,
 }
 
-/// One guest index: its current host slot (`None` = never written or cleared) and contents version.
-#[derive(Clone, Copy, Default)]
-struct GuestEntry {
-    host: Option<DescSlot>,
-    generation: u32,
+/// Packs a guest entry: generation in the high half, host slot plus one in the low half (0 = none).
+fn pack(generation: u32, host: Option<u32>) -> u64 {
+    (u64::from(generation) << 32) | host.map_or(0, |h| u64::from(h) + 1)
 }
 
-/// A guest-indexed descriptor heap (`ID3D12DescriptorHeap`-style): the guest owns the indices and may overwrite any
-/// of them at any time (`Create*View`, `CopyDescriptors`), while submissions may still read the old contents.
+fn unpack(v: u64) -> (u32, Option<u32>) {
+    ((v >> 32) as u32, (v as u32).checked_sub(1))
+}
+
+/// A bounded multi-producer ring of host slot indices (one sequence word per cell). Capacity is a power of two at
+/// least the slot count, and a slot is in the ring at most once, so a push never finds it full.
+struct SlotRing {
+    seq: Box<[AtomicU64]>,
+    val: Box<[AtomicU32]>,
+    mask: u64,
+    enq: AtomicU64,
+    deq: AtomicU64,
+}
+
+impl SlotRing {
+    fn new(slots: u32) -> Self {
+        let cap = u64::from(slots.max(1)).next_power_of_two();
+        Self {
+            seq: (0..cap).map(AtomicU64::new).collect(),
+            val: (0..cap).map(|_| AtomicU32::new(0)).collect(),
+            mask: cap - 1,
+            enq: AtomicU64::new(0),
+            deq: AtomicU64::new(0),
+        }
+    }
+
+    fn push(&self, slot: u32) -> bool {
+        loop {
+            let pos = self.enq.load(Ordering::Relaxed);
+            let i = (pos & self.mask) as usize;
+            let seq = self.seq[i].load(Ordering::Acquire);
+            if seq == pos {
+                if self.enq.compare_exchange_weak(pos, pos + 1, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                    self.val[i].store(slot, Ordering::Relaxed);
+                    self.seq[i].store(pos + 1, Ordering::Release);
+                    return true;
+                }
+            } else if seq < pos {
+                return false;
+            }
+        }
+    }
+
+    fn pop(&self) -> Option<u32> {
+        loop {
+            let pos = self.deq.load(Ordering::Relaxed);
+            let i = (pos & self.mask) as usize;
+            let seq = self.seq[i].load(Ordering::Acquire);
+            if seq == pos + 1 {
+                if self.deq.compare_exchange_weak(pos, pos + 1, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                    let v = self.val[i].load(Ordering::Relaxed);
+                    self.seq[i].store(pos + self.mask + 1, Ordering::Release);
+                    return Some(v);
+                }
+            } else if seq < pos + 1 {
+                return None;
+            }
+        }
+    }
+
+    fn len(&self) -> u64 {
+        self.enq.load(Ordering::Acquire).saturating_sub(self.deq.load(Ordering::Acquire))
+    }
+}
+
+/// A guest-indexed descriptor heap (`ID3D12DescriptorHeap`-style), preallocated and lock-free (spec 19 F2): the guest
+/// owns the indices and may overwrite any of them from any thread (`Create*View`, `CopyDescriptors`), while
+/// submissions may still read the old contents.
 ///
-/// Each guest index maps to a host slot of a [`SlotSpace`]. An overwrite of a slot no submission used yet, or whose
-/// every reader completed as of the last [`GuestSlotTable::retire_completed`] poll, rewrites it in place; an overwrite
-/// of an in-flight slot renames: the new contents go to a fresh host slot and the old one retires behind its uses (I9:
-/// never a wait, never a rewrite of what the GPU may read). Every write bumps the index's generation, so a
-/// [`GuestDesc`] resolved before the write is refused afterwards (`GuestStale`).
+/// Storage, all sized in [`GuestSlotTable::new`]: one word per guest index (generation high, host slot plus one low);
+/// one word per host slot holding the highest submission sequence that read it (0 = never); the free host slots as a
+/// lock-free stack with an ABA tag in its head word; a bounded multi-producer ring of retired slots.
+///
+/// An overwrite rewrites its host slot in place when no submission read it or every reader completed (the owner's
+/// `done_seq`), else renames to a fresh slot and retires the old one (I9: never a wait, never a rewrite of what the
+/// GPU may read). Every write bumps the index's generation, so a [`GuestDesc`] resolved earlier is refused afterwards
+/// (`GuestStale`). One writer per index at a time is the guest's contract [A]\*: a lost compare-exchange returns
+/// [`SlotError::Race`] and changes nothing. [`GuestSlotTable::used_at`] and [`GuestSlotTable::retire_completed`] are
+/// owner-only (the submission thread); the owner stamps a slot before re-checking its handle, so a write racing an
+/// execute is seen as a stale handle there.
 pub struct GuestSlotTable {
-    space: SlotSpace,
-    entries: Vec<GuestEntry>,
-    /// The latest polled completed values.
-    done: Completed,
+    first: u64,
+    stride: u64,
+    entries: Box<[AtomicU64]>,
+    reads: Box<[AtomicU64]>,
+    links: Box<[AtomicU32]>,
+    head: AtomicU64,
+    free: AtomicU32,
+    retired: SlotRing,
+    done: AtomicU64,
 }
 
 impl GuestSlotTable {
     /// `guest_len` guest indices over host slots of `layout` (which should hold at least `guest_len` slots plus
-    /// headroom for renames in flight).
+    /// headroom for renames in flight). Every buffer is allocated here; nothing allocates afterwards.
     pub fn new(guest_len: u32, layout: SpaceLayout) -> Result<Self, SlotError> {
-        if guest_len == 0 {
+        let SpaceLayout { reserved, size, align, heap_bytes } = layout;
+        if guest_len == 0 || !align.is_power_of_two() || size == 0 {
             return Err(SlotError::Layout);
         }
-        Ok(Self { space: SlotSpace::new(layout)?, entries: vec![GuestEntry::default(); guest_len as usize], done: Completed::default() })
+        let first = reserved.checked_next_multiple_of(align).ok_or(SlotError::Layout)?;
+        let stride = size.checked_next_multiple_of(align).ok_or(SlotError::Layout)?;
+        let n = heap_bytes.checked_sub(first).ok_or(SlotError::Layout)? / stride;
+        let n = u32::try_from(n).unwrap_or(u32::MAX - 1).min(u32::MAX - 1);
+        if n == 0 {
+            return Err(SlotError::Layout);
+        }
+        // Slot i links to i + 1 (stored plus one; 0 ends the stack); the head holds slot 0.
+        let links = (0..n).map(|i| AtomicU32::new(if i + 1 < n { i + 2 } else { 0 })).collect();
+        Ok(Self {
+            first,
+            stride,
+            entries: (0..guest_len).map(|_| AtomicU64::new(0)).collect(),
+            reads: (0..n).map(|_| AtomicU64::new(0)).collect(),
+            links,
+            head: AtomicU64::new(1),
+            free: AtomicU32::new(n),
+            retired: SlotRing::new(n),
+            done: AtomicU64::new(0),
+        })
     }
 
     /// Number of guest indices.
@@ -317,77 +403,167 @@ impl GuestSlotTable {
         self.entries.is_empty()
     }
 
-    /// The host slot space (capacity, retiring count, heap size).
-    pub fn space(&self) -> &SlotSpace {
-        &self.space
+    /// Number of host slots.
+    pub fn capacity(&self) -> u32 {
+        self.reads.len() as u32
     }
 
-    fn entry(&self, index: u32) -> Result<GuestEntry, SlotError> {
-        self.entries.get(index as usize).copied().ok_or(SlotError::GuestIndex(index))
+    /// Free host slots now.
+    pub fn free_slots(&self) -> u32 {
+        self.free.load(Ordering::Acquire)
     }
 
-    /// The guest writes `index`: returns where the new descriptor goes. On error (`Exhausted`, `GuestIndex`) the
-    /// index keeps its old contents and handle.
-    pub fn write(&mut self, index: u32) -> Result<GuestWrite, SlotError> {
-        let e = self.entry(index)?;
-        let (slot, renamed) = match e.host {
-            Some(h) if self.space.is_writable(h) || self.space.rewrite_retired(h, &self.done) => (h, None),
-            old => {
-                let fresh = self.space.alloc()?;
-                (fresh, old.map(|h| self.space.retire(h)).transpose()?)
+    /// Retired host slots waiting for their readers.
+    pub fn retiring(&self) -> u64 {
+        self.retired.len()
+    }
+
+    fn pop_free(&self) -> Option<u32> {
+        let mut h = self.head.load(Ordering::Acquire);
+        loop {
+            let top = (h as u32).checked_sub(1)?;
+            let next = self.links.get(top as usize)?.load(Ordering::Relaxed);
+            let new = ((h >> 32).wrapping_add(1) << 32) | u64::from(next);
+            match self.head.compare_exchange_weak(h, new, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    self.free.fetch_sub(1, Ordering::AcqRel);
+                    return Some(top);
+                }
+                Err(now) => h = now,
             }
+        }
+    }
+
+    fn push_free(&self, slot: u32) {
+        let Some(link) = self.links.get(slot as usize) else { return };
+        let mut h = self.head.load(Ordering::Acquire);
+        loop {
+            link.store(h as u32, Ordering::Relaxed);
+            let new = ((h >> 32).wrapping_add(1) << 32) | (u64::from(slot) + 1);
+            match self.head.compare_exchange_weak(h, new, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    self.free.fetch_add(1, Ordering::AcqRel);
+                    return;
+                }
+                Err(now) => h = now,
+            }
+        }
+    }
+
+    fn entry(&self, index: u32) -> Result<&AtomicU64, SlotError> {
+        self.entries.get(index as usize).ok_or(SlotError::GuestIndex(index))
+    }
+
+    fn slot_offset(&self, slot: u32) -> u64 {
+        self.first + u64::from(slot) * self.stride
+    }
+
+    /// The guest writes `index` (any thread): returns where the new descriptor goes. On error (`Exhausted`, `Race`,
+    /// `GuestIndex`) the index keeps its old contents and handle. Wait-free apart from the free-stack pop.
+    pub fn write(&self, index: u32) -> Result<GuestWrite, SlotError> {
+        let entry = self.entry(index)?;
+        let cur = entry.load(Ordering::SeqCst);
+        let (generation, host) = unpack(cur);
+        let done = self.done.load(Ordering::Acquire);
+        let in_place = host.filter(|&h| self.reads.get(h as usize).is_some_and(|r| r.load(Ordering::SeqCst) <= done));
+        let (slot, old) = match in_place {
+            Some(h) => (h, None),
+            None => (self.pop_free().ok_or(SlotError::Exhausted(Vec::new()))?, host),
         };
-        let generation = e.generation.wrapping_add(1);
-        self.entries[index as usize] = GuestEntry { host: Some(slot), generation };
-        Ok(GuestWrite { handle: GuestDesc { index, generation }, slot, offset: self.space.offset(slot)?, renamed })
+        let generation = generation.wrapping_add(1);
+        if entry.compare_exchange(cur, pack(generation, Some(slot)), Ordering::SeqCst, Ordering::Relaxed).is_err() {
+            if old.is_some() || host.is_none() {
+                self.push_free(slot);
+            }
+            return Err(SlotError::Race);
+        }
+        let renamed = old.map(|o| self.retire(o));
+        Ok(GuestWrite { handle: GuestDesc { index, generation }, slot: DescSlot { index: slot, generation: 0 }, offset: self.slot_offset(slot), renamed })
+    }
+
+    /// Puts `slot` in the retired ring; returns the submission it waits for.
+    fn retire(&self, slot: u32) -> u64 {
+        let seq = self.reads.get(slot as usize).map_or(0, |r| r.load(Ordering::SeqCst));
+        // Each slot is in the ring at most once and the ring holds every slot: the push cannot fail.
+        let _ = self.retired.push(slot);
+        seq
     }
 
     /// `CopyDescriptors` of one index: `dst` is written (see [`GuestSlotTable::write`]); returns the host slot to copy
     /// from (still holding `src`'s contents: a rename only retires behind the GPU) and the write. `src == dst` and an
     /// unwritten `src` are `GuestIndex`.
-    pub fn copy(&mut self, src: u32, dst: u32) -> Result<(DescSlot, GuestWrite), SlotError> {
-        let from = self.entry(src)?.host.filter(|_| src != dst).ok_or(SlotError::GuestIndex(src))?;
-        Ok((from, self.write(dst)?))
+    pub fn copy(&self, src: u32, dst: u32) -> Result<(DescSlot, GuestWrite), SlotError> {
+        let (_, from) = unpack(self.entry(src)?.load(Ordering::Acquire));
+        let from = from.filter(|_| src != dst).ok_or(SlotError::GuestIndex(src))?;
+        Ok((DescSlot { index: from, generation: 0 }, self.write(dst)?))
     }
 
-    /// The current contents of `index`: its handle and host slot; `None` when never written or cleared.
+    /// The current contents of `index`: its handle and host slot; `None` when never written or cleared. One
+    /// `Acquire` load, wait-free, any thread.
     pub fn resolve(&self, index: u32) -> Option<(GuestDesc, DescSlot)> {
-        let e = self.entries.get(index as usize)?;
-        e.host.map(|h| (GuestDesc { index, generation: e.generation }, h))
+        let (generation, host) = unpack(self.entries.get(index as usize)?.load(Ordering::Acquire));
+        host.map(|h| (GuestDesc { index, generation }, DescSlot { index: h, generation: 0 }))
     }
 
-    fn current(&self, h: GuestDesc) -> Result<DescSlot, SlotError> {
-        let e = self.entry(h.index)?;
-        e.host.filter(|_| e.generation == h.generation).ok_or(SlotError::GuestStale(h))
+    fn current(&self, h: GuestDesc) -> Result<u32, SlotError> {
+        let (generation, host) = unpack(self.entry(h.index)?.load(Ordering::SeqCst));
+        host.filter(|_| generation == h.generation).ok_or(SlotError::GuestStale(h))
     }
 
     /// Host heap offset of `h`'s contents; `GuestStale` once the index was overwritten or cleared.
     pub fn offset(&self, h: GuestDesc) -> Result<u64, SlotError> {
-        self.space.offset(self.current(h)?)
+        self.current(h).map(|s| self.slot_offset(s))
     }
 
-    /// Records that the submission signalling `point` reads `h` (a later overwrite then renames).
-    pub fn used_at(&mut self, h: GuestDesc, point: Point) -> Result<(), SlotError> {
+    /// Host heap offset of a slot handed out by this table.
+    pub fn slot_offset_of(&self, slot: DescSlot) -> u64 {
+        self.slot_offset(slot.index)
+    }
+
+    /// Owner only: records that submission `seq` (from 1, increasing) reads `h`, so a later overwrite renames.
+    /// Stamps first, then re-checks the handle: a write that raced in is reported as `GuestStale`.
+    pub fn used_at(&self, h: GuestDesc, seq: u64) -> Result<(), SlotError> {
         let slot = self.current(h)?;
-        self.space.used_at(slot, point)
-    }
-
-    /// The guest drops `index`'s contents; its host slot retires behind its uses. Returns that condition (`NOW` when
-    /// nothing was written).
-    pub fn clear(&mut self, index: u32) -> Result<RetireAt, SlotError> {
-        let e = self.entry(index)?;
-        let at = e.host.map(|h| self.space.retire(h)).transpose()?.unwrap_or(RetireAt::NOW);
-        self.entries[index as usize] = GuestEntry { host: None, generation: e.generation.wrapping_add(1) };
-        Ok(at)
-    }
-
-    /// Frees host slots whose readers completed and remembers `done`, so a later overwrite of a slot whose readers
-    /// all completed rewrites it in place; returns how many were freed. A query, never a wait.
-    pub fn retire_completed(&mut self, done: &Completed) -> usize {
-        for q in (0..MAX_QUEUES as u8).filter_map(QueueId::new) {
-            self.done.observe(q, done.get(q));
+        if let Some(r) = self.reads.get(slot as usize) {
+            r.fetch_max(seq, Ordering::SeqCst);
         }
-        self.space.retire_completed(done)
+        if self.current(h)? != slot {
+            return Err(SlotError::GuestStale(h));
+        }
+        Ok(())
+    }
+
+    /// The guest drops `index`'s contents; its host slot retires behind its readers. Returns the submission it waits
+    /// for (0: free at the next poll).
+    pub fn clear(&self, index: u32) -> Result<u64, SlotError> {
+        let entry = self.entry(index)?;
+        let cur = entry.load(Ordering::SeqCst);
+        let (generation, host) = unpack(cur);
+        entry.compare_exchange(cur, pack(generation.wrapping_add(1), None), Ordering::SeqCst, Ordering::Relaxed).map_err(|_| SlotError::Race)?;
+        Ok(host.map_or(0, |h| self.retire(h)))
+    }
+
+    /// Owner only: publishes `done_seq` (every submission up to it completed), so a later overwrite of a slot whose
+    /// readers all completed rewrites it in place, and frees the retired slots whose readers completed. Returns how
+    /// many were freed. A query, never a wait; no allocation.
+    pub fn retire_completed(&self, done_seq: u64) -> usize {
+        self.done.fetch_max(done_seq, Ordering::AcqRel);
+        let done = self.done.load(Ordering::Acquire);
+        let mut freed = 0;
+        for _ in 0..self.retired.len() {
+            let Some(slot) = self.retired.pop() else { break };
+            let read = self.reads.get(slot as usize).map_or(0, |r| r.load(Ordering::SeqCst));
+            if read <= done {
+                if let Some(r) = self.reads.get(slot as usize) {
+                    r.store(0, Ordering::SeqCst);
+                }
+                self.push_free(slot);
+                freed += 1;
+            } else {
+                let _ = self.retired.push(slot);
+            }
+        }
+        freed
     }
 }
 
@@ -542,7 +718,7 @@ mod tests {
 
     #[test]
     fn guest_indexed_overwrite_renames_in_flight_slots() -> Result<(), SlotError> {
-        let mut t = GuestSlotTable::new(4, SpaceLayout { reserved: 0, size: 32, align: 32, heap_bytes: 6 * 32 })?;
+        let t = GuestSlotTable::new(4, SpaceLayout { reserved: 0, size: 32, align: 32, heap_bytes: 6 * 32 })?;
         assert_eq!((t.len(), t.resolve(2), t.write(4).err()), (4, None, Some(SlotError::GuestIndex(4))));
         let w0 = t.write(2)?;
         assert_eq!((w0.renamed, t.resolve(2)), (None, Some((w0.handle, w0.slot))));
@@ -550,21 +726,20 @@ mod tests {
         let w1 = t.write(2)?;
         assert_eq!((w1.slot, w1.renamed), (w0.slot, None));
         assert_eq!(t.offset(w0.handle), Err(SlotError::GuestStale(w0.handle)));
-        let p = Point { queue: QueueId::MAIN, value: 5 };
-        t.used_at(w1.handle, p)?;
+        t.used_at(w1.handle, 5)?;
         // In flight: the overwrite goes to a fresh host slot; the old one retires behind 5.
         let w2 = t.write(2)?;
         assert_ne!(w2.slot, w1.slot);
-        assert_eq!((w2.renamed, t.space().retiring()), (Some(RetireAt::NOW.after(p)), 1));
-        assert_eq!(t.used_at(w1.handle, p), Err(SlotError::GuestStale(w1.handle)));
+        assert_eq!((w2.renamed, t.retiring()), (Some(5), 1));
+        assert_eq!(t.used_at(w1.handle, 5), Err(SlotError::GuestStale(w1.handle)));
         // CopyDescriptors 2 -> 3 reads 2's host slot; a self-copy or an unwritten source is refused.
         let (from, w3) = t.copy(2, 3)?;
         assert_eq!((from, w3.handle.index()), (w2.slot, 3));
         assert_eq!(t.copy(1, 0).err(), Some(SlotError::GuestIndex(1)));
         assert_eq!(t.copy(3, 3).err(), Some(SlotError::GuestIndex(3)));
-        assert_eq!(t.retire_completed(&done(4)), 0);
-        assert_eq!(t.retire_completed(&done(5)), 1);
-        assert_eq!(t.clear(3)?, RetireAt::NOW);
+        assert_eq!(t.retire_completed(4), 0);
+        assert_eq!(t.retire_completed(5), 1);
+        assert_eq!(t.clear(3)?, 0);
         assert_eq!((t.resolve(3), t.offset(w3.handle)), (None, Err(SlotError::GuestStale(w3.handle))));
         Ok(())
     }
@@ -573,24 +748,53 @@ mod tests {
     /// reuses its host slot in place instead of failing with `Exhausted`; a slot still in flight renames as before.
     #[test]
     fn full_heap_overwrites_in_place_after_completion() -> Result<(), SlotError> {
-        let mut t = GuestSlotTable::new(4, SpaceLayout { reserved: 0, size: 32, align: 32, heap_bytes: 4 * 32 })?;
-        let p = Point { queue: QueueId::MAIN, value: 5 };
+        let t = GuestSlotTable::new(4, SpaceLayout { reserved: 0, size: 32, align: 32, heap_bytes: 4 * 32 })?;
         let mut slots = Vec::new();
         for i in 0..4 {
             let w = t.write(i)?;
-            t.used_at(w.handle, p)?;
+            t.used_at(w.handle, 5)?;
             slots.push(w.slot);
         }
-        assert_eq!(t.space().live(), 4);
+        assert_eq!(t.free_slots(), 0);
         assert!(matches!(t.write(0), Err(SlotError::Exhausted(_))), "in flight, nothing free: a rename cannot fit");
-        assert_eq!(t.retire_completed(&done(5)), 0, "nothing was retiring");
+        assert_eq!(t.retire_completed(5), 0, "nothing was retiring");
         for i in 0..4 {
             let w = t.write(i)?;
             assert_eq!((w.slot, w.renamed), (slots[i as usize], None));
-            t.used_at(w.handle, Point { queue: QueueId::MAIN, value: 6 })?;
+            t.used_at(w.handle, 6)?;
         }
         assert!(matches!(t.write(1), Err(SlotError::Exhausted(_))), "reused slots are in flight again at 6");
-        assert_eq!((t.space().live(), t.space().retiring()), (4, 0));
+        assert_eq!((t.free_slots(), t.retiring()), (0, 0));
+        Ok(())
+    }
+
+    /// Writers on several threads never lose or share a slot: every rename retires, and all slots come back.
+    #[test]
+    fn concurrent_writers_keep_every_slot() -> Result<(), SlotError> {
+        let t = GuestSlotTable::new(64, SpaceLayout { reserved: 0, size: 32, align: 32, heap_bytes: 256 * 32 })?;
+        std::thread::scope(|s| {
+            for k in 0..4u32 {
+                let t = &t;
+                s.spawn(move || {
+                    for round in 0..200u64 {
+                        for i in (k * 16)..(k * 16 + 16) {
+                            if let Ok(w) = t.write(i) {
+                                let _ = t.used_at(w.handle, round + 1);
+                            }
+                        }
+                        if k == 0 {
+                            t.retire_completed(round.saturating_sub(2));
+                        }
+                    }
+                });
+            }
+        });
+        t.retire_completed(u64::MAX);
+        let mut live: Vec<u32> = (0..64).filter_map(|i| t.resolve(i)).map(|(_, s)| s.index()).collect();
+        let n = live.len() as u32;
+        live.sort_unstable();
+        live.dedup();
+        assert_eq!((live.len() as u32, t.free_slots() + n, t.retiring()), (n, t.capacity(), 0), "no slot shared, none lost");
         Ok(())
     }
 
