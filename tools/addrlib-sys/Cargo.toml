@@ -13,7 +13,8 @@ name = "addrlib-oracle"
 path = "src/main.rs"
 
 [dependencies]
-biscuit-stream = { path = "../../crates/stream" }
+# `fault-injection`: `--plant-swizzle-eq` applies the Slice 8 plant's own flip (an oracle tool, never the runtime).
+biscuit-stream = { path = "../../crates/stream", features = ["fault-injection"] }
 
 [build-dependencies]
 cc.workspace = true

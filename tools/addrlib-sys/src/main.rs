@@ -5,7 +5,9 @@
 //!   (BCn `--format` takes pixel dims; else `--bpp` with element dims). Add `--x 3 --y 5 --mip 0` for one element.
 //! - `--emit-equations`: probe the GFX10.3 equation and mip-tail tables (spec 12 §3 E1/E4) and print them as Rust.
 //! - `--sweep-slice4`: run the spec 12 §4 sweep against the pure-equation model in `model.rs`.
-//! - `--sweep-slice8`: run the spec 21 §6 W2 sweep against `biscuit_stream::tile` (`sweep8.rs`).
+//! - `--sweep-slice8`: run the spec 21 §6 W2 sweep against `biscuit_stream::tile` (`sweep8.rs`). `--quick` sweeps a
+//!   small subset; `--plant-swizzle-eq` applies the slice8-load swizzle-eq flip to `tile` and passes (exit 0, `PLANT
+//!   DETECTED`) only when the sweep reports mismatches.
 //!
 //! Options: `--swizzle --format --bpp --width --height --mips --slices --pbx --x --y --mip --slice --gb-addr-config
 //! --revision --threads`.
@@ -54,7 +56,7 @@ fn run() -> Result<bool, String> {
         return sweep::run(chip, threads);
     }
     if flag("--sweep-slice8") {
-        return sweep8::run(chip, threads);
+        return sweep8::run(chip, threads, flag("--quick"), flag("--plant-swizzle-eq"));
     }
     let lib = AddrLib::new(chip)?;
     let surface = SurfaceIn {

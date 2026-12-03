@@ -101,8 +101,10 @@ pub fn device(args: &Args, index: usize, c: &Candidate) -> Res<Outcome> {
         }
         Some(p) => {
             let seen = status == Some(1) && text.lines().any(|line| line.starts_with(p.name()) && line.ends_with("PLANT DETECTED"));
-            let witnessed = seen && (!args.validate || l.loaded >= 1);
-            println!("{}: child exit {status:?}: {}", p.name(), if witnessed { "PLANT DETECTED" } else { "PLANT NOT DETECTED" });
+            // The planted fault is a data fault: the run must stay free of validation reports like its clean twin.
+            let witnessed = seen && clean;
+            let why = if seen && !clean { " (validation reports or no layer)" } else { "" };
+            println!("{}: child exit {status:?}: {}{why}", p.name(), if witnessed { "PLANT DETECTED" } else { "PLANT NOT DETECTED" });
             if witnessed { Outcome::Detected } else { Outcome::NotDetected }
         }
     })

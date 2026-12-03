@@ -56,7 +56,7 @@ pub enum Cli {
 /// Usage text.
 pub const USAGE: &str = "usage: slice4-load [--frames N] [--device <uuid|index|rtx|amd>] [--validate] [--async-queue]
                    [--mode <parity|parity8|render|bench|alloc|all>] [--plant-transfer-hazard] [--plant-staging-reuse]
-                   [--plant-bad-swizzle] [--plant-sample-swap]
+                   [--plant-bad-swizzle] [--plant-sample-swap (with --mode parity8 only)]
 defaults: --frames 2000 --mode all, all devices";
 
 fn parse_device(s: &str) -> Result<DeviceSel, String> {
@@ -126,6 +126,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
             return Err(format!("{flag} takes no value"));
         }
     }
+    if a.plant_sample_swap && a.mode != Mode::Parity8 {
+        return Err("--plant-sample-swap needs --mode parity8".into());
+    }
     Ok(Cli::Run(a))
 }
 
@@ -153,9 +156,9 @@ mod tests {
             plant_transfer_hazard: true,
             plant_staging_reuse: true,
             plant_bad_swizzle: true,
-            plant_sample_swap: true,
+            plant_sample_swap: false,
         };
-        let line = "--frames 50 --device=RTX --validate --async-queue --mode render --plant-transfer-hazard --plant-staging-reuse --plant-bad-swizzle --plant-sample-swap";
+        let line = "--frames 50 --device=RTX --validate --async-queue --mode render --plant-transfer-hazard --plant-staging-reuse --plant-bad-swizzle";
         assert_eq!(p(line), Ok(Cli::Run(want)));
     }
 
@@ -172,5 +175,7 @@ mod tests {
         assert!(p("--bogus").is_err() && p("--validate=1").is_err());
         assert_eq!(p("--help"), Ok(Cli::Help));
         assert!(matches!(p("--mode parity8"), Ok(Cli::Run(Args { mode: Mode::Parity8, .. }))));
+        assert!(matches!(p("--plant-sample-swap --mode parity8"), Ok(Cli::Run(Args { plant_sample_swap: true, .. }))));
+        assert!(p("--plant-sample-swap").is_err() && p("--mode render --plant-sample-swap").is_err());
     }
 }

@@ -8,6 +8,11 @@
 //! (mip, slice) the corners, a block-edge lattice (multiples of 32), every tail texel and 4,096 random elements; 3D visits
 //! z {0, 1, 2^b - 1, 2^b, last} of each level when not enumerated. Fully enumerated surfaces are also checked for
 //! injectivity and bounds. Struck rows must be refused by both sides.
+//!
+//! `--quick`: dims {1, 17, 64, 129}, slices {1, 2}, depths {1, 3}. `--plant-swizzle-eq` (spec 21 §8): `tile`'s addresses
+//! take the flip of `Surface::corrupt_push_words_for_plant`, the one `slice8-load --plant-swizzle-eq` records (an `_X`
+//! mode's XOR word changes, flipping those address bits; an S/D mode's two swapped equation rows swap their address
+//! bits); the run passes only when address mismatches are reported.
 
 use biscuit_addrlib_sys::{ADDRLIB_COMMIT, AddrLib, Chip, Coord, SurfaceIn};
 use biscuit_stream::tile::{self, ChipCfg, Dim, Format, Surface, SwizzleMode, TileError};
@@ -18,6 +23,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const DIMS: [u32; 22] = [1, 2, 3, 4, 5, 7, 16, 17, 63, 64, 65, 127, 128, 129, 250, 256, 1000, 1023, 1024, 2047, 2048, 4096];
 const SLICES: [u32; 3] = [1, 2, 6];
 const DEPTHS: [u32; 7] = [1, 2, 3, 8, 17, 64, 256];
+const QUICK_DIMS: [u32; 4] = [1, 17, 64, 129];
+const QUICK_SLICES: [u32; 2] = [1, 2];
+const QUICK_DEPTHS: [u32; 2] = [1, 3];
 const SAMPLES: [u32; 3] = [2, 4, 8];
 const PBX: [u32; 3] = [0, 0x5A, 0xFF];
 const RANDOM: u32 = 4096;
@@ -102,21 +110,48 @@ fn addr_input(s: &Surface) -> SurfaceIn {
     }
 }
 
-/// Run the sweep; `Ok(true)` when every check passes.
-pub fn run(chip: Chip, threads: usize) -> Result<bool, String> {
+/// The swizzle-eq plant as an address map: the XOR bits and the swapped in-block bits its push words differ in.
+#[derive(Clone, Copy, Default)]
+struct Flip {
+    xor: u64,
+    swap: Option<(usize, usize)>,
+}
+
+impl Flip {
+    fn of(s: &Surface) -> Result<Self, TileError> {
+        let (ex, _) = s.copy_extent(0);
+        let good = s.push_words_ext(0, 0, 0, 0, ex * s.format.bpe(), 64)?;
+        let mut bad = good;
+        s.corrupt_push_words_for_plant(&mut bad);
+        let rows: Vec<usize> = (0..16).filter(|&k| good[16 + k] != bad[16 + k]).collect();
+        Ok(Self { xor: u64::from(good[9] ^ bad[9]), swap: if let [a, b] = rows[..] { Some((a, b)) } else { None } })
+    }
+
+    /// Row `k` of the equation is bit `k` of the in-block offset, which the 64 KiB-aligned base never touches.
+    fn apply(self, a: u64) -> u64 {
+        let a = a ^ self.xor;
+        match self.swap {
+            Some((i, j)) if (a >> i ^ a >> j) & 1 != 0 => a ^ (1 << i | 1 << j),
+            _ => a,
+        }
+    }
+}
+
+/// Run the sweep; `Ok(true)` when every check passes (`plant`: when address mismatches are reported).
+pub fn run(chip: Chip, threads: usize, quick: bool, plant: bool) -> Result<bool, String> {
     let lib = AddrLib::new(chip)?;
     let (tables, struck) = crate::model::probe_keys(&lib, &crate::model::slice8_keys())?;
-    println!("addrlib-oracle --sweep-slice8: Mesa {ADDRLIB_COMMIT}, {chip:?}, {threads} threads");
+    println!("addrlib-oracle --sweep-slice8: Mesa {ADDRLIB_COMMIT}, {chip:?}, {threads} threads{}{}", if quick { ", quick" } else { "" }, if plant { ", plant-swizzle-eq" } else { "" });
+    let (dims, slices, depths): (&[u32], &[u32], &[u32]) = if quick { (&QUICK_DIMS, &QUICK_SLICES, &QUICK_DEPTHS) } else { (&DIMS, &SLICES, &DEPTHS) };
     println!("rows probed {} struck {struck:?}", tables.len());
     let mut stats = Stats::default();
     check_struck(&lib, &struck, &mut stats);
     let mut layouts = Vec::new();
     let mut addr: BTreeMap<[u32; 10], Surface> = BTreeMap::new();
     for (mode, format, dim, samples) in rows() {
-        for w in DIMS {
-            for h in DIMS {
-                let depths: &[u32] = if dim == Dim::D3 { &DEPTHS } else { &SLICES };
-                for &slices in depths {
+        for &w in dims {
+            for &h in dims {
+                for &slices in if dim == Dim::D3 { depths } else { slices } {
                     let mips = match (dim, samples) {
                         (_, 2..) => 1,
                         (Dim::D3, _) => full_chain(w, h, slices),
@@ -149,7 +184,7 @@ pub fn run(chip: Chip, threads: usize) -> Result<bool, String> {
                         if let Some(s) = layouts.get(i) {
                             check_layout(&lib, s, &mut st);
                         } else if let Some(s) = addr.get(i - layouts.len()) {
-                            check_addresses(&lib, s, &mut st);
+                            check_addresses(&lib, s, plant, &mut st);
                         } else {
                             break;
                         }
@@ -175,6 +210,11 @@ pub fn run(chip: Chip, threads: usize) -> Result<bool, String> {
     );
     for e in &s.examples {
         println!("  {e}");
+    }
+    if plant {
+        let seen = s.addr_mismatch > 0;
+        println!("plant-swizzle-eq: {} address mismatches: {}", s.addr_mismatch, if seen { "PLANT DETECTED" } else { "PLANT NOT DETECTED" });
+        return Ok(seen);
     }
     let pass = s.layout_mismatch + s.struck_mismatch + s.addr_mismatch + s.injective_fail + s.errors == 0;
     println!("{}", if pass { "PASS: 0 mismatches" } else { "FAIL" });
@@ -277,9 +317,16 @@ fn edges(n: u32, b: u32) -> Vec<u32> {
     v
 }
 
-fn check_addresses(lib: &AddrLib, s: &Surface, st: &mut Stats) {
+fn check_addresses(lib: &AddrLib, s: &Surface, plant: bool, st: &mut Stats) {
     let tag = format!("{:?} {:?} {:?} {}x{}x{} s{} mips {} pbx {:#x}", s.mode, s.format, s.dim, s.width_px, s.height_px, s.slices, s.samples, s.mips, s.pbx);
     let Ok(l) = s.layout() else { return }; // refusals are judged by the layout check
+    let flip = match plant.then(|| Flip::of(s)).transpose() {
+        Ok(f) => f.unwrap_or_default(),
+        Err(e) => {
+            st.errors += 1;
+            return st.fail(format!("{tag}: plant push words {e:?}"));
+        }
+    };
     st.addr_surfaces += 1;
     let input = addr_input(s);
     let d3 = s.dim == Dim::D3;
@@ -324,7 +371,7 @@ fn check_addresses(lib: &AddrLib, s: &Surface, st: &mut Stats) {
             }
             let oracle: Vec<Coord> = coords.iter().map(|c| Coord { x: c.x, y: c.y, slice: c.slice, mip: c.mip, sample: c.sample }).collect();
             let (want, got) = match (lib.addr_from_coords(&input, &oracle), s.addresses(&coords)) {
-                (Ok(a), Ok(b)) => (a, b),
+                (Ok(a), Ok(b)) => (a, b.into_iter().map(|t| flip.apply(t)).collect::<Vec<_>>()),
                 (a, b) => {
                     st.errors += 1;
                     return st.fail(format!("{tag}: mip {mip} z/slice {z}: addrlib {:?} tile {:?}", a.err(), b.err()));
