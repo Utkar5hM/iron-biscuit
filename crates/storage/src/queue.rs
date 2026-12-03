@@ -210,7 +210,7 @@ impl QueueCore {
         st.live -= 1 + (fired.len() - before);
         self.shared.count(res.err());
         if hr < 0 {
-            let mut req = ErrorRequest { filename: [0; MAX_PATH], request_name: [0; MAX_PATH], request: *raw };
+            let mut req = ErrorRequest { filename: [0; MAX_PATH], request_name: [0; REQUEST_MAX_NAME], request: *raw };
             req.request.name = std::ptr::null();
             for (d, s) in req.filename.iter_mut().zip(path.unwrap_or_default().iter().take(MAX_PATH - 1)) {
                 *d = *s;

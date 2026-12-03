@@ -1,5 +1,5 @@
 //! The guest ABI (spec 21 S1 to S5): GUIDs, HRESULTs and `#[repr(C)]` structs laid out as the public PC DirectStorage
-//! SDK 1.2.3 `dstorage.h` / `dstorageerr.h` **[A]\*** (recalled; see spec 21 §10 for the confirmation status), plus
+//! SDK 1.2.3 `dstorage.h` / `dstorageerr.h` **[A]** (verified, see spec 21 ?10 A2), plus
 //! the project-owned `IBiscuitStorageQueue` and [`BiscuitTile`]. No console layout, IID or selector value is used.
 //!
 //! Request fields are decoded once at enqueue into [`Req`]; a request that fails decoding is still enqueued, already
@@ -25,15 +25,15 @@ pub const E_ABORT: Hresult = 0x8000_4004_u32 as i32;
 pub const E_FAIL: Hresult = 0x8000_4005_u32 as i32;
 /// Invalid argument.
 pub const E_INVALIDARG: Hresult = 0x8007_0057_u32 as i32;
-/// `E_DSTORAGE_INVALID_QUEUE_CAPACITY` [A]\*.
+/// `E_DSTORAGE_INVALID_QUEUE_CAPACITY` [A].
 pub const E_DSTORAGE_INVALID_QUEUE_CAPACITY: Hresult = 0x8924_0003_u32 as i32;
-/// `E_DSTORAGE_END_OF_FILE` [A]\*.
+/// `E_DSTORAGE_END_OF_FILE` [A].
 pub const E_DSTORAGE_END_OF_FILE: Hresult = 0x8924_0007_u32 as i32;
-/// `E_DSTORAGE_REQUEST_TOO_LARGE` [A]\*.
+/// `E_DSTORAGE_REQUEST_TOO_LARGE` [A].
 pub const E_DSTORAGE_REQUEST_TOO_LARGE: Hresult = 0x8924_0008_u32 as i32;
-/// `E_DSTORAGE_INVALID_DESTINATION_SIZE` [A]\*.
+/// `E_DSTORAGE_INVALID_DESTINATION_SIZE` [A].
 pub const E_DSTORAGE_INVALID_DESTINATION_SIZE: Hresult = 0x8924_000F_u32 as i32;
-/// `E_DSTORAGE_QUEUE_CLOSED` [A]\*.
+/// `E_DSTORAGE_QUEUE_CLOSED` [A].
 pub const E_DSTORAGE_QUEUE_CLOSED: Hresult = 0x8924_0010_u32 as i32;
 /// Win32 `ERROR_INVALID_DATA`: corrupt compressed or framed data.
 pub const ERROR_INVALID_DATA: u32 = 13;
@@ -65,22 +65,22 @@ const fn guid(d1: u32, d2: u16, d3: u16, d4: u64) -> Guid {
 
 /// `IUnknown` [A].
 pub const IID_IUNKNOWN: Guid = guid(0x0000_0000, 0x0000, 0x0000, 0xC000_0000_0000_0046);
-/// `IDStorageFactory` [A]\*.
+/// `IDStorageFactory` [A].
 pub const IID_FACTORY: Guid = guid(0x6924_ea0c, 0xc3cd, 0x4826, 0xb10a_f64f_4ed9_27c1);
-/// `IDStorageFile` [A]\*.
+/// `IDStorageFile` [A].
 pub const IID_FILE: Guid = guid(0x5de9_5e7b, 0x955a, 0x4868, 0xa73c_243b_29f4_b8da);
-/// `IDStorageStatusArray` [A]\*.
+/// `IDStorageStatusArray` [A].
 pub const IID_STATUS_ARRAY: Guid = guid(0x8239_7587, 0x7cd5, 0x453b, 0xa02e_3137_9bd6_4656);
-/// `IDStorageQueue` [A]\*.
+/// `IDStorageQueue` [A].
 pub const IID_QUEUE: Guid = guid(0xcfdb_d83f, 0x9e06, 0x4fda, 0x8ea5_6904_2137_f49b);
 /// `IBiscuitStorageQueue`: project-owned (spec 21 S5), not a PC or console interface.
 pub const IID_BISCUIT_QUEUE: Guid = guid(0x3c7e_51a9, 0x0b62, 0x4d18, 0x9f4e_2a61_d07c_85b3);
 
-/// `DSTORAGE_MIN_QUEUE_CAPACITY` [A]\*.
+/// `DSTORAGE_MIN_QUEUE_CAPACITY` [A].
 pub const MIN_QUEUE_CAPACITY: u16 = 0x80;
-/// `DSTORAGE_MAX_QUEUE_CAPACITY` [A]\*.
+/// `DSTORAGE_MAX_QUEUE_CAPACITY` [A].
 pub const MAX_QUEUE_CAPACITY: u16 = 0x2000;
-/// Default staging buffer size [A]\*: 32 MiB.
+/// Default staging buffer size [A]: 32 MiB.
 pub const DEFAULT_STAGING: u64 = 32 << 20;
 
 /// `DSTORAGE_REQUEST_SOURCE_FILE` [A].
@@ -103,7 +103,7 @@ pub const CODEC_ENTROPY: u8 = 0x81;
 /// `IBE0` frame followed by the zlib stream of that frame.
 pub const CODEC_ZLIB_ENTROPY: u8 = 0x82;
 
-/// `DSTORAGE_QUEUE_DESC` [A]\*: 32 bytes.
+/// `DSTORAGE_QUEUE_DESC` [A]: 32 bytes.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct QueueDesc {
@@ -119,7 +119,7 @@ pub struct QueueDesc {
     pub device: *mut core::ffi::c_void,
 }
 
-/// `DSTORAGE_QUEUE_INFO` [A]\*: 40 bytes.
+/// `DSTORAGE_QUEUE_INFO` [A]: 40 bytes.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct QueueInfo {
@@ -131,12 +131,12 @@ pub struct QueueInfo {
     pub request_count_until_auto_submit: u16,
 }
 
-/// `DSTORAGE_REQUEST` [A]\*: 104 bytes. The unions are kept as words and decoded by [`Req::decode`].
+/// `DSTORAGE_REQUEST` [A]: 104 bytes. The unions are kept as words and decoded by [`Req::decode`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct RawRequest {
     /// `DSTORAGE_REQUEST_OPTIONS`: byte 0 the compression format, bytes 1 to 7 reserved; word 1 bit 0 the source
-    /// type, bits 1 to 7 the destination type, bits 8 to 63 reserved.
+    /// type, bits 1 to 7 the destination type, bits 8 to 55 reserved, and bits 56 to 63 padding.
     pub options: [u64; 2],
     /// `DSTORAGE_SOURCE` (file: object, offset, size; memory: pointer, size).
     pub source: [u64; 3],
@@ -175,19 +175,22 @@ pub struct BiscuitTile {
 /// `MAX_PATH`.
 pub const MAX_PATH: usize = 260;
 
-/// `DSTORAGE_ERROR_PARAMETERS_REQUEST` [A]\*.
+/// `DSTORAGE_REQUEST_MAX_NAME` [A].
+pub const REQUEST_MAX_NAME: usize = 64;
+
+/// `DSTORAGE_ERROR_PARAMETERS_REQUEST` [A].
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ErrorRequest {
     /// The file name (UTF-16, NUL-terminated).
     pub filename: [u16; MAX_PATH],
     /// The request name.
-    pub request_name: [u8; MAX_PATH],
+    pub request_name: [u8; REQUEST_MAX_NAME],
     /// The request.
     pub request: RawRequest,
 }
 
-/// `DSTORAGE_ERROR_FIRST_FAILURE` parameters union [A]\*.
+/// `DSTORAGE_ERROR_FIRST_FAILURE` parameters union [A].
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub union ErrorParams {
@@ -197,7 +200,7 @@ pub union ErrorParams {
     pub signal: [u64; 2],
 }
 
-/// `DSTORAGE_ERROR_FIRST_FAILURE` [A]\*.
+/// `DSTORAGE_ERROR_FIRST_FAILURE` [A].
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FirstFailure {
@@ -209,7 +212,7 @@ pub struct FirstFailure {
     pub params: ErrorParams,
 }
 
-/// `DSTORAGE_ERROR_RECORD` [A]\*.
+/// `DSTORAGE_ERROR_RECORD` [A].
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ErrorRecord {
@@ -225,7 +228,7 @@ pub const COMMAND_REQUEST: u32 = 0;
 pub const COMMAND_SIGNAL: u32 = 2;
 
 const _: () = assert!(size_of::<QueueDesc>() == 32 && size_of::<QueueInfo>() == 40 && size_of::<RawRequest>() == 104);
-const _: () = assert!(size_of::<BiscuitTile>() == 32 && size_of::<ErrorRequest>() == 888 && size_of::<ErrorRecord>() == 904);
+const _: () = assert!(size_of::<BiscuitTile>() == 32 && size_of::<ErrorRequest>() == 688 && size_of::<ErrorRecord>() == 704);
 
 /// The codec of a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -343,7 +346,7 @@ impl Req {
             _ => return Err(StorageError::Unsupported), // GDEFLATE and unknown formats
         };
         let word1 = r.options[1];
-        if r.options[0] >> 8 != 0 || word1 >> 8 != 0 {
+        if r.options[0] >> 8 != 0 || word1 & 0x00FF_FFFF_FFFF_FF00 != 0 {
             return Err(StorageError::Unsupported); // a reserved bit may carry a field newer than the pinned release
         }
         let low = |w: u64| w as u32;
