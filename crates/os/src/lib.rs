@@ -13,6 +13,7 @@
 #![cfg(windows)]
 
 pub mod kernelx;
+pub mod mount;
 pub mod task;
 pub mod xmem;
 

@@ -196,6 +196,9 @@ pub(super) unsafe extern "system" fn CreateFileMappingW(
 /// The Win32 contract of `CloseHandle`.
 #[allow(non_snake_case)]
 pub(super) unsafe extern "system" fn CloseHandle(handle: HANDLE) -> i32 {
+    if let Some(closed) = super::file::close(handle) {
+        return closed;
+    }
     let Some(p) = decode(handle) else {
         // SAFETY: a host handle: forwarded unchanged.
         return unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };

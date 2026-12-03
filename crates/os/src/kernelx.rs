@@ -9,6 +9,7 @@
 //! The exact surface is [`register_kernelx`]. A name that is not registered here binds to the loader's fail-loud
 //! trampoline.
 
+mod file;
 mod mem;
 
 use biscuit_loader::{ExportKey, Registry, RegistryError};
@@ -70,18 +71,22 @@ const FORWARDS: &[(&str, &[&str])] = &[
 
 /// Declares `kernelx.dll` as a shim module, the three System32 DLLs it forwards to as forward targets (a guest
 /// import of them traps; only the K2 forwards reach them), and registers the K1 and K2 shims and every K2 forward.
-/// This call is the exact `kernelx` surface.
+/// Also registers the mounted file shims (spec 21 X9). This call is the exact `kernelx` surface.
 pub fn register_kernelx(reg: &mut Registry) -> Result<(), RegistryError> {
     reg.shim(KERNELX)?;
     for dll in [KERNEL32, KERNELBASE, NTDLL] {
         reg.forward_target(dll)?;
     }
-    let shims: [(&str, usize); 10] = [
+    let shims: [(&str, usize); 14] = [
         ("VirtualAlloc2", mem::VirtualAlloc2 as *const () as usize),
         ("VirtualAlloc", mem::VirtualAlloc as *const () as usize),
         ("VirtualFree", mem::VirtualFree as *const () as usize),
         ("CreateFileMappingW", mem::CreateFileMappingW as *const () as usize),
         ("CloseHandle", mem::CloseHandle as *const () as usize),
+        ("CreateFileW", file::CreateFileW as *const () as usize),
+        ("ReadFile", file::ReadFile as *const () as usize),
+        ("WriteFile", file::WriteFile as *const () as usize),
+        ("GetFileSizeEx", file::GetFileSizeEx as *const () as usize),
         ("MapViewOfFile3", mem::MapViewOfFile3 as *const () as usize),
         ("UnmapViewOfFile2", mem::UnmapViewOfFile2 as *const () as usize),
         ("CreateThread", CreateThread as *const () as usize),

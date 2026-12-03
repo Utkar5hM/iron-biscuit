@@ -38,16 +38,16 @@ OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 AMD AddrLib (Mesa, src/amd/addrlib), GFX10.3 64 KiB swizzle equation tables
 ================================================================================================================
 
-Used by:     crates/stream/src/tile/eq_gfx1030.rs (equation masks, pipe/bank and slice XOR patterns, mip-tail slot
-             tables for SW_64KB_S / SW_64KB_D / SW_64KB_R_X at 4, 8 and 16 bytes per element).
+Used by:     crates/stream/src/tile/eq_gfx1030.rs (equation masks, pipe/bank and slice XOR patterns, and mip-tail
+             slots for the Slice 4 and Slice 8 modes, including 1/2-byte elements, 3D and multisample rows).
 Source:      Mesa, https://gitlab.freedesktop.org/mesa/mesa, commit 027a31ca1897149e4a999e5fd5f2dc0b61bfc1b7,
              directory src/amd/addrlib (not vendored; compiled only by tools/addrlib-sys).
 Generated:   `cargo run --release -p biscuit-addrlib-sys -- --emit-equations`, by unit-vector address probes of the
              public AddrLib interface on chip family 0x8f, revision 0x28, gb_addr_config 0x444 (Navi21, RB+). No
              AddrLib source is transcribed; the table values are probe outputs.
-SHA-256:     844388ca2ae61b445ef04a2b9b1c0eba112022755b07a47ffb115aaa63cb8352 (body of the generated file, below its
+SHA-256:     d331fe5301c4426aa3d688ad0e029a7a0f5224d4662b54747391dbb7b95908e4 (body of the generated file, below its
              header, as recorded in that header).
-Provenance:  tier [B] (independent open source with synthetic inputs), confirmed by the Stage 4A oracle sweep.
+Provenance:  tier [B] (independent open source with synthetic inputs), confirmed by the Slice 4 and Slice 8 sweeps.
 License:     MIT (SPDX-License-Identifier: MIT in every AddrLib source file).
 
 Copyright (C) 2007-2026 Advanced Micro Devices, Inc. All rights reserved.
@@ -168,3 +168,42 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+
+================================================================================================================
+miniz_oxide and adler2, Slice 8 zlib verification
+================================================================================================================
+
+Used by:     tools/slice8-load as specified in spec 21, to generate compressed fixtures and check inflation.
+             miniz_oxide uses adler2 for Adler-32. The production inflater is specified from RFC 1950 and RFC 1951.
+Source:      https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide
+             https://github.com/oyvindln/adler2
+License:     miniz_oxide: MIT OR Zlib OR Apache-2.0 (Zlib notice below).
+             adler2: 0BSD OR MIT OR Apache-2.0 (0BSD notice below).
+
+Copyright 2013-2014 RAD Game Tools and Valve Software
+Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC
+Copyright (c) 2020 Frommi
+Copyright (c) 2017-2024 oyvindln
+
+This software is provided 'as-is', without any express or implied warranty. In no event will the authors be held liable for any damages arising from the use of this software.
+
+Permission is granted to anyone to use this software for any purpose, including commercial applications, and to alter it and redistribute it freely, subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not claim that you wrote the original software. If you use this software in a product, an acknowledgment in the product documentation would be appreciated but is not required.
+
+2. Altered source versions must be plainly marked as such, and must not be misrepresented as being the original software.
+
+3. This notice may not be removed or altered from any source distribution.
+
+Copyright (C) Jonas Schievink <jonasschievink@gmail.com>
+
+Permission to use, copy, modify, and/or distribute this software for
+any purpose with or without fee is hereby granted.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.

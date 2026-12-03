@@ -12,7 +12,7 @@ biscuit-loader = { path = "../loader" }
 biscuit-mem = { path = "../mem" }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem", "Win32_System_IO"] }
 
 [features]
 # Planted-fault hooks for the gate harnesses (spec 14 precedent, spec 17 §7.2); never in production builds.
