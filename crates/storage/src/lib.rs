@@ -175,11 +175,14 @@ pub fn register(reg: &mut Registry, sink: Arc<dyn StreamSink>, mount: Arc<dyn Mo
 }
 
 /// Stops the dispatcher (cancelling what has not reached the GPU, waiting for what has), frees its objects and
-/// returns the final report; `None` when nothing was installed.
+/// returns the final report; `None` when nothing was installed. Entries a queue holds unsubmitted are submitted then
+/// (spec 21 C3): each request ends `E_ABORT`, each status entry and fence signal fires in enqueue order (a signal
+/// through the sink, still installed). An entry enqueued afterwards ends the same way at once.
 pub fn uninstall() -> Option<Report> {
     let Installed { shared, thread } = RT.lock().unwrap_or_else(PoisonError::into_inner).take()?;
     shared.stop();
     let _ = thread.join();
+    shared.flush_queues();
     Some(shared.report())
 }
 

@@ -9,6 +9,7 @@
 //! marker fires once the prefix reaches its barrier. Pure bookkeeping: no lock, no wait, no Vulkan.
 
 use crate::abi::{Hresult, S_OK};
+use crate::com::ComRef;
 use crate::queue::StatusCore;
 use biscuit_mem::timeline::RetireAt;
 use std::collections::VecDeque;
@@ -19,7 +20,7 @@ pub enum Marker {
     /// `EnqueueStatus(array, index)`.
     Status(Arc<StatusCore>, u32),
     /// `EnqueueSignal(fence, value)`.
-    Signal(u64, u64),
+    Signal(ComRef, u64),
 }
 
 /// A marker whose predecessors all finished.
@@ -27,7 +28,7 @@ pub enum Fired {
     /// Write `hr` (the window's first failure, else `S_OK`) to the entry.
     Status(Arc<StatusCore>, u32, Hresult),
     /// Signal the fence once `after` completed.
-    Signal(u64, u64, RetireAt),
+    Signal(ComRef, u64, RetireAt),
 }
 
 /// The order state of one queue.
@@ -107,7 +108,8 @@ mod tests {
         let s = Arc::new(StatusCore::new(4));
         let (a, b) = (o.push_request(), o.push_request());
         o.push_marker(Marker::Status(s.clone(), 0), &mut f);
-        o.push_marker(Marker::Signal(7, 1), &mut f);
+        // SAFETY: null takes no reference.
+        o.push_marker(Marker::Signal(unsafe { ComRef::new(std::ptr::null_mut()) }, 1), &mut f);
         let c = o.push_request();
         o.push_marker(Marker::Status(s, 1), &mut f);
         assert!(f.is_empty());

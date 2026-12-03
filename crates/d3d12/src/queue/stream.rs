@@ -302,8 +302,13 @@ impl StreamSink for Lanes {
             f.core.lose();
             return Err(SinkError::DeviceLost);
         }
-        // A point even when `after` already retired: a queue `Wait` on this value must carry the lanes' writes.
-        let p = lock(&self.rt.owner).stream_point(&self.rt, &after)?;
+        // A point even when `after` already retired: a queue `Wait` on this value must carry the lanes' writes. A lost
+        // device completes the fence (as every lost fence does), so no guest wait on this value hangs.
+        let p = lock(&self.rt.owner).stream_point(&self.rt, &after).inspect_err(|e| {
+            if *e == SinkError::DeviceLost {
+                f.core.lose();
+            }
+        })?;
         f.core.signal(value, p, self.rt.timelines[p.queue.index()].load(Ordering::Acquire));
         Ok(())
     }

@@ -22,7 +22,7 @@ use biscuit_mem::timeline::RetireAt;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Instant;
 
 /// Largest decoded output of one request (and of the inflated frame of a zlib-then-entropy request).
@@ -146,7 +146,8 @@ type TableReply = Sender<Result<u64, InstallError>>;
 #[derive(Default)]
 struct Inbox {
     jobs: Vec<Job>,
-    cancels: Vec<(usize, u64, u64)>,
+    /// Queue key, mask, value and the number of `jobs` posted before the cancel (later ones are not cancelled).
+    cancels: Vec<(usize, u64, u64, usize)>,
     decoded: Vec<(u64, Result<Decoded, StorageError>, Instant)>,
     tables: Vec<(u32, u32, Vec<u32>, TableReply)>,
     stop: bool,
@@ -164,6 +165,8 @@ pub struct Shared {
     stats: Mutex<Stats>,
     stopped: AtomicBool,
     staging: AtomicU64,
+    /// Every queue created on this runtime (flushed by [`Shared::flush_queues`]).
+    queues: Mutex<Vec<Weak<QueueCore>>>,
     #[cfg(feature = "fault-injection")]
     delay: Mutex<Option<(u64, u64, u32)>>,
 }
@@ -213,7 +216,8 @@ impl Shared {
     pub fn post_cancel(&self, key: usize, mask: u64, value: u64) {
         self.post(|ib| {
             if let Some(ib) = ib {
-                ib.cancels.push((key, mask, value));
+                let posted = ib.jobs.len();
+                ib.cancels.push((key, mask, value, posted));
             }
         });
     }
@@ -261,6 +265,22 @@ impl Shared {
                 ib.stop = true;
             }
         });
+    }
+
+    /// Tracks a new queue for [`Shared::flush_queues`].
+    pub fn track(&self, q: &Arc<QueueCore>) {
+        let mut v = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+        v.retain(|w| w.strong_count() > 0);
+        v.push(Arc::downgrade(q));
+    }
+
+    /// After [`Shared::stop`]: submits what every queue still holds, so its requests end cancelled and its status
+    /// entries and signals fire in enqueue order.
+    pub fn flush_queues(&self) {
+        let queues: Vec<Arc<QueueCore>> = self.queues.lock().unwrap_or_else(PoisonError::into_inner).iter().filter_map(Weak::upgrade).collect();
+        for q in queues {
+            q.submit();
+        }
     }
 
     /// Loads an entropy table on the dispatcher thread.
@@ -435,6 +455,7 @@ pub fn start(sink: Arc<dyn StreamSink>, mount: Arc<dyn Mount>) -> Result<(Arc<Sh
         stats: Mutex::new(stats),
         stopped: AtomicBool::new(false),
         staging: AtomicU64::new(0),
+        queues: Mutex::new(Vec::new()),
         #[cfg(feature = "fault-injection")]
         delay: Mutex::new(None),
     });
@@ -448,11 +469,14 @@ impl Engine {
     fn run(mut self) {
         loop {
             let ib = std::mem::take(&mut *self.sh.inbox());
+            let first = self.next;
             for j in ib.jobs {
                 self.add(j);
             }
-            for (key, mask, value) in ib.cancels {
-                self.cancel(|j| j.q.key() == key && j.req.tag & mask == value);
+            for (key, mask, value, posted) in ib.cancels {
+                // Only requests submitted before the cancel: the ids of this batch are `first..` in posting order.
+                let last = first + posted as u64;
+                self.cancel(|id, j| id < last && j.q.key() == key && j.req.tag & mask == value);
             }
             for (id, r, t) in ib.decoded {
                 sample(&mut self.sh.stats().decode, t);
@@ -463,7 +487,7 @@ impl Engine {
             }
             if ib.stop || self.stopping {
                 self.stopping = true;
-                self.cancel(|_| true);
+                self.cancel(|_, _| true);
             }
             for d in std::mem::take(&mut self.done) {
                 self.read_done(d);
@@ -475,17 +499,22 @@ impl Engine {
             if self.stopping && self.jobs.is_empty() && (self.gpu.idle() || self.lost) {
                 break;
             }
-            let busy = !self.gpu.idle() || self.jobs.values().any(|j| matches!(j.st, St::Ready | St::Gpu(..)));
-            self.io.wait(if self.releasable() { 0 } else if busy { 1 } else { u32::MAX }, &mut self.done);
+            // Reads that failed at once wait in `done` with no packet behind them: collect them without blocking.
+            let now = self.releasable() || !self.done.is_empty();
+            let busy = !self.gpu.idle() || self.io.backlog() || self.jobs.values().any(|j| matches!(j.st, St::Ready | St::Gpu(..)));
+            self.io.wait(if now { 0 } else if busy { 1 } else { u32::MAX }, &mut self.done);
         }
-        // Exit: no request may be posted after this point without being cancelled by the poster.
-        let rest = {
+        // Exit: no request or table may be posted after this point without being refused by the poster.
+        let (rest, tables) = {
             let mut ib = self.sh.inbox();
             ib.closed = true;
-            std::mem::take(&mut ib.jobs)
+            (std::mem::take(&mut ib.jobs), std::mem::take(&mut ib.tables))
         };
         for j in rest {
             j.finish(Err(StorageError::Cancelled));
+        }
+        for (.., reply) in tables {
+            let _ = reply.send(Err(InstallError::Installed));
         }
         self.pool.join();
         // SAFETY: every lane batch retired (or the device is lost): the loop exits only then.
@@ -526,8 +555,8 @@ impl Engine {
         j.finish(res);
     }
 
-    fn cancel(&mut self, hit: impl Fn(&Job) -> bool) {
-        let ids: Vec<u64> = self.jobs.iter().filter(|(_, j)| hit(j)).map(|(&id, _)| id).collect();
+    fn cancel(&mut self, hit: impl Fn(u64, &Job) -> bool) {
+        let ids: Vec<u64> = self.jobs.iter().filter(|&(&id, j)| hit(id, j)).map(|(&id, _)| id).collect();
         for id in ids {
             let Some(j) = self.jobs.get_mut(&id) else { continue };
             match j.st {
@@ -642,6 +671,7 @@ impl Engine {
                         self.end(id, Err(StorageError::Io(crate::abi::ERROR_INVALID_HANDLE)));
                         continue;
                     };
+                    let file = file.clone();
                     let (offset, len) = (*offset, *len);
                     let buf = match direct {
                         Some(d) => d,
@@ -656,7 +686,7 @@ impl Engine {
                     let mut now = Vec::new();
                     // SAFETY: an open overlapped handle (the mount contract, kept open by the file core the job holds);
                     // `buf` is the job's own buffer (never moved while reading) or the guest destination.
-                    match unsafe { self.io.start(Read { key: id, file: handle, offset, buf, len }, &mut now) } {
+                    match unsafe { self.io.start(Read { key: id, file: handle, port: &file.port, offset, buf, len }, &mut now) } {
                         Ok(()) => {
                             self.reads += 1;
                             self.read_bytes += u64::from(len);

@@ -10,7 +10,7 @@
 
 use crate::StorageError;
 use crate::abi::*;
-use crate::com::{Iface, Obj, hand_out, query_interface, unknown};
+use crate::com::{ComRef, Iface, Obj, hand_out, query_interface, unknown};
 use crate::engine::{Job, Shared};
 use crate::file;
 use crate::order::{Fired, Marker, Order};
@@ -88,7 +88,8 @@ unsafe extern "system" fn get_hresult(this: *mut c_void, index: u32) -> Hresult 
 enum Item {
     Request(Box<(Result<crate::abi::Req, StorageError>, Raw<RawRequest>)>),
     Status(Arc<StatusCore>, u32),
-    Signal(u64, u64),
+    /// The fence keeps a reference until its signal ran.
+    Signal(ComRef, u64),
 }
 
 struct QState {
@@ -151,7 +152,8 @@ impl QueueCore {
             }
             st.live += 1;
             st.pending.push(item);
-            if st.pending.len() >= self.half() {
+            // After uninstall nothing would submit it: it ends at once (a request cancelled, a marker in order).
+            if st.pending.len() >= self.half() || self.shared.stopped() {
                 self.submit_locked(&mut st, &mut jobs, &mut fired);
             }
         }
@@ -240,10 +242,11 @@ impl QueueCore {
             match f {
                 Fired::Status(a, i, hr) => a.complete(i, hr),
                 Fired::Signal(fence, value, after) => {
-                    if let Err(e) = self.shared.sink.fence(fence, value, after) {
+                    // `fence` holds its reference through the sink call and releases it here.
+                    if let Err(e) = self.shared.sink.fence(fence.raw(), value, after) {
                         let e = StorageError::from(e);
                         self.shared.count(Some(e));
-                        self.fail(e.hresult(), COMMAND_SIGNAL, Some(ErrorParams { signal: [fence, value] }));
+                        self.fail(e.hresult(), COMMAND_SIGNAL, Some(ErrorParams { signal: [fence.raw(), value] }));
                     }
                 }
             }
@@ -251,7 +254,7 @@ impl QueueCore {
     }
 
     /// Submits everything pending.
-    fn submit(self: &Arc<Self>) {
+    pub fn submit(self: &Arc<Self>) {
         let (mut jobs, mut fired) = (Vec::new(), Vec::new());
         self.submit_locked(&mut self.lock(), &mut jobs, &mut fired);
         self.dispatch(&mut jobs, &mut fired);
@@ -367,7 +370,8 @@ unsafe extern "system" fn enqueue_status(this: *mut c_void, array: *mut c_void, 
 
 unsafe extern "system" fn enqueue_signal(this: *mut c_void, fence: *mut c_void, value: u64) {
     if let Some(q) = core(this) {
-        q.enqueue(Item::Signal(fence as u64, value));
+        // SAFETY: guest contract: `fence` is null or a live `ID3D12Fence`.
+        q.enqueue(Item::Signal(unsafe { ComRef::new(fence) }, value));
     }
 }
 
@@ -480,8 +484,10 @@ unsafe extern "system" fn create_queue(this: *mut c_void, desc: *const QueueDesc
     }
     let st = QState { pending: Vec::new(), order: Order::default(), live: 0, closed: false, failures: 0, first: None };
     let q = QueueCore { shared: sh.clone(), desc: (d.source_type, d.capacity, d.priority), state: Mutex::new(st), space: Condvar::new(), event: Raw(event) };
+    let q = Arc::new(q);
+    sh.track(&q);
     // SAFETY: guest contract.
-    unsafe { hand_out::<Queue>(Obj::create(Queue(Arc::new(q))), riid, out) }
+    unsafe { hand_out::<Queue>(Obj::create(Queue(q)), riid, out) }
 }
 
 unsafe extern "system" fn open_file(this: *mut c_void, path: *const u16, riid: *const Guid, out: *mut *mut c_void) -> Hresult {

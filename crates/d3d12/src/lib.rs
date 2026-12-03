@@ -93,7 +93,7 @@ fn target_caps(dev: &Device) -> TargetCaps {
 }
 
 /// Installs the runtime over `dev` and the guest window of `xmem`.
-pub fn install(dev: Device, xmem: Arc<Xmem>, cfg: Config) -> Result<(), InstallError> {
+pub fn install(dev: Device, xmem: Arc<Xmem>, mut cfg: Config) -> Result<(), InstallError> {
     let _lifecycle = LIFECYCLE.lock().unwrap_or_else(PoisonError::into_inner);
     let mut slot = RT.write().unwrap_or_else(PoisonError::into_inner);
     if slot.is_some() {
@@ -103,9 +103,10 @@ pub fn install(dev: Device, xmem: Arc<Xmem>, cfg: Config) -> Result<(), InstallE
     if !dev.caps.sparse_aliased {
         return Err(InstallError::Gpu(biscuit_gpu::Error::Invalid("sparseResidencyAliased is not supported")));
     }
-    // Checked before anything is created (spec 21 X10).
-    for dir in std::iter::once(&cfg.l1_dir).chain(&cfg.l2_dir) {
-        outside_source_tree(dir, PathRole::Cache).map_err(InstallError::Refused)?;
+    // Checked before anything is created (spec 21 X10); the checked, resolved paths are the ones used.
+    cfg.l1_dir = outside_source_tree(&cfg.l1_dir, PathRole::Cache).map_err(InstallError::Refused)?;
+    if let Some(dir) = &cfg.l2_dir {
+        cfg.l2_dir = Some(outside_source_tree(dir, PathRole::Cache).map_err(InstallError::Refused)?);
     }
     let l1 = Arc::new(L1Cache::open(&cfg.l1_dir).map_err(InstallError::Cache)?);
     // Built in order, each undone on a later failure: descriptor objects drop themselves, the compiler is shut down,

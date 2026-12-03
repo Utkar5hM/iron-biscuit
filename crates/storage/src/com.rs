@@ -115,3 +115,45 @@ pub unsafe fn hand_out<T: Iface>(obj: *mut c_void, riid: *const Guid, out: *mut 
     unsafe { release::<T>(obj) };
     hr
 }
+
+/// One reference to a guest COM object this crate does not own (the fence of `EnqueueSignal`): `AddRef` when taken,
+/// `Release` when dropped, through the object's own `IUnknown` slots.
+pub struct ComRef(*mut c_void);
+
+// SAFETY: COM objects handed to a free-threaded API may be referenced and released from any thread.
+unsafe impl Send for ComRef {}
+// SAFETY: as above; only the pointer value is read.
+unsafe impl Sync for ComRef {}
+
+type Unknown = unsafe extern "system" fn(*mut c_void) -> u32;
+
+impl ComRef {
+    /// Takes a reference to `p` (none for null).
+    ///
+    /// # Safety
+    /// `p` is null or a live COM object pointer.
+    pub unsafe fn new(p: *mut c_void) -> Self {
+        // SAFETY: caller contract; slot 1 is `AddRef`.
+        unsafe { Self::call(p, 1) };
+        Self(p)
+    }
+
+    /// The object pointer.
+    pub fn raw(&self) -> u64 {
+        self.0 as u64
+    }
+
+    unsafe fn call(p: *mut c_void, slot: usize) {
+        if !p.is_null() {
+            // SAFETY: caller contract: a COM object starts with its vtable pointer; slots 1 and 2 are `IUnknown`'s.
+            unsafe { std::mem::transmute::<usize, Unknown>(*(*p.cast::<*const usize>()).add(slot))(p) };
+        }
+    }
+}
+
+impl Drop for ComRef {
+    fn drop(&mut self) {
+        // SAFETY: the reference taken by `new`; slot 2 is `Release`.
+        unsafe { Self::call(self.0, 2) };
+    }
+}

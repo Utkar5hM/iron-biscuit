@@ -5,10 +5,13 @@
 //! looked up at run time, so a system without them falls back instead of failing to load.
 //!
 //! Both backends have one waker the queues and the codec pool use to interrupt [`Io::wait`]. Reads complete in any
-//! order; each carries the caller's key. A cancelled read completes with `ERROR_OPERATION_ABORTED`.
+//! order; each carries the caller's key. A cancelled read completes with `ERROR_OPERATION_ABORTED`. A read built into
+//! the ring stays queued there until a `SubmitIoRing` succeeds: a failed submit is retried by every later call
+//! ([`Io::backlog`]), so a buffer is never released under a queued entry.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     HIORING, IORING_BUFFER_REF, IORING_BUFFER_REF_0, IORING_CAPABILITIES, IORING_CQE, IORING_CREATE_FLAGS, IORING_FEATURE_SET_COMPLETION_EVENT,
@@ -23,13 +26,18 @@ pub const ERROR_HANDLE_EOF: u32 = 38;
 /// IoRing submission queue entries (reads in flight are capped below it).
 pub const RING_ENTRIES: u32 = 256;
 const CANCEL_KEY: usize = usize::MAX;
+/// Identity of a completion port backend (handle values are reused, port objects are not).
+static PORT_IDS: AtomicU64 = AtomicU64::new(1);
 
 /// One read: `len` bytes at `offset` of `file` into `buf` (which stays valid until its completion).
-pub struct Read {
+pub struct Read<'a> {
     /// Caller key.
     pub key: u64,
     /// An overlapped file handle.
     pub file: HANDLE,
+    /// The port this handle is associated with (0: none), owned by the file object, so a closed handle's value reused
+    /// by a new file starts unassociated.
+    pub port: &'a AtomicU64,
     /// File offset.
     pub offset: u64,
     /// Destination.
@@ -92,12 +100,14 @@ pub struct RingIo {
     done_event: HANDLE,
     wake_event: HANDLE,
     files: HashMap<u64, HANDLE>,
+    /// Entries were built but their `SubmitIoRing` failed.
+    unsubmitted: bool,
 }
 
 /// The completion-port backend.
 pub struct PortIo {
     port: HANDLE,
-    associated: Vec<HANDLE>,
+    id: u64,
     ops: HashMap<u64, Box<Op>>,
 }
 
@@ -162,7 +172,7 @@ impl RingIo {
         }
         // SAFETY: plain calls: two auto-reset events.
         let (done_event, wake_event) = unsafe { (CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()), CreateEventW(std::ptr::null(), 0, 0, std::ptr::null())) };
-        let this = Self { f, ring, done_event, wake_event, files: HashMap::new() };
+        let this = Self { f, ring, done_event, wake_event, files: HashMap::new(), unsubmitted: false };
         // SAFETY: live ring and event.
         if done_event.is_null() || wake_event.is_null() || unsafe { set_event(ring, done_event) } < 0 {
             return None; // `Drop` releases what was created
@@ -172,6 +182,12 @@ impl RingIo {
 
     fn handle(file: HANDLE) -> IORING_HANDLE_REF {
         IORING_HANDLE_REF { Kind: IORING_REF_RAW, Handle: IORING_HANDLE_REF_0 { Handle: file } }
+    }
+
+    /// Submits the entries built since the last successful submit; on failure they stay queued for the next try.
+    fn flush(&mut self) {
+        // SAFETY: live ring; no wait.
+        self.unsubmitted = unsafe { (self.f.submit)(self.ring, 0, 0, std::ptr::null_mut()) } < 0;
     }
 }
 
@@ -201,12 +217,14 @@ impl Drop for PortIo {
 impl Io {
     /// IoRing when available, else the completion port; `None` when neither can be created.
     pub fn new() -> Option<Self> {
-        if let Some(r) = RingIo::new() {
-            return Some(Self::Ring(r));
-        }
+        RingIo::new().map(Self::Ring).or_else(Self::port)
+    }
+
+    /// The completion-port backend alone.
+    fn port() -> Option<Self> {
         // SAFETY: plain call creating a new port.
         let port = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, std::ptr::null_mut(), 0, 1) };
-        (!port.is_null()).then(|| Self::Port(PortIo { port, associated: Vec::new(), ops: HashMap::new() }))
+        (!port.is_null()).then(|| Self::Port(PortIo { port, id: PORT_IDS.fetch_add(1, Ordering::Relaxed), ops: HashMap::new() }))
     }
 
     /// The backend's name, for reports.
@@ -217,6 +235,11 @@ impl Io {
         }
     }
 
+    /// Ring entries wait for a retried submit: wait no longer than a millisecond.
+    pub fn backlog(&self) -> bool {
+        matches!(self, Self::Ring(r) if r.unsubmitted)
+    }
+
     /// The waker of this backend.
     pub fn waker(&self) -> Waker {
         match self {
@@ -225,12 +248,13 @@ impl Io {
         }
     }
 
-    /// Starts `r`. `Err(None)` when the backend is momentarily full (retry later); `Err(Some(code))` is a failure,
-    /// and an immediate failure of the port backend is reported through `done` instead.
+    /// Starts `r`. `Err(None)` when the backend is momentarily full (retry later); `Err(Some(code))` is a failure
+    /// before anything was queued. An immediate failure of the port backend is reported through `done` instead, and
+    /// a read built into the ring always completes (its submit is retried, [`Io::backlog`]).
     ///
     /// # Safety
     /// `r.file` is an open overlapped file handle and `r.buf` stays valid and untouched until `r.key` completes.
-    pub unsafe fn start(&mut self, r: Read, done: &mut Vec<Done>) -> Result<(), Option<u32>> {
+    pub unsafe fn start(&mut self, r: Read<'_>, done: &mut Vec<Done>) -> Result<(), Option<u32>> {
         match self {
             Self::Ring(ring) => {
                 let buf = IORING_BUFFER_REF { Kind: IORING_REF_RAW, Buffer: IORING_BUFFER_REF_0 { Address: r.buf.cast::<c_void>() } };
@@ -239,19 +263,20 @@ impl Io {
                 if hr < 0 {
                     return Err(None);
                 }
+                // The entry is queued from here on: `buf` must outlive it, so a failed submit is retried, not reported.
                 ring.files.insert(r.key, r.file);
-                // SAFETY: live ring; no wait.
-                let hr = unsafe { (ring.f.submit)(ring.ring, 0, 0, std::ptr::null_mut()) };
-                if hr < 0 { Err(Some(hr_code(hr))) } else { Ok(()) }
+                ring.flush();
+                Ok(())
             }
             Self::Port(p) => {
-                if !p.associated.contains(&r.file) {
-                    // SAFETY: caller contract; associates the handle with our port once.
+                if r.port.load(Ordering::Acquire) != p.id {
+                    // SAFETY: caller contract; associates the handle with our port once (a handle associated with
+                    // another port is refused here).
                     if unsafe { CreateIoCompletionPort(r.file, p.port, 0, 0) }.is_null() {
                         // SAFETY: plain call.
                         return Err(Some(unsafe { GetLastError() }));
                     }
-                    p.associated.push(r.file);
+                    r.port.store(p.id, Ordering::Release);
                 }
                 let mut op = Box::new(Op { ovl: OVERLAPPED::default(), key: r.key, file: r.file });
                 op.ovl.Anonymous.Anonymous.Offset = r.offset as u32;
@@ -276,10 +301,11 @@ impl Io {
             Self::Ring(r) => {
                 if let Some(&file) = r.files.get(&key) {
                     // SAFETY: live ring; the cancel entry names the read's own key.
-                    unsafe {
-                        if (r.f.build_cancel)(r.ring, RingIo::handle(file), key as usize, CANCEL_KEY) >= 0 {
-                            (r.f.submit)(r.ring, 0, 0, std::ptr::null_mut());
-                        }
+                    if unsafe { (r.f.build_cancel)(r.ring, RingIo::handle(file), key as usize, CANCEL_KEY) } >= 0 {
+                        r.unsubmitted = true;
+                    }
+                    if r.unsubmitted {
+                        r.flush();
                     }
                 }
             }
@@ -296,6 +322,9 @@ impl Io {
     pub fn wait(&mut self, ms: u32, done: &mut Vec<Done>) {
         match self {
             Self::Ring(r) => {
+                if r.unsubmitted {
+                    r.flush();
+                }
                 let handles = [r.wake_event, r.done_event];
                 // SAFETY: live events.
                 unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, ms) };
@@ -334,5 +363,50 @@ impl Io {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::IntoRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
+
+    /// Starts one 16-byte read and waits (bounded) for its result.
+    fn read(io: &mut Io, file: HANDLE, port: &AtomicU64, offset: u64) -> Option<Result<u32, u32>> {
+        let mut buf = [0u8; 16];
+        let mut done = Vec::new();
+        // SAFETY: an open overlapped handle; `buf` outlives the read (its result is awaited below).
+        unsafe { io.start(Read { key: 1, file, port, offset, buf: buf.as_mut_ptr(), len: 16 }, &mut done) }.ok()?;
+        for _ in 0..50 {
+            if let Some(d) = done.pop() {
+                return Some(d.result);
+            }
+            io.wait(100, &mut done);
+        }
+        None
+    }
+
+    /// The fallback backend: a read past the end fails (at once or by packet), and a new file object whose handle value
+    /// may be a closed one's reused is associated again, so its read completes.
+    #[test]
+    fn port_backend_eof_and_handle_reuse() -> std::io::Result<()> {
+        let path = std::env::temp_dir().join(format!("biscuit-io-{}.bin", std::process::id()));
+        std::fs::write(&path, [7u8; 64])?;
+        let open = || std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OVERLAPPED).open(&path).map(|f| f.into_raw_handle() as HANDLE);
+        let mut io = Io::port().ok_or_else(std::io::Error::last_os_error)?;
+        let (a, slot) = (open()?, AtomicU64::new(0));
+        let first = (read(&mut io, a, &slot, 0), read(&mut io, a, &slot, 1 << 20));
+        // SAFETY: owned handle, closed once.
+        unsafe { CloseHandle(a) };
+        let (b, slot) = (open()?, AtomicU64::new(0));
+        let reused = read(&mut io, b, &slot, 8);
+        // SAFETY: owned handle, closed once.
+        unsafe { CloseHandle(b) };
+        std::fs::remove_file(&path)?;
+        assert_eq!(first, (Some(Ok(16)), Some(Err(ERROR_HANDLE_EOF))));
+        assert_eq!(reused, Some(Ok(16)), "handle value reused: {}", a == b);
+        Ok(())
     }
 }

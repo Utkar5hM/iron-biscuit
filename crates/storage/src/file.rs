@@ -7,7 +7,7 @@ use crate::com::{Iface, Obj, unknown};
 use biscuit_os::mount::MountError;
 use std::ffi::c_void;
 use std::os::windows::io::IntoRawHandle;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_NAME, GetLastError, HANDLE};
 use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
@@ -43,6 +43,8 @@ pub struct FileCore {
     /// The guest path (for error records).
     pub path: Vec<u16>,
     closed: AtomicBool,
+    /// The completion port the handle is associated with (0: none); it ends with the handle.
+    pub port: AtomicU64,
 }
 
 // SAFETY: a file handle may be used from any thread; reads are issued by the dispatcher only.
@@ -82,7 +84,7 @@ impl Iface for File {
 /// Opens `path` through `mount` and returns a new `IDStorageFile` object.
 pub fn open(mount: &dyn Mount, path: &[u16]) -> Result<*mut c_void, Hresult> {
     let handle = mount.open_read(path).map_err(hresult_from_win32)?;
-    Ok(Obj::create(File(Arc::new(FileCore { handle, path: path.to_vec(), closed: AtomicBool::new(false) }))))
+    Ok(Obj::create(File(Arc::new(FileCore { handle, path: path.to_vec(), closed: AtomicBool::new(false), port: AtomicU64::new(0) }))))
 }
 
 /// The core of a file object the guest passed in a request.

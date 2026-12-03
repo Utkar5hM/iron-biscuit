@@ -110,18 +110,28 @@ fn canonical_existing_prefix(path: &Path) -> io::Result<(PathBuf, Vec<OsString>)
     }
 }
 
+/// A `[workspace]` (or `[workspace.*]`) table anywhere, or a root `workspace = {..}` / `workspace.key = ..` key
+/// before the first table header.
 fn workspace_manifest(manifest: &str) -> bool {
-    manifest.trim_start_matches('\u{feff}').lines().any(|line| {
-        let Some(table) = line.trim_start().strip_prefix('[') else {
-            return false;
-        };
-        let table = table.strip_prefix('[').unwrap_or(table).trim_start();
+    let named = |text: &str, ends: [char; 2]| {
         ["workspace", "\"workspace\"", "'workspace'"].iter().any(|name| {
-            table
-                .strip_prefix(name)
-                .is_some_and(|rest| rest.trim_start().starts_with([']', '.']))
+            text.strip_prefix(name)
+                .is_some_and(|rest| rest.trim_start().starts_with(ends))
         })
-    })
+    };
+    let mut root = true;
+    for line in manifest.trim_start_matches('\u{feff}').lines() {
+        let line = line.trim_start();
+        if let Some(table) = line.strip_prefix('[') {
+            if named(table.strip_prefix('[').unwrap_or(table).trim_start(), [']', '.']) {
+                return true;
+            }
+            root = false;
+        } else if root && named(line, ['=', '.']) {
+            return true;
+        }
+    }
+    false
 }
 
 fn check_ancestors(path: &Path, role: PathRole) -> Result<(), MountError> {
@@ -473,6 +483,15 @@ mod tests {
         assert_eq!(paths_refused() - before, 3);
         assert!(!assets.exists() && !overlay.exists() && !cache.exists());
         Ok(())
+    }
+
+    #[test]
+    fn workspace_manifest_forms() {
+        assert!(workspace_manifest("[ 'workspace' ] # marker"));
+        assert!(workspace_manifest("workspace = { members = [] }"));
+        assert!(workspace_manifest("\"workspace\" .members = [\"a\"]\n[package]"));
+        assert!(!workspace_manifest("[package]\nworkspace = \"..\""));
+        assert!(!workspace_manifest("workspaces = 1"));
     }
 
     #[test]
