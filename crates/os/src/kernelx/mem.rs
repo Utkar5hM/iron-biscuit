@@ -262,5 +262,5 @@ pub(super) unsafe extern "system" fn UnmapViewOfFile2(process: HANDLE, base: *mu
         refuse("UnmapViewOfFile2", base as u64, 0, flags);
         return 0;
     }
-    x.unmap(base as u64).map_or_else(|e| { fail_with(e); 0 }, |()| 1)
+    x.unmap_guest(base as u64).map_or_else(|e| { fail_with(e); 0 }, |()| 1)
 }

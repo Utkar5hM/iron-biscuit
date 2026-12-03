@@ -674,11 +674,23 @@ impl Xmem {
     /// Unmaps the view that starts at `at`, leaving one guest placeholder of its size, and queues the unbinds. A
     /// `DIRTY` page hands its mark to a surviving alias of its physical page, else the mark is dropped (X4).
     pub fn unmap(&self, at: u64) -> Result<(), XmemError> {
+        self.unmap_view(at, true)
+    }
+
+    /// Unmaps a guest view while leaving the frontend's imported host memory mapped for Vulkan.
+    pub(crate) fn unmap_guest(&self, at: u64) -> Result<(), XmemError> {
+        self.unmap_view(at, false)
+    }
+
+    fn unmap_view(&self, at: u64, allow_host: bool) -> Result<(), XmemError> {
         let mut inner = self.lock();
         let inner = &mut *inner;
         inner.in_window(at, PAGE_SIZE)?;
         let region = inner.regions.get_mut(&at).ok_or(XmemError::NotView)?;
         if let Kind::Host { phys: id } = region.kind {
+            if !allow_host {
+                return Err(XmemError::NotView);
+            }
             // SAFETY: a view this engine mapped, under the engine mutex (as below).
             unsafe { inner.window.unmap(at) }.map_err(host)?;
             region.kind = Kind::Placeholder;
