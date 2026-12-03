@@ -30,6 +30,12 @@ pub const N_DESC_DONE: u32 = 8;
 pub const N_READS: u32 = 9;
 /// That `ExecuteCommandLists` returned.
 pub const N_READS_DONE: u32 = 10;
+/// The parts of the `N_RECORD` list just noted: `a` = reset and setup ticks `<< 32` | draw loop ticks, `b` = close ticks.
+pub const N_RECORD_PARTS: u32 = 11;
+/// One frame of the frame loop, start to end: `a` = QPC ticks, `b` = frame index.
+pub const N_FRAME: u32 = 12;
+/// `Create*PipelineState` of every pipeline (they return ready): `a` = QPC ticks.
+pub const N_PREWARM: u32 = 13;
 
 /// Render target edge in texels.
 pub const RT: u32 = 256;

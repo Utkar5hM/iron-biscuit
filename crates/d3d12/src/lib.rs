@@ -156,6 +156,7 @@ pub fn install(dev: Device, xmem: Arc<Xmem>, cfg: Config) -> Result<(), InstallE
         pages: Runtime::page_map(&xmem),
         aliases: Runtime::alias_view(),
         timelines: Default::default(),
+        seen: Default::default(),
         stats: Default::default(),
         owner: Mutex::new(owner),
         samplers: descriptors::SamplerCache::new(if matches!(desc, Descriptors::Push(_)) { descriptors::SAMPLER_CACHE } else { 0 }),

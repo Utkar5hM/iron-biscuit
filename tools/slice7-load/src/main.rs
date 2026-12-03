@@ -154,6 +154,41 @@ fn telemetry(log: &host::Log, r: &Report, frames: u32, native: Option<Vec<f64>>,
         submit.len(),
         ns(log.pso_ticks) / 1.0e6
     );
+    // The same lists split (spec 21 R1 breakdown): reset and setup, the draw loop, close, each per draw.
+    let part = |k: usize| -> (f64, f64) {
+        let mut v: Vec<f64> = log.parts.iter().zip(&log.records).map(|(p, &(_, d))| ns([p.0, p.1, p.2][k]) / d.max(1) as f64).collect();
+        (percentile(&mut v, 50), percentile(&mut v, 99))
+    };
+    let (setup, draws, close) = (part(0), part(1), part(2));
+    let mut frame: Vec<f64> = log.frame_ticks.iter().map(|&t| ns(t) / 1.0e6).collect();
+    let cold_frame = frame.first().copied().unwrap_or(0.0);
+    let cold_lists = (THREADS as usize).min(log.records.len());
+    let cold_record = log.records[..cold_lists].iter().map(|&(t, d)| ns(t) / d.max(1) as f64).fold(0.0, f64::max);
+    println!(
+        "telemetry: record split ns/draw p50 (p99): setup {:.0} ({:.0}) draw loop {:.0} ({:.0}) close {:.0} ({:.0}); frame ms p50 {:.2} p99 {:.2}; cold first use: frame 0 {:.2} ms, its lists {:.0} ns/draw max; prewarm (guest Create*PipelineState) {:.2} ms, runtime create_pso_wait {:.2} ms",
+        setup.0,
+        setup.1,
+        draws.0,
+        draws.1,
+        close.0,
+        close.1,
+        percentile(&mut frame, 50),
+        percentile(&mut frame, 99),
+        cold_frame,
+        cold_record,
+        ns(log.prewarm_ticks) / 1.0e6,
+        r.create_pso_wait_ns as f64 / 1.0e6
+    );
+    println!(
+        "telemetry: skipped work: {} binds elided (state equal to the bound state), {} draws repeated (empty dirty mask), {} calls skipped, {} calls refused, {} lists refused; staged {} bytes ({} commands recorded)",
+        r.binds_elided,
+        r.draws_repeated,
+        r.calls_skipped,
+        r.refused_calls,
+        r.lists_refused,
+        r.staged_bytes,
+        r.commands
+    );
     let (f, ms) = (r.feedback, |n: u64| n as f64 / 1.0e6);
     println!(
         "pipelines: {} built; driver creation feedback hit {} miss {} unknown {}; driver creation time (VkPipelineCreationFeedback duration, valid creations only) total {:.3} ms max {:.3} ms; compiler worker build (modules, layout, vkCreate*Pipelines; lift excluded) total {:.3} ms max {:.3} ms",

@@ -82,6 +82,7 @@ pub fn check(pass: Pass, r: &Report) -> Vec<String> {
             expect(matches!(r.l2_status, L2Status::Loaded(n) if n > 0), format!("the warm pass loaded no L2 bytes: {:?}", r.l2_status));
             expect(f.unknown == 0, format!("the driver gave no valid creation feedback for {} of {built} warm creations: warm hits unproven", f.unknown));
             expect(f.misses == 0, format!("{} of {built} warm creations reported valid feedback without the application-cache hit bit (warm PSO misses)", f.misses));
+            expect(r.record_pso_waits == 0, format!("{} warm draws or dispatches found their pipeline pending (spec 21 R5)", r.record_pso_waits));
         }
     }
     problems

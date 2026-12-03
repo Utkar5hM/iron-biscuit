@@ -323,19 +323,24 @@ fn record_thread(s: &State, t: u32, frame: u32) -> Result<(), Failed> {
     d3d::viewport(l, &[0.0, 0.0, RT as f32, RT as f32, 0.0, 1.0]);
     d3d::scissor(l, &[0, 0, RT as i32, RT as i32]);
     d3d::targets(l, s.rtv, s.dsv);
+    let setup = qpc();
     for k in 0..DRAWS_PER_LIST {
         let d = t * DRAWS_PER_LIST + k;
         d3d::graphics_cbv(l, 0, s.up_va + 256 * u64::from(d));
         d3d::graphics_cbv(l, 1, s.shared_va + REGION + 4 * u64::from(color_word(d)));
         d3d::draw(l, 3);
     }
+    let looped = qpc();
     let closed = d3d::close(l);
-    let ticks = qpc() - from;
+    let end = qpc();
+    let ticks = end - from;
     probe(false);
     hr!(reset.0);
     hr!(reset.1);
     hr!(closed);
     note(N_RECORD, ticks as u64, u64::from(DRAWS_PER_LIST));
+    let part = |a: i64, b: i64| (b - a) as u64 & 0xFFFF_FFFF;
+    note(N_RECORD_PARTS, part(from, setup) << 32 | part(setup, looped), part(looped, end));
     Ok(())
 }
 
@@ -655,6 +660,7 @@ pub fn run(h: &Host2) -> Result<(), Failed> {
     probe_lists(s.device)?;
     let compiled_from = qpc();
     create_pipelines(s)?;
+    note(N_PREWARM, (qpc() - compiled_from) as u64, 0);
     if h.flags & FLAG_PRESENT != 0 {
         hr!(d3d::query(s.qd, &d3d::IID_PRESENT, &mut s.present));
     }
@@ -662,7 +668,9 @@ pub fn run(h: &Host2) -> Result<(), Failed> {
     start_threads(s)?;
     let s = state();
     for frame in 0..h.frames {
+        let from = qpc();
         let go = one_frame(h, s, frame)?;
+        note(N_FRAME, (qpc() - from) as u64, u64::from(frame));
         if frame == 0 {
             note(N_PSO, (qpc() - compiled_from) as u64, 0);
         }
