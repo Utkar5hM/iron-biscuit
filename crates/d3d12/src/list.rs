@@ -327,27 +327,23 @@ fn begin(l: &List, rec: &mut Rec, alloc: *mut c_void, pso: *mut c_void) -> Hresu
     if a.body.kind != l.kind {
         return E_INVALIDARG;
     }
-    rec.drop_alloc();
-    rec.clear();
-    if a.body.recording.swap(true, Ordering::Acquire) {
+    if a.body.recording.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
         return E_INVALIDARG;
     }
+    let Some(cb) = a.body.take() else {
+        a.body.recording.store(false, Ordering::Release);
+        return E_OUTOFMEMORY;
+    };
     a.add_ref();
+    rec.drop_alloc();
+    rec.clear();
     rec.alloc = std::ptr::from_ref(a);
     rec.generation = a.body.generation();
     l.exec.store(0, Ordering::Release);
     // SAFETY: COM contract: null or a pipeline pointer.
     rec.pso = unsafe { Com::<Pso>::from(pso) }.map_or(std::ptr::null(), std::ptr::from_ref);
-    match a.body.take() {
-        Some(cb) => {
-            start_segment(l, rec, cb, 0);
-            S_OK
-        }
-        None => {
-            rec.drop_alloc();
-            E_OUTOFMEMORY
-        }
-    }
+    start_segment(l, rec, cb, 0);
+    S_OK
 }
 
 /// `CreateCommandList` body: a list in the recording state.
@@ -424,18 +420,12 @@ fn end_rendering(l: &List, rec: &mut Rec) {
 
 /// Ends the current segment and starts the next at item `head` (spec 19 D3: an aliased command).
 fn cut(l: &List, rec: &mut Rec, head: u32) -> bool {
+    let Some(cb) = rec.allocator().and_then(Allocator::take) else { return false };
     end_rendering(l, rec);
     // SAFETY: the current buffer is recording, outside rendering.
-    if unsafe { l.rt.dev.device.end_command_buffer(rec.cb) }.is_err() {
-        return false;
-    }
-    match rec.allocator().and_then(Allocator::take) {
-        Some(cb) => {
-            start_segment(l, rec, cb, head);
-            true
-        }
-        None => false,
-    }
+    let ended = unsafe { l.rt.dev.device.end_command_buffer(rec.cb) }.is_ok();
+    start_segment(l, rec, cb, head);
+    ended
 }
 
 /// Begins dynamic rendering on the bound targets (loading what is there) unless already inside it.

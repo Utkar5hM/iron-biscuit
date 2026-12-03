@@ -55,12 +55,10 @@ fn reached(d: &ash::Device, p: Point, sem: u64) -> bool {
     unsafe { d.get_semaphore_counter_value(vk::Semaphore::from_raw(sem)) }.is_ok_and(|v| v >= p.value)
 }
 
-impl FenceCore {
-    /// The highest signalled value whose point completed.
-    pub fn completed(&self, d: &ash::Device) -> u64 {
-        let mut s = lock(&self.state);
-        let (mut done, mut seen) = (s.done, s.seen);
-        s.points.retain(|&(v, p, sem)| {
+impl FenceState {
+    fn poll(&mut self, d: &ash::Device) {
+        let (mut done, mut seen) = (self.done, self.seen);
+        self.points.retain(|&(v, p, sem)| {
             let hit = reached(d, p, sem);
             if hit {
                 done = done.max(v);
@@ -68,9 +66,17 @@ impl FenceCore {
             }
             !hit
         });
-        s.done = done;
-        s.seen = seen;
-        done
+        self.done = done;
+        self.seen = seen;
+    }
+}
+
+impl FenceCore {
+    /// The highest signalled value whose point completed.
+    pub fn completed(&self, d: &ash::Device) -> u64 {
+        let mut s = lock(&self.state);
+        s.poll(d);
+        s.done
     }
 
     /// Binds `v` to `p` (value 0: nothing submitted, so `v` is complete now).
@@ -85,9 +91,9 @@ impl FenceCore {
 
     /// Where value `v` stands.
     pub fn point_for(&self, d: &ash::Device, v: u64) -> Reach {
-        let done = self.completed(d);
-        let s = lock(&self.state);
-        if done >= v {
+        let mut s = lock(&self.state);
+        s.poll(d);
+        if s.done >= v {
             return Reach::Done(s.seen);
         }
         s.points.iter().find(|x| x.0 >= v).map_or(Reach::Unsignalled, |&(_, p, sem)| Reach::At(p, sem))

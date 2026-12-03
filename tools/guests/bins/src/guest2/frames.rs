@@ -624,6 +624,8 @@ fn probe_lists(device: Obj) -> Result<(), Failed> {
     probe(true);
     let stolen = d3d::reset(closed, a);
     let done = d3d::close(open);
+    let retry = d3d::reset(closed, a);
+    let done_retry = d3d::close(closed);
     let mut refused = 0;
     for _ in 0..1024 {
         refused = d3d::reset(open, a);
@@ -638,6 +640,8 @@ fn probe_lists(device: Obj) -> Result<(), Failed> {
     }
     ensure!(stolen == E_INVALIDARG);
     hr!(done);
+    hr!(retry);
+    hr!(done_retry);
     ensure!(refused == E_OUTOFMEMORY);
     hr!(reset);
     Ok(())
