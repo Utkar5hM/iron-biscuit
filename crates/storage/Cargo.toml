@@ -17,6 +17,10 @@ biscuit-stream = { path = "../stream" }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader"] }
 
+[dev-dependencies]
+# Test-only black-box oracle for the clean-room inflater (spec 23); never a runtime dependency.
+miniz_oxide = "0.8"
+
 [features]
 # Planted-fault hooks for the gate harnesses (spec 21 §8; owner amendment: deterministic per-tag request delay); never
 # in production builds.
