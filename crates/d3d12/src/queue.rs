@@ -116,6 +116,11 @@ pub struct GuestQ {
 impl GuestQ {
     /// An owner command buffer (pre copies, transfer halves, present blit), begun.
     fn cb(&mut self, d: &ash::Device) -> Option<vk::CommandBuffer> {
+        if self.spare.is_empty() {
+            // `done` can predate a blocking acquire (present blit): reuse what retired since before the pool grows.
+            // SAFETY: a query (never a wait) of this queue's live timeline semaphore.
+            self.recycle(unsafe { d.get_semaphore_counter_value(self.tl.semaphore()) }.unwrap_or(0));
+        }
         let cb = match self.spare.pop() {
             Some(cb) => cb,
             None => {
@@ -147,12 +152,9 @@ impl GuestQ {
         self.pending.push_back((point.value, cb));
     }
 
-    fn recycle(&mut self, done: &Completed) {
-        while self.pending.front().is_some_and(|&(v, _)| v <= done.get(self.id)) {
-            if let Some((_, cb)) = self.pending.pop_front() {
-                self.spare.push(cb);
-            }
-        }
+    fn recycle(&mut self, done: u64) {
+        let n = self.pending.iter().take_while(|&&(v, _)| v <= done).count();
+        self.spare.extend(self.pending.drain(..n).map(|(_, cb)| cb));
     }
 }
 
@@ -407,7 +409,7 @@ impl Owner {
             t.retire_completed(done_seq);
         }
         for q in &mut self.queues {
-            q.recycle(&done);
+            q.recycle(done.get(q.id));
         }
         if let Some(s) = &mut self.swapchain {
             s.collect(&done);
