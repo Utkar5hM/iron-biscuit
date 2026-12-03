@@ -148,6 +148,8 @@ pub struct XmemStats {
 enum Kind {
     Placeholder,
     View { phys: u32, offset: u64 },
+    /// A device-only view (spec 19 X6): no section, no CPU bytes; the window keeps its host placeholder.
+    Device,
 }
 
 struct Region {
@@ -605,6 +607,25 @@ impl Xmem {
         Err((at, err))
     }
 
+    /// Maps a device-only view over the guest placeholder `[at, at + bytes)` (spec 19 X6): no section and no CPU
+    /// bytes (the host keeps its placeholder), and one `Target::Alloc` bind queued per page for the next boundary.
+    /// [`Xmem::publish`] over it is `NotView` (it is never in the mapped plane); [`Xmem::unmap`] works as for any view.
+    pub fn map_device(&self, at: u64, bytes: u64) -> Result<(), XmemError> {
+        let mut inner = self.lock();
+        inner.in_window(at, bytes)?;
+        let region = inner.regions.get_mut(&at).filter(|g| g.kind == Kind::Placeholder && g.bytes == bytes).ok_or(XmemError::NotPlaceholder)?;
+        region.kind = Kind::Device;
+        if let (Some(first), Ok(pages)) = (GuestPage::containing(at), u32::try_from(bytes >> PAGE_SHIFT)) {
+            self.bitmap.clear_dirty(first, pages);
+        }
+        for i in 0..bytes >> PAGE_SHIFT {
+            if let Some(page) = GuestPage::containing(at + (i << PAGE_SHIFT)) {
+                inner.pending.push(RemapOp { page, to: Target::Alloc });
+            }
+        }
+        Ok(())
+    }
+
     /// Unmaps the view that starts at `at`, leaving one guest placeholder of its size, and queues the unbinds. A
     /// `DIRTY` page hands its mark to a surviving alias of its physical page, else the mark is dropped (X4).
     pub fn unmap(&self, at: u64) -> Result<(), XmemError> {
@@ -612,6 +633,16 @@ impl Xmem {
         let inner = &mut *inner;
         inner.in_window(at, PAGE_SIZE)?;
         let region = inner.regions.get_mut(&at).ok_or(XmemError::NotView)?;
+        if region.kind == Kind::Device {
+            region.kind = Kind::Placeholder;
+            let bytes = region.bytes;
+            for i in 0..bytes >> PAGE_SHIFT {
+                if let Some(page) = GuestPage::containing(at + (i << PAGE_SHIFT)) {
+                    inner.pending.push(RemapOp { page, to: Target::Unbind });
+                }
+            }
+            return Ok(());
+        }
         let Kind::View { phys: id, offset } = region.kind else { return Err(XmemError::NotView) };
         // SAFETY: a view this engine mapped; map and unmap run under the engine mutex, and no boundary (which
         // hands out pointers into views) is alive while we hold it.
