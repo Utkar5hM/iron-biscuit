@@ -183,6 +183,21 @@ pub fn create_allocator(rt: &Arc<Runtime>, kind: GuestQueue) -> Result<*mut c_vo
         unsafe { rt.dev.device.destroy_command_pool(pool, None) };
         return Err(E_OUTOFMEMORY);
     };
+    // A pool's first begun buffer takes the driver's first command memory (measured [M]: about 300 us on the AMD
+    // iGPU, inside the first list's recording). Begin, end and reset one buffer here, so creation pays it: a reset
+    // without RELEASE_RESOURCES lets the pool keep that memory ([A] Vulkan 1.4 vkResetCommandPool).
+    if let Some(&cb) = free.last() {
+        let d = &rt.dev.device;
+        // SAFETY: a buffer of this pool in the initial state, recorded empty and ended; nothing was submitted, so the
+        // pool reset touches no pending buffer.
+        let primed = unsafe { d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).and_then(|()| d.end_command_buffer(cb)) };
+        // SAFETY: as above.
+        if primed.is_err() || unsafe { d.reset_command_pool(pool, vk::CommandPoolResetFlags::empty()) }.is_err() {
+            // SAFETY: nothing of the pool is pending; freeing the pool frees its buffers.
+            unsafe { rt.dev.device.destroy_command_pool(pool, None) };
+            return Err(E_OUTOFMEMORY);
+        }
+    }
     Ok(Com::create(Allocator {
         rt: rt.clone(),
         kind,
