@@ -31,7 +31,7 @@ impl Plant {
 #[derive(Clone, Debug)]
 pub struct Args {
     pub validate: bool,
-    /// `rtx`, `amd`, part of a device name, a position, or empty for every device in turn.
+    /// `rtx`, `amd`, part of a device name, a position, a UUID, or empty for every device in turn.
     pub device: String,
     pub guest: Option<PathBuf>,
     pub plant: Option<Plant>,
@@ -43,7 +43,7 @@ pub enum Cli {
     Help,
 }
 
-pub const USAGE: &str = "usage: slice8-load [--device <rtx|amd|index|name>] [--validate] [--guest PATH]
+pub const USAGE: &str = "usage: slice8-load [--device <rtx|amd|index|name|uuid>] [--validate] [--guest PATH]
                    [--plant <corrupt-stream|source-tree-path|qfot-drop-release|swizzle-eq>]
 defaults: every device in turn (the discrete GPU first), no validation layer
 --validate   run under the Khronos validation layer with synchronization validation (implicit layers off)

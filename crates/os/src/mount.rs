@@ -110,28 +110,153 @@ fn canonical_existing_prefix(path: &Path) -> io::Result<(PathBuf, Vec<OsString>)
     }
 }
 
-/// A `[workspace]` (or `[workspace.*]`) table anywhere, or a root `workspace = {..}` / `workspace.key = ..` key
-/// before the first table header.
+/// Refuse root workspace keys and manifests whose keys cannot be scanned.
 fn workspace_manifest(manifest: &str) -> bool {
-    let named = |text: &str, ends: [char; 2]| {
-        ["workspace", "\"workspace\"", "'workspace'"].iter().any(|name| {
-            text.strip_prefix(name)
-                .is_some_and(|rest| rest.trim_start().starts_with(ends))
-        })
-    };
+    scan_manifest(manifest.trim_start_matches('\u{feff}')).unwrap_or(true)
+}
+
+fn scan_manifest(mut text: &str) -> Option<bool> {
     let mut root = true;
-    for line in manifest.trim_start_matches('\u{feff}').lines() {
-        let line = line.trim_start();
-        if let Some(table) = line.strip_prefix('[') {
-            if named(table.strip_prefix('[').unwrap_or(table).trim_start(), [']', '.']) {
-                return true;
+    loop {
+        text = text.trim_start_matches([' ', '\t', '\r', '\n']);
+        if text.is_empty() {
+            return Some(false);
+        }
+        let line = text.lines().next()?;
+        if line.starts_with('#') {
+            text = &text[line.len()..];
+        } else if let Some(table) = line.strip_prefix('[') {
+            let (key, closing) = match table.strip_prefix('[') {
+                Some(array) => (array, "]]"),
+                None => (table, "]"),
+            };
+            let (first, rest) = toml_key(key)?;
+            let trailing = rest.strip_prefix(closing)?.trim_start_matches([' ', '\t']);
+            if !trailing.is_empty() && !trailing.starts_with('#') {
+                return None;
+            }
+            if first == "workspace" {
+                return Some(true);
             }
             root = false;
-        } else if root && named(line, ['=', '.']) {
-            return true;
+            text = &text[line.len()..];
+        } else {
+            let (first, rest) = toml_key(line)?;
+            let value = rest.strip_prefix('=')?;
+            if root && first == "workspace" {
+                return Some(true);
+            }
+            text = skip_toml_value(&text[line.len() - value.len()..])?;
         }
     }
-    false
+}
+
+fn toml_key(text: &str) -> Option<(String, &str)> {
+    let (first, mut rest) = toml_key_segment(text)?;
+    while let Some(next) = rest.strip_prefix('.') {
+        (_, rest) = toml_key_segment(next)?;
+    }
+    Some((first, rest))
+}
+
+fn toml_key_segment(text: &str) -> Option<(String, &str)> {
+    let text = text.trim_start_matches([' ', '\t']);
+    let (key, rest) = if let Some(body) = text.strip_prefix(['"', '\'']) {
+        let quote = text.chars().next()?;
+        let mut chars = body.chars();
+        let mut key = String::new();
+        loop {
+            let c = chars.next()?;
+            if c == quote {
+                break (key, chars.as_str());
+            }
+            key.push(match c {
+                '\\' if quote == '"' => toml_key_escape(&mut chars)?,
+                '\x00'..='\x08' | '\x0a'..='\x1f' | '\x7f' => return None,
+                c => c,
+            });
+        }
+    } else {
+        let len = text.bytes().take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')).count();
+        if len == 0 {
+            return None;
+        }
+        (text[..len].to_owned(), &text[len..])
+    };
+    Some((key, rest.trim_start_matches([' ', '\t'])))
+}
+
+fn toml_key_escape(chars: &mut std::str::Chars<'_>) -> Option<char> {
+    Some(match chars.next()? {
+        'b' => '\x08',
+        't' => '\t',
+        'n' => '\n',
+        'f' => '\x0c',
+        'r' => '\r',
+        'e' => '\x1b',
+        c @ ('"' | '\\') => c,
+        c @ ('x' | 'u' | 'U') => {
+            let len = match c {
+                'x' => 2,
+                'u' => 4,
+                _ => 8,
+            };
+            let scalar = (0..len).try_fold(0, |n, _| Some(n * 16 + chars.next()?.to_digit(16)?))?;
+            char::from_u32(scalar)?
+        }
+        _ => return None,
+    })
+}
+
+/// Advance past a value so its strings, arrays and inline tables cannot look like manifest keys.
+fn skip_toml_value(mut text: &str) -> Option<&str> {
+    let mut closing = Vec::new();
+    while let Some(&byte) = text.as_bytes().first() {
+        match byte {
+            b'[' => closing.push(b']'),
+            b'{' => closing.push(b'}'),
+            b']' | b'}' => {
+                if closing.pop() != Some(byte) {
+                    return None;
+                }
+            }
+            b'#' => {
+                text = text.split_once('\n').map_or("", |(_, rest)| rest);
+                if closing.is_empty() {
+                    return Some(text);
+                }
+                continue;
+            }
+            b'\n' if closing.is_empty() => return Some(&text[1..]),
+            b'"' | b'\'' => {
+                let quote = char::from(byte);
+                let triple = if byte == b'"' { "\"\"\"" } else { "'''" };
+                let multiline = text.starts_with(triple);
+                let mut chars = text[if multiline { 3 } else { 1 }..].chars();
+                loop {
+                    match chars.next()? {
+                        c if c == quote && !multiline => break,
+                        c if c == quote && chars.as_str().starts_with(&triple[1..]) => {
+                            chars = chars.as_str().trim_start_matches(quote).chars();
+                            break;
+                        }
+                        '\\' if byte == b'"' => {
+                            if chars.next()? == '\n' && !multiline {
+                                return None;
+                            }
+                        }
+                        '\n' if !multiline => return None,
+                        _ => {}
+                    }
+                }
+                text = chars.as_str();
+                continue;
+            }
+            _ => {}
+        }
+        text = &text[text.chars().next()?.len_utf8()..];
+    }
+    closing.is_empty().then_some(text)
 }
 
 fn check_ancestors(path: &Path, role: PathRole) -> Result<(), MountError> {
@@ -492,6 +617,27 @@ mod tests {
         assert!(workspace_manifest("\"workspace\" .members = [\"a\"]\n[package]"));
         assert!(!workspace_manifest("[package]\nworkspace = \"..\""));
         assert!(!workspace_manifest("workspaces = 1"));
+        assert!(workspace_manifest(r#"["\u0077orkspace"]"#));
+        assert!(workspace_manifest(r#"[[ "\U00000077orkspace" . child ]]"#));
+        assert!(workspace_manifest(r#"  "\x77orkspace" . 'members' = []"#));
+        assert!(!workspace_manifest(r#"["work\\space"."quoted\"key"]"#));
+        assert!(!workspace_manifest("text = \"\"\"\n[workspace]\n\"\"\"\n[package]"));
+        assert!(workspace_manifest("array = [\n ['workspace'], # value\n]\n[workspace]"));
+    }
+
+    #[test]
+    fn undecodable_manifest_keys_fail_closed() {
+        for malformed in [
+            r#"["work\qspace"]"#,
+            r#"["work\u123"]"#,
+            r#"["\uD800"]"#,
+            r#"['unterminated]"#,
+            r#""unterminated = 1"#,
+            r#"[valid. "bad\q"]"#,
+            r#"[valid] trailing"#,
+        ] {
+            assert!(workspace_manifest(malformed), "{malformed}");
+        }
     }
 
     #[test]

@@ -20,7 +20,7 @@ use biscuit_gpu::heap::root::RootBackend;
 use biscuit_gpu::{Candidate, Choice, Device};
 use biscuit_guests::GUEST3_EXE;
 use biscuit_guests::slice8::*;
-use biscuit_os::mount::{Mount, MountError, PathRole, clear_mount, install_mount, paths_refused};
+use biscuit_os::mount::{Mount, MountError, PathRole, clear_mount, install_mount, outside_source_tree, paths_refused};
 use biscuit_os::{BasePolicy, LoadOptions, ProcessOptions, Xmem, XmemConfig, clear_xmem, install_xmem};
 use cli::{Args, Cli, Plant};
 use std::path::Path;
@@ -68,7 +68,7 @@ impl Outcome {
 }
 
 /// Every device the selection names, the discrete GPU first.
-fn select(sel: &str) -> Res<Vec<(usize, Candidate)>> {
+fn select(sel: &str) -> Res<Vec<Candidate>> {
     let mut all: Vec<(usize, Candidate)> = biscuit_gpu::list()?.into_iter().enumerate().collect();
     all.sort_by_key(|(_, c)| !c.discrete);
     let words: &[&str] = match sel {
@@ -77,6 +77,9 @@ fn select(sel: &str) -> Res<Vec<(usize, Candidate)>> {
         _ => &[],
     };
     all.retain(|(i, c)| {
+        if sel.len() == 32 && sel.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return device_uuid(c) == sel;
+        }
         let name = c.name.to_ascii_lowercase();
         match sel.parse::<usize>() {
             Ok(at) => at == *i,
@@ -87,7 +90,11 @@ fn select(sel: &str) -> Res<Vec<(usize, Candidate)>> {
     if all.is_empty() {
         return Err(format!("no device matches `{sel}`").into());
     }
-    Ok(all)
+    Ok(all.into_iter().map(|(_, c)| c).collect())
+}
+
+fn device_uuid(c: &Candidate) -> String {
+    c.uuid.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The guest window, uninstalled from the `kernelx` shims on drop.
@@ -236,7 +243,7 @@ fn run_device(args: &Args, c: &Candidate, work: &Path) -> Res<Outcome> {
     let books = xmem.stats();
 
     println!("guest3: result {code}, checks {:?}, HRESULT failures {:?}", log.result, log.hresults);
-    let (mut problems, wrong) = verify::scenarios(&log, &assets, corrupt);
+    let (mut problems, wrong) = verify::scenarios(&log, &assets, args.plant);
     verify::totals(&storage);
     println!(
         "frontend: storage lane submits {} ownership transfers {} | submit waits {} record locks {} | lists refused {} calls refused {} skipped {} | unsignalled waits {} fatal {}",
@@ -299,9 +306,9 @@ fn run_device(args: &Args, c: &Candidate, work: &Path) -> Res<Outcome> {
             verdict(p, assets.corrupted == 2, zlib == 1 && chunk == 1 && problems.is_empty())
         }
         Some(p @ Plant::SwizzleEq) => {
-            let swizzles: Vec<usize> = assets.textures.iter().enumerate().filter(|(_, t)| t.tex.kind == KIND_TILED && t.tex.tile.mode != 0).map(|(i, _)| i).collect();
-            println!("scenario faults/swizzle-eq: dispatches with a corrupted equation {swizzled} | textures differing {} of {} swizzled", wrong.len(), swizzles.len());
-            verdict(p, swizzled > 0, wrong == swizzles)
+            let swizzles = assets.textures.iter().filter(|t| verify::swizzled(&t.tex)).count();
+            println!("scenario faults/swizzle-eq: dispatches with a corrupted equation {swizzled} | textures differing {wrong} of {swizzles} swizzled");
+            verdict(p, swizzled > 0, swizzles > 0 && wrong == swizzles && problems.is_empty())
         }
         Some(Plant::QfotDropRelease) => {
             // The parent decides: only the validator can see an unmatched acquire.
@@ -324,15 +331,22 @@ fn verdict(p: Plant, exercised: bool, detected: bool) -> Outcome {
 
 /// Runs this command for one device in this process.
 fn child(args: &Args) -> Res<Outcome> {
-    let (_, c) = select(&args.device)?.into_iter().next().ok_or("no device")?;
+    let temp = outside_source_tree(std::env::temp_dir(), PathRole::Overlay)?;
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+    let c = select(&args.device)?.into_iter().next().ok_or("no device")?;
     println!("== {} ==", c.name);
-    // The OS temporary directory: outside every source tree (the mount refuses one).
-    let work = std::env::temp_dir().join(format!("biscuit-slice8-load-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work)?;
+    let work = temp.join(format!("biscuit-slice8-load-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&work)?;
     let outcome = if args.plant == Some(Plant::SourceTreePath) { source_tree(&c, &work) } else { run_device(args, &c, &work) };
-    let _ = std::fs::remove_dir_all(&work);
-    outcome
+    let cleanup = work.canonicalize().and_then(|resolved| {
+        if resolved != work {
+            return Err(std::io::Error::other("work directory resolved to a different path"));
+        }
+        std::fs::remove_dir_all(&work)
+    });
+    let outcome = outcome?;
+    cleanup?;
+    Ok(outcome)
 }
 
 fn run(args: &Args) -> Res<Outcome> {
@@ -341,8 +355,8 @@ fn run(args: &Args) -> Res<Outcome> {
     }
     // One device per process, one process at a time.
     let mut worst: Option<Outcome> = None;
-    for (index, c) in select(&args.device)? {
-        let o = parent::device(args, index, &c)?;
+    for c in select(&args.device)? {
+        let o = parent::device(args, &c)?;
         println!("device done: {} {}", c.name, o.name());
         worst = Some(worst.map_or(o, |w| w.max(o)));
     }
