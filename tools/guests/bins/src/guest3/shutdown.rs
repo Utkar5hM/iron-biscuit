@@ -114,7 +114,7 @@ pub fn run(g: &mut Gpu, io: &mut Io, h: &Host3, scenario: u32) -> Result<(), Fai
     quiet()?;
     note(N3_SHUT_QUIET, u64::from(scenario), 1);
     let readback = g.readback;
-    g.run(|_, l| d3d::copy_buffer(l, readback, 0, dst, 0, TOTAL))?;
+    g.copy(readback, dst, TOTAL)?;
     data(D_SHUT, scenario, 0, g.mapped, TOTAL);
     // Released at once: any later storage access to it would be a use after free the validation layer reports.
     d3d::release(dst);

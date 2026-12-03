@@ -12,6 +12,17 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 thread_local! {
     static ARMED: Cell<bool> = const { Cell::new(false) };
+    /// The calling thread's last two [`cpu`] readings, oldest first.
+    static READINGS: Cell<[Option<Reading>; 2]> = const { Cell::new([None; 2]) };
+}
+
+/// One reading of the calling thread's CPU counters; `None` fields are queries that failed.
+#[derive(Clone, Copy)]
+struct Reading {
+    /// `QueryThreadCycleTime`: cycles, not convertible to time (Microsoft Learn).
+    cycles: Option<u64>,
+    /// `GetThreadTimes`: kernel plus user time, 100 ns units.
+    time: Option<u64>,
 }
 
 /// Allocations made by this process's Rust allocator while the calling thread was armed.
@@ -84,19 +95,20 @@ pub struct Log {
     pub records: Vec<(u64, u64)>,
     /// `(setup, draw loop, close)` ticks of every recorded list, in `records` order.
     pub parts: Vec<(u64, u64, u64)>,
-    /// Per frame, the DIRECT work: QPC ticks from record start to submission, and the CPU cycles
-    /// (`QueryThreadCycleTime`) of the frame's recording threads over their lists plus the submitting thread's over
-    /// that span.
-    pub direct: Vec<(u64, u64)>,
-    /// `N_DIRECT` notes that did not follow exactly one `N_THREAD_CPU` per recording thread.
+    /// Per complete frame, the DIRECT work: QPC ticks from record start to submission, and the CPU of the frame's
+    /// recording threads over their lists plus the submitting thread's over that span, as cycles
+    /// (`QueryThreadCycleTime`) and as 100 ns units of thread time (`GetThreadTimes`).
+    pub direct: Vec<(u64, u64, u64)>,
+    /// `N_DIRECT` notes left out of `direct`: not exactly one good `N_THREAD_CPU` per recording thread, or the
+    /// submitting thread's own span failed.
     pub direct_incomplete: u32,
-    /// `N_THREAD_CPU` notes of the frame not yet closed by its `N_DIRECT`: (cycles, notes).
-    pub pending_cpu: (u64, u32),
+    /// Good `N_THREAD_CPU` spans of the frame not yet closed by its `N_DIRECT`: (cycles, 100 ns units, notes).
+    pub pending_cpu: (u64, u64, u32),
     /// `N_THREAD_CPU` notes in all.
     pub thread_cpus: usize,
-    /// Cycles per second of the counter behind `QueryThreadCycleTime` (the TSC), calibrated against the wall clock
-    /// over the run (0: unknown).
-    pub cycles_hz: f64,
+    /// CPU spans (`N_THREAD_CPU` and `N_DIRECT`) whose counter query failed or whose readings did not match the
+    /// guest's cycles: never entered as zero.
+    pub cpu_failed: u32,
     /// Ticks of every frame, in order.
     pub frame_ticks: Vec<u64>,
     /// Ticks the guest's pipeline creations took (they return ready).
@@ -112,21 +124,6 @@ static LOG: Mutex<Option<Log>> = Mutex::new(None);
 static XMEM: AtomicPtr<Xmem> = AtomicPtr::new(std::ptr::null_mut());
 static WINDOW: AtomicPtr<AppWindow> = AtomicPtr::new(std::ptr::null_mut());
 static CLOSED: AtomicBool = AtomicBool::new(false);
-/// The run's start: (wall clock, time stamp counter), to calibrate [`Log::cycles_hz`].
-static START: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
-
-/// The time stamp counter (0 where there is none).
-fn tsc() -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        // SAFETY: `rdtsc` is present on every x86-64 processor.
-        unsafe { core::arch::x86_64::_rdtsc() }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        0
-    }
-}
 
 fn log() -> MutexGuard<'static, Option<Log>> {
     LOG.lock().unwrap_or_else(PoisonError::into_inner)
@@ -144,18 +141,13 @@ pub fn begin(new: Log, xmem: &Xmem, window: Option<&AppWindow>) {
     CLOSED.store(false, Ordering::Release);
     ALLOCS.store(0, Ordering::Relaxed);
     REGIONS.store(0, Ordering::Relaxed);
-    *START.lock().unwrap_or_else(PoisonError::into_inner) = Some((std::time::Instant::now(), tsc()));
 }
 
 /// Ends the run: the log, the allocations seen while armed and the armed regions.
 pub fn finish() -> (Log, u64, u64) {
     XMEM.store(std::ptr::null_mut(), Ordering::Release);
     WINDOW.store(std::ptr::null_mut(), Ordering::Release);
-    let mut log = log().take().unwrap_or_default();
-    if let Some((at, from)) = START.lock().unwrap_or_else(PoisonError::into_inner).take() {
-        let secs = at.elapsed().as_secs_f64();
-        log.cycles_hz = if secs > 0.0 { tsc().wrapping_sub(from) as f64 / secs } else { 0.0 };
-    }
+    let log = log().take().unwrap_or_default();
     (log, ALLOCS.load(Ordering::Relaxed), REGIONS.load(Ordering::Relaxed))
 }
 
@@ -175,19 +167,31 @@ unsafe extern "system" fn note(key: u32, a: u64, b: u64) {
     if matches!(key, N_DESC | N_DESC_DONE | N_READS | N_READS_DONE) {
         return causal::note(key, a, b);
     }
+    // The calling thread's span over its last two `cpu` readings (the guest reads both on the noting thread).
+    let own = match key {
+        N_THREAD_CPU => span(a),
+        N_DIRECT => span(b),
+        _ => None,
+    };
     with(|l| match key {
         N_RESULT => l.result = Some((a, b)),
         N_RECORD => l.records.push((a, b)),
         N_RECORD_PARTS => l.parts.push((a >> 32, a & 0xFFFF_FFFF, b)),
         N_FRAME => l.frame_ticks.push(a),
         N_THREAD_CPU => {
-            l.pending_cpu = (l.pending_cpu.0 + a, l.pending_cpu.1 + 1);
             l.thread_cpus += 1;
+            match own {
+                Some((cycles, time)) => l.pending_cpu = (l.pending_cpu.0 + cycles, l.pending_cpu.1 + time, l.pending_cpu.2 + 1),
+                None => l.cpu_failed += 1,
+            }
         }
         N_DIRECT => {
-            let (threads, n) = std::mem::take(&mut l.pending_cpu);
-            l.direct_incomplete += u32::from(n != THREADS);
-            l.direct.push((a, b + threads));
+            let (cycles, time, n) = std::mem::take(&mut l.pending_cpu);
+            l.cpu_failed += u32::from(own.is_none());
+            match own {
+                Some((c, t)) if n == THREADS => l.direct.push((a, cycles + c, time + t)),
+                _ => l.direct_incomplete += 1,
+            }
         }
         N_PREWARM => l.prewarm_ticks = a,
         N_SUBMIT => l.submits.push(a),
@@ -257,20 +261,66 @@ unsafe extern "system" fn probe(on: u32) {
     ARMED.set(on != 0);
 }
 
-/// The CPU cycles the calling thread has used, user and kernel mode.
-unsafe extern "system" fn cpu() -> u64 {
+/// Reads the calling thread's counters, each query checked.
+fn read_cpu() -> Reading {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::{Threading::GetCurrentThread, WindowsProgramming::QueryThreadCycleTime};
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
         let mut cycles = 0u64;
         // SAFETY: the calling thread's pseudo handle and a writable `u64`.
-        unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) };
-        cycles
+        let cycles = (unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) } != 0).then_some(cycles);
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let [mut created, mut exited, mut kernel, mut user] = [zero; 4];
+        // SAFETY: the calling thread's pseudo handle and four writable `FILETIME`s.
+        let ok = unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) } != 0;
+        let units = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+        Reading { cycles, time: ok.then(|| units(kernel) + units(user)) }
     }
     #[cfg(not(windows))]
     {
-        0
+        Reading { cycles: None, time: None }
     }
+}
+
+/// The calling thread's span over its last two [`cpu`] readings, consumed: `(cycles, 100 ns units)` when all four
+/// queries succeeded and the cycles match `guest` (the span the guest measured), else `None`.
+fn span(guest: u64) -> Option<(u64, u64)> {
+    let [Some(from), Some(to)] = READINGS.try_with(|r| r.replace([None; 2])).ok()? else { return None };
+    let cycles = to.cycles?.checked_sub(from.cycles?)?;
+    let time = to.time?.checked_sub(from.time?)?;
+    (cycles == guest).then_some((cycles, time))
+}
+
+/// The resolution of `GetThreadTimes`: thread time is charged at the clock interrupt, whose period
+/// `GetSystemTimeAdjustment` reports in 100 ns units (`None`: the query failed).
+pub fn cpu_time_tick() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::GetSystemTimeAdjustment;
+        let (mut adjustment, mut increment, mut disabled) = (0u32, 0u32, 0);
+        // SAFETY: three writable locals.
+        let ok = unsafe { GetSystemTimeAdjustment(&mut adjustment, &mut increment, &mut disabled) } != 0;
+        (ok && increment > 0).then_some(u64::from(increment))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// The CPU cycles the calling thread has used, user and kernel mode. A failed query returns the thread's previous
+/// cycles (so the guest's difference cannot wrap) and fails the span that uses it in [`span`].
+unsafe extern "system" fn cpu() -> u64 {
+    let now = read_cpu();
+    READINGS
+        .try_with(|r| {
+            let [_, last] = r.get();
+            r.set([last, Some(now)]);
+            now.cycles.or_else(|| last.and_then(|l| l.cycles)).unwrap_or(0)
+        })
+        .unwrap_or(0)
 }
 
 /// The table of one run.

@@ -31,17 +31,22 @@ fn sample(g: &mut Gpu, list: &[Tex], views: &[Obj; MAX_TEX], pick: impl Fn(&Tex)
     if words == 0 {
         return Ok(());
     }
+    // Descriptors are written before the list (no list is in flight): the recording span holds list calls only.
+    for (i, _) in list.iter().enumerate().filter(|(_, t)| pick(t)) {
+        g.views(i as u32, views[i]);
+    }
     let (sampled, readback) = (g.sampled, g.readback);
     g.run(|g, l| {
-        let mut at = 0;
+        let (mut at, mut dispatches) = (0, 0);
         for (i, t) in list.iter().enumerate().filter(|(_, t)| pick(t)) {
-            g.views(i as u32, views[i]);
             each_plane(t, |m, _, [w, h], slice| {
                 g.sample(l, i as u32, [w, h], m, slice, at);
                 at += w * h;
+                dispatches += 1;
             });
         }
         d3d::copy_buffer(l, readback, 0, sampled, 0, u64::from(words) * 4);
+        dispatches + 1
     })?;
     let mut at = 0;
     for (i, t) in list.iter().enumerate().filter(|(_, t)| pick(t)) {

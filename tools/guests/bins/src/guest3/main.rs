@@ -123,7 +123,12 @@ pub unsafe extern "system" fn guest_entry(table: *const Host3) -> u32 {
         return 0xFFFF_0002;
     }
     HOST.store(table.cast_mut(), SeqCst);
+    let mut f = 0i64;
+    if d3d::QueryPerformanceFrequency(&mut f) != 0 && f > 0 {
+        note(N3_QPF, f as u64, 0);
+    }
     let _ = scenes::run(h);
+    note(N3_LISTS, u64::from(gpu::LISTS.load(SeqCst)), 0);
     let failed = FAILED.load(SeqCst);
     note(N3_RESULT, u64::from(failed), u64::from(CHECKS.load(SeqCst)));
     failed

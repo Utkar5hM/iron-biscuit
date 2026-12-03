@@ -33,8 +33,10 @@ use biscuit_gpu::heap::root::RootBackend;
 use biscuit_gpu::{Candidate, Choice, Device, GuestQueue, Window};
 use biscuit_guests::GUEST2_EXE;
 use biscuit_guests::slice7::*;
+use biscuit_os::mount::{PathRole, outside_source_tree};
 use biscuit_os::{BasePolicy, LoadOptions, Process, ProcessOptions, TRAP_EXIT, Xmem, XmemConfig, clear_xmem, install_xmem};
 use cli::{Args, Backend, Cli, Plant};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -156,13 +158,15 @@ fn dropped_samples(log: &host::Log, frames: u32) -> Option<String> {
         && log.thread_cpus == lists
         && log.direct.len() == frames as usize
         && log.direct_incomplete == 0
-        && log.pending_cpu.1 == 0;
+        && log.cpu_failed == 0
+        && log.pending_cpu.2 == 0;
     (!complete).then(|| {
         format!(
-            "dropped telemetry samples: {} of {lists} list records, {} split records, {} thread CPU records, {} of {frames} frame DIRECT records ({} without every thread's CPU)",
+            "dropped telemetry samples: {} of {lists} list records, {} split records, {} thread CPU records ({} CPU spans with a failed or unmatched query), {} of {frames} frame DIRECT records ({} left out without every thread's CPU)",
             log.records.len(),
             log.parts.len(),
             log.thread_cpus,
+            log.cpu_failed,
             log.direct.len(),
             log.direct_incomplete
         )
@@ -222,22 +226,24 @@ fn telemetry(log: &host::Log, r: &Report, frames: u32, native: Option<Vec<f64>>,
         r.create_pso_wait_ns as f64 / 1.0e6
     );
     // The whole DIRECT work of a frame, wherever its cost sits: record start (the recording threads are released) to
-    // the return of `ExecuteCommandLists` (the submission is in the driver), and the CPU time every thread in it
-    // used (`QueryThreadCycleTime`: the recording threads over their lists, the submitting thread over the span).
-    let mut wall: Vec<f64> = log.direct.iter().map(|d| ns(d.0) / 1.0e3).collect();
-    let mut cycles: Vec<f64> = log.direct.iter().map(|d| d.1 as f64).collect();
-    let (wall, cycles) = ((percentile(&mut wall, 50), percentile(&mut wall, 99)), (percentile(&mut cycles, 50), percentile(&mut cycles, 99)));
-    let us = |c: f64| if log.cycles_hz > 0.0 { format!("{:.1}", c * 1.0e6 / log.cycles_hz) } else { "unknown".into() };
+    // the return of `ExecuteCommandLists` (the submission is in the driver), and the CPU every thread in it used (the
+    // recording threads over their lists, the submitting thread over the span). Cycles come from
+    // `QueryThreadCycleTime`, which Microsoft documents as not convertible to time, so they stay cycles; time comes
+    // from `GetThreadTimes`, which counts in 100 ns units but is charged at the clock interrupt.
+    let pair = |mut v: Vec<f64>| (percentile(&mut v, 50), percentile(&mut v, 99));
+    let wall = pair(log.direct.iter().map(|d| ns(d.0) / 1.0e3).collect());
+    let cycles = pair(log.direct.iter().map(|d| d.1 as f64).collect());
+    let cpu_us = pair(log.direct.iter().map(|d| d.2 as f64 / 10.0).collect());
+    let tick = host::cpu_time_tick().map_or("unknown".to_owned(), |t| format!("{:.0} us", t as f64 / 10.0));
     let list_draws = log.records.last().map_or(0, |r| r.1);
     println!(
-        "telemetry: DIRECT work per frame ({THREADS} lists of {list_draws} draws, a prologue and an epilogue list): record start to submission (wall) us p50 {:.1} p99 {:.1}; CPU of the DIRECT threads (thread cycle time: {THREADS} recording threads over their lists, the submitting thread from release to submission) us p50 {} p99 {} (cycles p50 {:.0} p99 {:.0}, at {:.0} MHz calibrated over the run)",
+        "telemetry: DIRECT work per frame ({THREADS} lists of {list_draws} draws, a prologue and an epilogue list; {THREADS} recording threads over their lists, the submitting thread from release to submission): record start to submission (wall) us p50 {:.1} p99 {:.1}; CPU cycles (QueryThreadCycleTime, raw) p50 {:.0} p99 {:.0}; CPU time (GetThreadTimes) us p50 {:.1} p99 {:.1}, resolution limit: charged per clock interrupt ({tick}), so a frame's value is a sum of whole ticks and is not a per-frame measurement below that",
         wall.0,
         wall.1,
-        us(cycles.0),
-        us(cycles.1),
         cycles.0,
         cycles.1,
-        log.cycles_hz / 1.0e6
+        cpu_us.0,
+        cpu_us.1
     );
     println!(
         "telemetry: skipped work: {} binds elided (state equal to the bound state), {} draws repeated (empty dirty mask), {} calls skipped, {} calls refused, {} lists refused; staged {} bytes ({} commands recorded)",
@@ -517,16 +523,30 @@ fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8
 fn child(args: &Args) -> Res<Outcome> {
     let path = args.guest.clone().unwrap_or_else(|| GUEST2_EXE.into());
     let guest = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let work = std::env::temp_dir().join(format!("biscuit-slice7-load-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&work);
+    // Guarded and resolved before anything is created; a fresh name, so nothing already there is removed.
+    let temp = outside_source_tree(std::env::temp_dir(), PathRole::Overlay)?;
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+    let work = temp.join(format!("biscuit-slice7-load-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&work)?;
     let mut registry = biscuit_svc::registry(&biscuit_svc::SvcConfig::default()).map_err(|e| format!("registry: {e:?}"))?;
     biscuit_d3d12::register(&mut registry).map_err(|e| format!("register: {e:?}"))?;
     let process = biscuit_os::loader::install(registry, ProcessOptions { scratch: work.join("scratch"), trap_log: None, on_trap: None }).map_err(|e| format!("loader: {e}"))?;
     let (_, c) = select(&args.device)?.into_iter().next().ok_or("no device")?;
     println!("== {} ==", c.name);
     let outcome = run_device(args, &c, process, &guest, &work);
-    let _ = std::fs::remove_dir_all(&work);
-    outcome
+    let cleanup = remove_created(&work);
+    let outcome = outcome?;
+    cleanup?;
+    Ok(outcome)
+}
+
+/// Removes `dir`, a directory this process created under a guarded root, only while it still resolves to itself.
+fn remove_created(dir: &Path) -> Res<()> {
+    if dir.canonicalize()? != dir {
+        return Err(format!("{} resolved to a different path: not removed", dir.display()).into());
+    }
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
 }
 
 /// One device: one child, or a cold and a warm child over one cache directory (`--two-pass`).
@@ -534,7 +554,12 @@ fn device(args: &Args, index: usize) -> Res<Outcome> {
     if !args.two_pass {
         return spawn(args, index, None);
     }
-    let root = args.cache_dir.clone().unwrap_or_else(|| std::env::temp_dir().join(format!("biscuit-slice7-cache-{}", std::process::id())));
+    // The source-tree guard resolves the root before anything is created (the frontend refuses the same path later,
+    // which would be too late for `device-N`).
+    let root = match &args.cache_dir {
+        Some(dir) => outside_source_tree(dir, PathRole::Cache).map_err(|e| format!("--cache-dir {}: {e}", dir.display()))?,
+        None => outside_source_tree(std::env::temp_dir(), PathRole::Cache)?.join(format!("biscuit-slice7-cache-{}", std::process::id())),
+    };
     let dir = root.join(format!("device-{index}"));
     // Never emptied here: whatever is already there is the caller's.
     if dir.exists() && std::fs::read_dir(&dir)?.next().is_some() {
@@ -551,7 +576,7 @@ fn device(args: &Args, index: usize) -> Res<Outcome> {
     }
     if args.cache_dir.is_none() {
         // The temporary directory this function named after its own process.
-        std::fs::remove_dir_all(&root)?;
+        remove_created(&root)?;
     }
     Ok(outcome)
 }

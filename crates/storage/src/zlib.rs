@@ -307,10 +307,12 @@ fn fixed_tables() -> Res<(Table, Table)> {
 /// The dynamic header's literal/length and distance codes (RFC 1951 §3.2.7).
 fn dynamic_tables(bits: &mut Bits) -> Res<(Table, Table)> {
     let hlit = bits.take(5)? as usize + 257;
+    // HDIST + 1 is 1 to 32 (§3.2.7): distance symbols 30 and 31 may carry lengths, but `block` rejects either one
+    // when it is decoded.
     let hdist = bits.take(5)? as usize + 1;
     let hclen = bits.take(4)? as usize + 4;
-    if hlit > 286 || hdist > 30 {
-        return Err(bad("too many length or distance codes"));
+    if hlit > 286 {
+        return Err(bad("too many length codes"));
     }
     let mut cl = [0u8; 19];
     for &sym in &CL_ORDER[..hclen] {
@@ -318,7 +320,7 @@ fn dynamic_tables(bits: &mut Bits) -> Res<(Table, Table)> {
     }
     let cl = Table::new(&cl)?;
     let total = hlit + hdist;
-    let mut lens = [0u8; 286 + 30];
+    let mut lens = [0u8; 286 + 32];
     let mut i = 0;
     while i < total {
         let (value, times) = match cl.decode(bits)? {
@@ -451,5 +453,70 @@ mod tests {
             }
         }
         assert_eq!(seen, [true; 3], "stored, fixed and dynamic first blocks all exercised");
+
+        // RFC 1951 §3.2.7: HDIST + 1 may be 31 or 32. The oracle, like zlib, refuses more than 30 distance lengths at
+        // the header, so it anchors the hand-built stream at 30; the 31 and 32 streams differ only in the declared
+        // count and the position of the second distance code (symbol 30 or 31), which decodes as an error.
+        let z = dynamic_hdist(30, false);
+        assert_eq!(inflate(&z, 4).ok(), decompress_to_vec_zlib(&z).ok(), "HDIST 30");
+        for hdist in [31usize, 32] {
+            assert_eq!(inflate(&dynamic_hdist(hdist, false), 4), Ok(b"aaaa".to_vec()), "HDIST {hdist}");
+            assert_eq!(inflate(&dynamic_hdist(hdist, true), 4), Err(ZlibError::Corrupt("invalid distance symbol")), "HDIST {hdist}, symbol {}", hdist - 1);
+        }
+    }
+
+    /// A zlib stream of one dynamic block with `hdist` distance code lengths: literal `a`, then length 3 at distance
+    /// symbol 0 (distance 1), or at symbol `hdist - 1` when `high`. Codes: literal/length `a` 1 bit, 256 and 257 2 bits;
+    /// distance 0 and `hdist - 1` 1 bit; code-length symbols 0, 1, 2 and 18 2 bits each.
+    fn dynamic_hdist(hdist: usize, high: bool) -> Vec<u8> {
+        let mut out = vec![0x78, 0x01];
+        let mut at = 0u32;
+        let mut put = |v: u32, n: u32| {
+            for i in 0..n {
+                if at.is_multiple_of(8) {
+                    out.push(0);
+                }
+                let last = out.len() - 1;
+                out[last] |= (((v >> i) & 1) as u8) << (at % 8);
+                at += 1;
+            }
+        };
+        // Huffman codes go most significant bit first.
+        let code = |put: &mut dyn FnMut(u32, u32), c: u32, len: u32| (0..len).rev().for_each(|i| put((c >> i) & 1, 1));
+        put(1, 1);
+        put(2, 2);
+        put(258 - 257, 5);
+        put(hdist as u32 - 1, 5);
+        put(18 - 4, 4);
+        for &sym in &CL_ORDER[..18] {
+            put(if matches!(sym, 0 | 1 | 2 | 18) { 2 } else { 0 }, 3);
+        }
+        let mut lens = vec![0u32; 258 + hdist];
+        (lens[97], lens[256], lens[257], lens[258], lens[257 + hdist]) = (1, 2, 2, 1, 1);
+        let cl = |sym: u32| match sym {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            _ => 3,
+        };
+        let mut i = 0;
+        while i < lens.len() {
+            let zeros = lens[i..].iter().take_while(|&&l| l == 0).count().min(138);
+            if zeros >= 11 {
+                code(&mut put, cl(18), 2);
+                put(zeros as u32 - 11, 7);
+                i += zeros;
+            } else {
+                code(&mut put, cl(lens[i]), 2);
+                i += 1;
+            }
+        }
+        // `a`, length 3 (symbol 257), distance symbol 0 (code 0) or the high one (code 1), end of block (code 10).
+        code(&mut put, 0, 1);
+        code(&mut put, 0b11, 2);
+        code(&mut put, u32::from(high), 1);
+        code(&mut put, 0b10, 2);
+        out.extend_from_slice(&adler32(b"aaaa").to_be_bytes());
+        out
     }
 }
