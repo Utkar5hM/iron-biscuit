@@ -53,7 +53,7 @@ fn fail_with(e: XmemError) {
     fail(match e {
         XmemError::Unaligned | XmemError::BadConfig | XmemError::PhysRange => ERROR_INVALID_PARAMETER,
         XmemError::OutOfWindow | XmemError::NotPlaceholder | XmemError::NotView => ERROR_INVALID_ADDRESS,
-        XmemError::NoSpace | XmemError::OutOfPhys => ERROR_NOT_ENOUGH_MEMORY,
+        XmemError::NoSpace | XmemError::OutOfPhys | XmemError::OutOfPool => ERROR_NOT_ENOUGH_MEMORY,
         XmemError::BadPhys => ERROR_INVALID_HANDLE,
         XmemError::Host(code) => code,
         XmemError::AlreadyInstalled | XmemError::Injected => ERROR_NOT_SUPPORTED,

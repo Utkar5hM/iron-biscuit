@@ -24,12 +24,11 @@ pub mod sync;
 
 use crate::com::{E_FAIL, Guid, Hresult, hand_out};
 use crate::queue::Owner;
-use crate::rt::{Config, Descriptors, Report, Runtime, Teardown, WindowPages, lock};
+use crate::rt::{Config, Descriptors, Report, Runtime, Teardown, lock};
 use crate::sync::Watch;
 use biscuit_gpu::heap::root::RootBackend;
 use biscuit_gpu::{DescriptorHeaps, Device, L2Status, PipelineCompiler, PushImages, SparseWindow};
 use biscuit_lift::{HostFloatCaps, L1Cache, TargetCaps};
-use biscuit_mem::page::PAGE_SHIFT;
 use biscuit_os::{ExportKey, Registry, RegistryError, Xmem};
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -109,7 +108,19 @@ pub fn install(dev: Device, xmem: Arc<Xmem>, cfg: Config) -> Result<(), InstallE
     // The configured backend, not the device's capability: `Push` on a heap-capable device plans push layouts.
     let compiler = PipelineCompiler::with_heap(&dev, cfg.l2_dir.as_deref(), cfg.workers, cfg.backend == RootBackend::Heap)?;
     let built = SparseWindow::new(&dev, xmem.bytes()).map_err(InstallError::from).and_then(|window| match Owner::new(&dev, &window, &xmem, &cfg) {
-        Ok(owner) => Ok((window, owner)),
+        // From here on the engine admits a bind only when the owner's pool can take it (spec 19 X8). The last step
+        // that can fail: nothing below needs to detach it.
+        Ok(owner) => match xmem.attach_pool(owner.pool_free()) {
+            Ok(()) => Ok((window, owner)),
+            Err(_) => {
+                // SAFETY: nothing was bound or submitted; the window goes before the slab.
+                unsafe {
+                    window.destroy(&dev);
+                    owner.destroy(&dev);
+                }
+                Err(InstallError::Gpu(biscuit_gpu::Error::Invalid("the guest binds already queued exceed the page pool")))
+            }
+        },
         Err(e) => {
             // SAFETY: nothing was bound or submitted.
             unsafe { window.destroy(&dev) };
@@ -141,7 +152,6 @@ pub fn install(dev: Device, xmem: Arc<Xmem>, cfg: Config) -> Result<(), InstallE
         host_caps: host_caps(&dev),
         target_caps: target_caps(&dev),
         pages: Runtime::page_map(&xmem),
-        w_pages: WindowPages::new(dev.caps.slab_bytes >> PAGE_SHIFT),
         aliases: Runtime::alias_view(),
         timelines: Default::default(),
         stats: Default::default(),
@@ -178,6 +188,8 @@ pub fn uninstall() -> Option<Report> {
         o.drain(&rt);
         o.leaks(&mut teardown);
     }
+    // No owner applies binds any more: the engine is the Slice 6 one again.
+    rt.xmem.detach_pool();
     let mut report = rt.stats.report();
     let (l1, c) = (rt.l1.stats(), rt.compiler.stats());
     (report.l1_memory, report.l1_disk, report.l1_lifted, report.pipelines_compiled) = (l1.memory, l1.disk, l1.lifted, c.compiled);

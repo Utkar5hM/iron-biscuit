@@ -283,6 +283,11 @@ impl Owner {
         })
     }
 
+    /// Free pages of the window's page pool: what `Xmem` admits binds against (spec 19 X8).
+    pub fn pool_free(&self) -> u64 {
+        self.pool.free_pages() as u64
+    }
+
     /// A free image id.
     pub fn take_image_id(&mut self) -> Option<u32> {
         self.free_ids.pop()
@@ -361,10 +366,8 @@ impl Owner {
         self.done = done;
         let writers = &mut self.writers;
         self.pool.reclaim_with(&done, |s| writers.forget_slot(s));
-        let retiring = rt.w_pages.retiring();
-        if retiring != 0 && self.pool.pending_pages() == 0 && rt.xmem.stats().pending_binds == 0 {
-            rt.w_pages.reclaimed(retiring);
-        }
+        // Only pages really back on the free list are admitted against again (X8); a reclaim only raises the count.
+        rt.xmem.set_pool_free(self.pool_free());
         self.writers.prune(&done);
         self.remap.prune(&done);
         self.ring.retire(&done);
@@ -522,7 +525,10 @@ impl Owner {
         let mut b = rt.xmem.boundary(MAX_RUN);
         let mut blocked = false;
         for i in 0..b.binds().len() {
-            match self.apply(rt, &b.binds()[i]) {
+            let applied = self.apply(rt, &b.binds()[i]);
+            // The pages the batch took, reported while the boundary still holds the engine mutex (X8).
+            rt.xmem.set_pool_free(self.pool_free());
+            match applied {
                 Applied::Done => b.ack_binds(1),
                 Applied::Deferred => {
                     blocked = true;

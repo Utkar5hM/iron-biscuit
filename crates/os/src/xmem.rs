@@ -26,6 +26,13 @@
 //! marks. So a publish of a placeholder is refused, and a mark left by a publish that raced an unmap is gone
 //! before the page can be published again.
 //!
+//! Pool admission (spec 19 X8). Every queued `Target::Alloc` takes one page of the owner's pool when its batch is
+//! applied. Once the owner attaches the pool ([`Xmem::attach_pool`]), a request is admitted only when its allocs fit
+//! in the pool's free pages beside every alloc still queued: `queued allocs <= free pages` always holds, so an
+//! admitted bind never finds the pool empty. An alias (`Target::AliasOf`) takes nothing. An unbind gives nothing back
+//! by itself: the page counts again only when the owner reports it free ([`Xmem::set_pool_free`]). With no pool
+//! attached (Slice 6 alone) every request is admitted.
+//!
 //! Locking. One mutex covers the window and every table; the [`AliasBitmap`] and the mapped plane sit outside it.
 //! A [`Boundary`] holds the mutex until it is dropped, so no view moves while its upload pointers are in use.
 
@@ -110,6 +117,8 @@ pub enum XmemError {
     PhysRange,
     /// The allocation would pass `phys_budget`.
     OutOfPhys,
+    /// The attached page pool has no free page for a bind the request would queue (spec 19 X8).
+    OutOfPool,
     /// An engine is already installed ([`install_xmem`]).
     AlreadyInstalled,
     /// The host refused (the Win32 error code).
@@ -179,7 +188,12 @@ struct Pending {
     target: HashMap<GuestPage, usize>,
     /// Last batch that reads each page as an alias source.
     source: HashMap<GuestPage, usize>,
+    /// `Target::Alloc` ops in `batches`: the pool pages the queue takes when it is applied (X8).
+    allocs: u64,
 }
+
+/// The pool's free page count while no pool is attached.
+const NO_POOL: u64 = u64::MAX;
 
 impl Pending {
     fn push(&mut self, op: RemapOp) {
@@ -195,17 +209,24 @@ impl Pending {
         }
         self.batches[at].push(op);
         self.target.insert(op.page, at);
+        self.allocs += u64::from(op.to == Target::Alloc);
+    }
+
+    /// X8: `need` more allocs fit in the `free` pool pages beside the queued ones. An alias-only request needs none.
+    fn admit(&self, need: u64, free: u64) -> Result<(), XmemError> {
+        if need == 0 || free == NO_POOL || self.allocs.checked_add(need).is_some_and(|n| n <= free) { Ok(()) } else { Err(XmemError::OutOfPool) }
     }
 
     fn rebuild(batches: Vec<Vec<RemapOp>>) -> Self {
-        let (mut target, mut source) = (HashMap::new(), HashMap::new());
+        let (mut target, mut source, mut allocs) = (HashMap::new(), HashMap::new(), 0);
         for (i, op) in batches.iter().enumerate().flat_map(|(i, b)| b.iter().map(move |op| (i, op))) {
             target.insert(op.page, i);
+            allocs += u64::from(op.to == Target::Alloc);
             if let Target::AliasOf(src) = op.to {
                 source.insert(src, i);
             }
         }
-        Self { batches, target, source }
+        Self { batches, target, source, allocs }
     }
 }
 
@@ -287,6 +308,16 @@ impl Inner {
     /// The region containing `addr`.
     fn containing(&self, addr: u64) -> Option<(u64, &Region)> {
         self.regions.range(..=addr).next_back().filter(|&(&s, r)| addr < s + r.bytes).map(|(&s, r)| (s, r))
+    }
+
+    /// The physical pages of `r` that no view maps yet and no earlier request of the batch (`seen`) takes: each one
+    /// queues a `Target::Alloc` in [`Inner::commit`], every other page an alias (X3). A request `host_map` refuses
+    /// may count here; the batch fails either way.
+    fn fresh(&self, r: &MapReq, seen: &mut HashSet<(u32, u64)>) -> u64 {
+        let Some(phys) = self.phys.get(&r.phys.0) else { return 0 };
+        let first = r.offset >> PAGE_SHIFT;
+        let end = first.saturating_add(r.bytes >> PAGE_SHIFT).min(phys.pages.len() as u64);
+        (first..end).filter(|&i| phys.pages[i as usize].is_empty() && seen.insert((r.phys.0, i))).count() as u64
     }
 
     /// Validates `r` and maps it on the host. Records only that the region is now a view (so later requests of a
@@ -392,6 +423,9 @@ pub struct Xmem {
     mapped: MappedPlane,
     /// The pages inside a CPU-only view ([`Xmem::map_host`]): publishable, with nothing to upload.
     host: MappedPlane,
+    /// Free pages of the attached pool as the owner last reported them, or [`NO_POOL`] (X8). Read under the engine
+    /// mutex; the owner lowers it only while a [`Boundary`] holds that mutex.
+    pool_free: AtomicU64,
     inner: Mutex<Inner>,
 }
 
@@ -416,7 +450,8 @@ impl Xmem {
             fail_map_in: None,
         };
         let (base, mapped, host) = (inner.window.base(), MappedPlane::new(pages), MappedPlane::new(pages));
-        Ok(Self { base, bytes: cfg.window_bytes, budget: cfg.phys_budget, bitmap, mapped, host, inner: Mutex::new(inner) })
+        let pool_free = AtomicU64::new(NO_POOL);
+        Ok(Self { base, bytes: cfg.window_bytes, budget: cfg.phys_budget, bitmap, mapped, host, pool_free, inner: Mutex::new(inner) })
     }
 
     /// Sets or clears the bits of a 64 KiB-aligned range inside the window in `plane` (engine mutex held).
@@ -460,6 +495,30 @@ impl Xmem {
             committed: inner.committed,
             pending_binds: inner.pending.batches.len() as u64,
         }
+    }
+
+    /// Attaches the owner's page pool with `free_pages` free (spec 19 X8): from here on [`Xmem::map`],
+    /// [`Xmem::map_batch`] and [`Xmem::map_device`] refuse with `OutOfPool` what the pool could not bind.
+    /// `OutOfPool`, with nothing attached, when the allocs already queued do not fit.
+    pub fn attach_pool(&self, free_pages: u64) -> Result<(), XmemError> {
+        let inner = self.lock();
+        if free_pages == NO_POOL || inner.pending.allocs > free_pages {
+            return Err(XmemError::OutOfPool);
+        }
+        self.pool_free.store(free_pages, SeqCst);
+        Ok(())
+    }
+
+    /// Owner only: the attached pool has `free_pages` free now. Call after every bind batch applied at a boundary,
+    /// while the [`Boundary`] is alive (so admission sees the pages taken together with the acks), and after every
+    /// reclaim. A page whose unbind is queued, or which waits behind the GPU, is not free and is not reported.
+    pub fn set_pool_free(&self, free_pages: u64) {
+        self.pool_free.store(free_pages, SeqCst);
+    }
+
+    /// Detaches the pool: every request is admitted again.
+    pub fn detach_pool(&self) {
+        self.pool_free.store(NO_POOL, SeqCst);
     }
 
     /// Allocates `bytes` (a non-zero multiple of 64 KiB) of committed, zeroed physical pages.
@@ -592,17 +651,22 @@ impl Xmem {
 
     /// Maps one view over the guest placeholder `[at, at + bytes)` and queues its binds. All or nothing (X4).
     pub fn map(&self, r: MapReq) -> Result<(), XmemError> {
-        let mut inner = self.lock();
-        inner.host_map(&r)?;
-        inner.commit(&r, self);
-        Ok(())
+        self.map_batch(&[r]).map_err(|(_, e)| e)
     }
 
     /// Maps every view of `reqs` in order, or none: on a failure the views already mapped are unmapped in reverse
     /// and the failing index is reported. Placeholders, bitmap, reference counts and queued binds are untouched by
-    /// a failed batch (X4).
+    /// a failed batch (X4). With a pool attached the batch's allocs are admitted before any host map (X8).
     pub fn map_batch(&self, reqs: &[MapReq]) -> Result<(), (usize, XmemError)> {
         let mut inner = self.lock();
+        let free = self.pool_free.load(SeqCst);
+        if free != NO_POOL {
+            let (mut seen, mut need) = (HashSet::new(), 0);
+            for (i, r) in reqs.iter().enumerate() {
+                need += inner.fresh(r, &mut seen);
+                inner.pending.admit(need, free).map_err(|e| (i, e))?;
+            }
+        }
         let failed = reqs.iter().enumerate().find_map(|(i, r)| inner.host_map(r).err().map(|e| (i, e)));
         let Some((at, err)) = failed else {
             for r in reqs {
@@ -622,10 +686,13 @@ impl Xmem {
     /// Maps a device-only view over the guest placeholder `[at, at + bytes)` (spec 19 X6): no section and no CPU
     /// bytes (the host keeps its placeholder), and one `Target::Alloc` bind queued per page for the next boundary.
     /// [`Xmem::publish`] over it is `NotView` (it is never in the mapped plane); [`Xmem::unmap`] works as for any view.
+    /// With a pool attached, `OutOfPool` (nothing mapped or queued) unless every page fits in it (X8).
     pub fn map_device(&self, at: u64, bytes: u64) -> Result<(), XmemError> {
         let mut inner = self.lock();
+        let inner = &mut *inner;
         inner.in_window(at, bytes)?;
         let region = inner.regions.get_mut(&at).filter(|g| g.kind == Kind::Placeholder && g.bytes == bytes).ok_or(XmemError::NotPlaceholder)?;
+        inner.pending.admit(bytes >> PAGE_SHIFT, self.pool_free.load(SeqCst))?;
         region.kind = Kind::Device;
         if let (Some(first), Ok(pages)) = (GuestPage::containing(at), u32::try_from(bytes >> PAGE_SHIFT)) {
             self.bitmap.clear_dirty(first, pages);
@@ -910,5 +977,50 @@ mod tests {
         let pages: Vec<_> = x.boundary(64).uploads().iter().map(|u| (u.page, u.pages)).collect();
         assert_eq!(pages, [(page_at(at)?, 1)]);
         Ok(())
+    }
+
+    /// Spec 19 X8, the two Layer 3 findings: a DEFAULT heap (`map_device`) is admitted against the pool pages Slice 6
+    /// views already took, and a heap range the guest unmapped and mapped again keeps no charge of its own: its page
+    /// counts until the owner has it back, and not a boundary longer.
+    #[test]
+    fn pool_admission_counts_every_queued_alloc_until_the_owner_reclaims() -> Result<(), XmemError> {
+        const P: u64 = PAGE_SIZE;
+        let x = Xmem::new(XmemConfig { window_bytes: 16 * P, lowest: 1 << 32, phys_budget: 8 * P })?;
+        // The owner applied every queued batch and now has `free` pool pages.
+        let applied = |free: u64| {
+            let mut b = x.boundary(64);
+            b.ack_binds(b.binds().len());
+            x.set_pool_free(free);
+        };
+        let (view, alias, heap, big) = (x.reserve(2 * P, 0)?, x.reserve(2 * P, 0)?, x.reserve(2 * P, 0)?, x.reserve(3 * P, 0)?);
+        let (phys, other) = (x.alloc_phys(2 * P)?, x.alloc_phys(P)?);
+        x.attach_pool(4)?;
+        x.map(MapReq { phys, offset: 0, at: view, bytes: 2 * P })?;
+        assert_eq!(x.map_device(big, 3 * P), Err(XmemError::OutOfPool), "the view's two queued allocs count");
+        x.map_device(heap, 2 * P)?;
+        x.map(MapReq { phys, offset: 0, at: alias, bytes: 2 * P })?;
+        x.split(big, P)?;
+        let fresh = MapReq { phys: other, offset: 0, at: big, bytes: P };
+        assert_eq!(x.map_batch(&[fresh]), Err((0, XmemError::OutOfPool)), "an alias takes no pool page, a new page does");
+        assert_eq!(x.stats().views, 3, "the refusals mapped nothing");
+        applied(0);
+        // The guest swaps the heap's device view for its own section (guest2's adopt).
+        x.unmap_guest(heap)?;
+        x.split(heap, P)?;
+        let adopt = MapReq { phys: other, offset: 0, at: heap, bytes: P };
+        assert_eq!(x.map(adopt), Err(XmemError::OutOfPool), "a queued unbind frees nothing");
+        applied(0);
+        assert_eq!(x.map(adopt), Err(XmemError::OutOfPool), "nor does a page still retiring behind the GPU");
+        x.set_pool_free(2);
+        x.map(adopt)?;
+        // The heap goes: its drop unmaps whatever view is at its address. Once the owner has the pages back, a heap
+        // of the whole free pool fits again.
+        x.unmap(heap)?;
+        applied(1);
+        assert_eq!(x.map_device(big + P, 2 * P), Err(XmemError::OutOfPool));
+        x.set_pool_free(2);
+        x.map_device(big + P, 2 * P)?;
+        x.detach_pool();
+        x.map(MapReq { phys: other, offset: 0, at: big, bytes: P })
     }
 }

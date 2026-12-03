@@ -16,7 +16,7 @@ use crate::rt::{HostPlace, Runtime, format, is_depth, lock};
 use ash::vk;
 use biscuit_gpu::host::HostBuffer;
 use biscuit_gpu::{ResidentImage, TextureDesc, TextureSpec};
-use biscuit_mem::page::{PAGE_SHIFT, PAGE_SIZE};
+use biscuit_mem::page::PAGE_SIZE;
 use std::ffi::c_void;
 use biscuit_mem::timeline::{MAX_QUEUES, Point, QueueId, RetireAt};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -119,26 +119,13 @@ impl Place {
         }
         let bytes = bytes.checked_next_multiple_of(PAGE_SIZE).ok_or(E_INVALIDARG)?;
         let x = &rt.xmem;
-        // `W` takes its pool pages first (`WindowPages`): a heap whose binds could never be satisfied is refused here,
-        // never left queued to defer every later bind.
-        let pages = bytes >> PAGE_SHIFT;
-        if ty == HEAP_DEFAULT && !rt.w_pages.reserve(pages) {
-            return Err(E_OUTOFMEMORY);
-        }
-        let va = match x.reserve_in(bytes, PAGE_SIZE, x.base(), x.base() + x.bytes()) {
-            Ok(va) => va,
-            Err(_) => {
-                if ty == HEAP_DEFAULT {
-                    rt.w_pages.cancel(pages);
-                }
-                return Err(E_OUTOFMEMORY);
-            }
-        };
+        let va = x.reserve_in(bytes, PAGE_SIZE, x.base(), x.base() + x.bytes()).map_err(|_| E_OUTOFMEMORY)?;
         if ty == HEAP_DEFAULT {
-            // A refused `map_device` queued no bind.
+            // `map_device` admits the heap's binds against the pool pages that are free beside every bind already
+            // queued, Slice 6 views included (spec 19 X8): a heap whose binds could never be satisfied is refused here,
+            // never left queued to defer every later bind. A refusal queued no bind.
             if x.map_device(va, bytes).is_err() {
                 let _ = x.release(va);
-                rt.w_pages.cancel(pages);
                 return Err(E_OUTOFMEMORY);
             }
             rt.place_window(va, bytes);
@@ -191,12 +178,11 @@ impl Drop for Place {
             // SAFETY: no pending GPU work uses it (graveyard contract). Destroyed before the view goes.
             unsafe { buf.destroy(&self.rt.dev) };
         }
-        // `W`: queues the unbinds, and the pages stay charged until the pool has them back; `H`: unmaps the view and
-        // frees its private pages.
-        let unmapped = x.unmap(self.va).is_ok();
-        if unmapped && self.ty == HEAP_DEFAULT {
-            self.rt.w_pages.release(self.bytes >> PAGE_SHIFT);
-        }
+        // `W`: queues the unbinds of whatever view is there now (the device view, or a Slice 6 view the guest mapped
+        // in its place); a range the guest already unmapped queued its unbinds then. Nothing is charged to the heap
+        // itself: the pool pages count as free again when the owner has them back (spec 19 X8). `H`: unmaps the view
+        // and frees its private pages.
+        let _ = x.unmap(self.va);
         let _ = x.release(self.va);
     }
 }
