@@ -4,7 +4,7 @@
 //! registered function table. A failed load drops the partly built `Image`, which releases all of it.
 
 use crate::bind::SlotRange;
-use crate::pe::{self, Headers};
+use crate::pe::{self, Headers, SCN_DISCARDABLE, SCN_EXECUTE};
 use crate::process::{Process, installed};
 use crate::tls::Donor;
 use crate::{BasePolicy, LoadError, LoadOptions, LoadStats};
@@ -20,8 +20,6 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-const SCN_DISCARDABLE: u32 = 0x0200_0000;
-const SCN_EXECUTE: u32 = 0x2000_0000;
 const SCN_READ: u32 = 0x4000_0000;
 const SCN_WRITE: u32 = 0x8000_0000;
 /// Allocation granularity: `VirtualAlloc` rounds a reservation address down to it.
