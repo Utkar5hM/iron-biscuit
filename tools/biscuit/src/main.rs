@@ -58,9 +58,9 @@ fn parse(exe: &Path) -> Res<(Vec<u8>, inspect::ImportReport)> {
     Ok((bytes, report))
 }
 
-/// The services registry plus the `biscuit_d3d12.dll` exports.
-fn registry() -> Res<Registry> {
-    let mut reg = biscuit_svc::registry(&biscuit_svc::SvcConfig::default()).map_err(|e| format!("registry: {e:?}"))?;
+/// The services registry over `cfg` plus the `biscuit_d3d12.dll` exports.
+fn registry(cfg: &biscuit_svc::SvcConfig) -> Res<Registry> {
+    let mut reg = biscuit_svc::registry(cfg).map_err(|e| format!("registry: {e:?}"))?;
     biscuit_d3d12::register(&mut reg).map_err(|e| format!("register: {e:?}"))?;
     Ok(reg)
 }
@@ -72,6 +72,7 @@ fn inspect(args: &[String]) -> Res<()> {
     // `inspect::imports` refuses any other machine or optional header magic.
     println!("image machine=0x8664 (x64) magic=0x20b (PE32+) size={:#x} file={}", report.image_size, exe.display());
     println!("dll,kind,symbol,coverage");
-    println!("{}", inspect::audit(&report, &registry()?));
+    // `inspect` never runs guest code, so the default save root is never touched.
+    println!("{}", inspect::audit(&report, &registry(&biscuit_svc::SvcConfig::default())?));
     Ok(())
 }

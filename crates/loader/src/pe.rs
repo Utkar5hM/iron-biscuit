@@ -14,6 +14,9 @@ pub(crate) const DIR_TLS: usize = 9;
 pub(crate) const DIR_DELAY: usize = 13;
 /// COFF `IMAGE_FILE_RELOCS_STRIPPED`.
 pub(crate) const RELOCS_STRIPPED: u16 = 0x0001;
+/// Section `IMAGE_SCN_MEM_DISCARDABLE` (mapped read-only) and `IMAGE_SCN_MEM_EXECUTE`.
+pub(crate) const SCN_DISCARDABLE: u32 = 0x0200_0000;
+pub(crate) const SCN_EXECUTE: u32 = 0x2000_0000;
 const MAX_SECTIONS: usize = 96;
 const MAX_DESCRIPTORS: usize = 1 << 14;
 const MAX_THUNKS: usize = 1 << 16;
@@ -142,6 +145,11 @@ pub(crate) fn parse(b: &[u8]) -> Result<Headers, LoadError> {
         }
         next = align_up(end, u64::from(section_alignment)).max(start + 1);
         sections.push(Section { va, vsize, raw_ptr, raw_size, chars });
+    }
+    // A non-zero entry is called: it lies in a section the load maps executable (a discardable one is read-only).
+    let runs = |s: &Section| s.chars & (SCN_EXECUTE | SCN_DISCARDABLE) == SCN_EXECUTE && (s.va..s.va + s.vsize).contains(&entry);
+    if entry != 0 && !sections.iter().any(runs) {
+        return Err(LoadError::BadHeader("AddressOfEntryPoint outside an executable section"));
     }
     let mut dirs = [(0u32, 0u32); 16];
     for (i, d) in dirs.iter_mut().enumerate().take(ndirs) {

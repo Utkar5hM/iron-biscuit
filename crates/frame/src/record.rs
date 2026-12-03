@@ -29,6 +29,7 @@ use crate::slots::GuestDesc;
 use crate::track::{Access, DrawError, SlotWriters, Use};
 use biscuit_mem::page::{GuestPage, PageTable};
 use biscuit_mem::pool::PagePool;
+use std::collections::TryReserveError;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// One bit per guest page: "this page may share its physical slot with another guest page". Shared by reference
@@ -191,21 +192,24 @@ impl RecordList {
 
     /// Makes room for at least `headroom` more of each kind, in [`RecordCaps::DEFAULT`] chunks, never past
     /// [`RecordCaps::MAX`]: the only call that allocates, made outside the per-command path. Returns the new
-    /// capacities (a kind already at its cap stays there and refuses with [`DrawError::Full`] once full).
-    pub fn grow(&mut self, headroom: RecordCaps) -> RecordCaps {
-        fn to(v: &mut Vec<impl Sized>, cap: &mut u32, need: u32, chunk: u32, max: u32) {
+    /// capacities (a kind already at its cap stays there and refuses with [`DrawError::Full`] once full). An
+    /// allocation failure is returned, never an abort; a kind's capacity changes only after its reservation succeeded.
+    pub fn grow(&mut self, headroom: RecordCaps) -> Result<RecordCaps, TryReserveError> {
+        fn to(v: &mut Vec<impl Sized>, cap: &mut u32, need: u32, chunk: u32, max: u32) -> Result<(), TryReserveError> {
             let want = v.len() as u32 + need;
             if want > *cap && *cap < max {
-                *cap = (want.div_ceil(chunk) * chunk).min(max);
-                v.reserve_exact(*cap as usize - v.len());
+                let next = (want.div_ceil(chunk) * chunk).min(max);
+                v.try_reserve_exact(next as usize - v.len())?;
+                *cap = next;
             }
+            Ok(())
         }
         let (c, d, m) = (&mut self.caps, RecordCaps::DEFAULT, RecordCaps::MAX);
-        to(&mut self.items, &mut c.items, headroom.items, d.items, m.items);
-        to(&mut self.runs, &mut c.runs, headroom.runs, d.runs, m.runs);
-        to(&mut self.descs, &mut c.descs, headroom.descs, d.descs, m.descs);
-        to(&mut self.cuts, &mut c.cuts, headroom.cuts, d.cuts, m.cuts);
-        self.caps
+        to(&mut self.items, &mut c.items, headroom.items, d.items, m.items)?;
+        to(&mut self.runs, &mut c.runs, headroom.runs, d.runs, m.runs)?;
+        to(&mut self.descs, &mut c.descs, headroom.descs, d.descs, m.descs)?;
+        to(&mut self.cuts, &mut c.cuts, headroom.cuts, d.cuts, m.cuts)?;
+        Ok(self.caps)
     }
 
     /// Empties the list, keeping its allocations (command-list reset).

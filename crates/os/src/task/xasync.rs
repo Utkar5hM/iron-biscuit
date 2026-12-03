@@ -290,10 +290,15 @@ pub(super) unsafe fn begin(block: *mut XAsyncBlock, context: *mut c_void, identi
     if !usable(block) || lookup(block).is_some() {
         return E_INVALIDARG; // null, misaligned, or already running a call
     }
-    // SAFETY: valid per the contract. A reused block starts clean: all 32 engine bytes are zeroed.
+    // SAFETY: valid per the contract. A reused block starts clean: all 32 engine bytes are zeroed with atomic stores
+    // of the width `words` uses, since a status poll of the over call on this block may read them concurrently.
     let (user, status) = unsafe {
-        (&raw mut (*block).internal).write_bytes(0, 1);
-        (block.read(), words(block).0)
+        let internal = (&raw mut (*block).internal).cast::<u32>();
+        for i in 0..8 {
+            AtomicU32::from_ptr(internal.add(i)).store(0, SeqCst);
+        }
+        let user = XAsyncBlock { queue: (*block).queue, context: (*block).context, callback: (*block).callback, internal: [0; 32] };
+        (user, words(block).0)
     };
     let fail = |code| {
         status.store(code, SeqCst);
