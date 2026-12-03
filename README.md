@@ -48,7 +48,7 @@ The loader maps guest images and resolves imports through a registry populated b
 
 The Gate 8 rerun at `65b1e9a` passed targeted clean Slice 8 validation on the RTX 5070 and AMD RDNA2 iGPU with zero validation findings and leaks. Both GPUs detected the corrupt-stream and swizzle-equation faults. The guest samples distinct patterns from the first, middle, and last slices of a streamed 3D tiled texture. `parity8` verifies MSAA detiled-buffer parity. Guest-visible MSAA storage uploads are deferred. The synthetic entropy cases exercise the generic hook, with BCPack decoding still open.
 
-The workspace suite passed 312 tests, and the pipeline shutdown test passed 100 consecutive runs. The AMD three-draw recording measurements still exceed the 250 ns/draw p50 gate at 267 ns/draw in Slice 7 and 567 ns/draw in Slice 8. Both GPUs failed the Slice 8 1,000-draw run with `E_OUTOFMEMORY` at command-list `Close`. The full Gate 8 matrix remains pending.
+The workspace suite passed 312 tests, and the pipeline shutdown test passed 100 consecutive runs. Spec 21 R1a gates recording only on the 1,000-draw workload (`--gate-r1`); the three-draw numbers are reported for Gate 7 continuity (AMD last measured 267 ns/draw in Slice 7 and 567 ns/draw in Slice 8). `slice8-load --gate-r1` recorded p50 146 ns/draw on the RTX 5070 and 236 ns/draw on the AMD iGPU. The full Gate 8 matrix remains pending.
 
 [Slice 7 handoff](docs/specs/20-slice7-handoff.md) records the Gate 7 measurements (release, VVL + SyncVal, implicit layers off, run sequentially).
 
@@ -89,6 +89,8 @@ cargo run --release -p biscuit-slice5-load -- --device nvidia --mode present --f
 cargo run --release -p biscuit-slice6-load -- --boots 100
 cargo run --release -p biscuit-slice7-load -- --device nvidia --backend heap --validate --frames 2000
 cargo run --release -p biscuit-slice8-load -- --device rtx --validate
+cargo run --release -p biscuit-slice7-load -- --device nvidia --gate-r1   # spec 21 R1a, layers off
+cargo run --release -p biscuit-slice8-load -- --device rtx --gate-r1
 ```
 
 ## License

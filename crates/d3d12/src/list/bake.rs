@@ -34,7 +34,7 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-/// Most image and `H` uses one list records (beyond them the list is `E_OUTOFMEMORY`).
+/// Most distinct images and `H` buffers one list touches (beyond them the list is `E_OUTOFMEMORY`).
 pub const MAX_EXT: usize = 512;
 /// Most distinct descriptor heaps one list binds.
 pub const MAX_LIST_HEAPS: usize = 16;
@@ -381,8 +381,11 @@ fn ensure_rendering(rec: &mut Rec) -> bool {
     true
 }
 
+/// Notes that the list touches `res`; false past [`MAX_EXT`] distinct resources. The whole list is searched, newest
+/// first: a list that cycles over more resources than a short window would append one duplicate per bind and refuse
+/// a long list that touches few resources.
 pub(super) fn add_ext(ext: &mut Vec<Ext>, res: *const Res, write: bool) -> bool {
-    if let Some(e) = ext.iter_mut().rev().take(8).find(|e| std::ptr::eq(e.res, res)) {
+    if let Some(e) = ext.iter_mut().rev().find(|e| std::ptr::eq(e.res, res)) {
         e.write |= write;
         return true;
     }
@@ -1038,4 +1041,19 @@ pub(super) fn encode_own(l: &List, rec: &mut Rec) {
         };
     }
     rec.ops.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A list that rebinds ten textures in turn over 1,000 draws (`guest3`'s R1 list) notes ten resources.
+    #[test]
+    fn ext_cycle_is_deduplicated() {
+        let mut ext = Vec::new();
+        for k in 0..1000_usize {
+            assert!(add_ext(&mut ext, std::ptr::without_provenance(64 * (1 + k % 10)), false));
+        }
+        assert_eq!(ext.len(), 10);
+    }
 }

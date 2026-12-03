@@ -54,7 +54,12 @@ pub struct Args {
     pub gpu_time: bool,
     /// Draws each recording thread records per list (0: the scene's three).
     pub draws: u32,
+    /// `--gate-r1`: the spec 21 R1 gate run ([`GATE_DRAWS`] draws per list, layers off, no plant).
+    pub gate_r1: bool,
 }
+
+/// Draws per list of the spec 21 R1 gate workload (owner amendment R1a).
+pub const GATE_DRAWS: u32 = 1000;
 
 /// Result of parsing.
 pub enum Cli {
@@ -65,7 +70,7 @@ pub enum Cli {
 
 pub const USAGE: &str = "usage: slice7-load [--frames N] [--no-swapchain] [--backend heap|push] [--coherency staged]
                    [--device <index|nvidia|amd|name>] [--guest PATH] [--validate] [--list]
-                   [--two-pass [--cache-dir PATH]] [--gpu-time] [--draws N]
+                   [--two-pass [--cache-dir PATH]] [--gpu-time] [--draws N] [--gate-r1]
                    [--plant-drop-publish | --plant-skip-alias-barrier | --plant-qfot-drop-release |
                     --plant-third-queue | --plant-desc-inplace | --plant-com-slot]
 defaults: --frames 2000, presenting through a window, heap backend where the device has the extension, every device
@@ -78,8 +83,10 @@ defaults: --frames 2000, presenting through a window, heap backend where the dev
              timestamps (the production path has no timestamp); this run's submit CPU times include the shim
 --draws      each recording thread records N draws per list instead of 3 (4 to 4096): the scene's three, then repeats
              of them with both root constant buffers rebound before every draw; the frame is unchanged (depth test)
-a clean run without --validate fails when record p50 is above 250 ns/draw (spec 21 R1) or any telemetry sample of
-a list or a frame is missing (the gate is computed over complete samples only)
+--gate-r1    the spec 21 R1 gate run (R1a): implies --draws 1000, layers off, no plant; fails unless every list
+             recorded 1,000 draws and the record p50 is at most 250 ns/draw. Without it the record times (3 draws per
+             list by default, the Gate 7 workload) are reported, not gated
+a clean run fails when any telemetry sample of a list or a frame is missing (R1 is computed over complete samples)
 exit codes: 0 clean pass; 1 failure, or a planted fault reported as PLANT DETECTED; 2 usage; 3 plant not detected;
             4 plant blocked (the core has no hook for it)";
 
@@ -97,6 +104,7 @@ pub fn parse(mut argv: impl Iterator<Item = String>) -> Result<Cli, String> {
         cache_dir: None,
         gpu_time: false,
         draws: 0,
+        gate_r1: false,
     };
     while let Some(arg) = argv.next() {
         let mut value = || argv.next().ok_or(format!("{arg} needs a value"));
@@ -155,6 +163,10 @@ pub fn parse(mut argv: impl Iterator<Item = String>) -> Result<Cli, String> {
                 a.draws = value()?.parse().ok().filter(|n| (4..=4096).contains(n)).ok_or("--draws needs a number from 4 to 4096")?;
                 continue;
             }
+            "--gate-r1" => {
+                a.gate_r1 = true;
+                continue;
+            }
             "--list" => return Ok(Cli::List),
             "--help" | "-h" => return Ok(Cli::Help),
             "--plant-drop-publish" => Plant::DropPublish,
@@ -181,6 +193,15 @@ pub fn parse(mut argv: impl Iterator<Item = String>) -> Result<Cli, String> {
     }
     if a.cache_dir.is_some() && !a.two_pass {
         return Err("--cache-dir needs --two-pass".into());
+    }
+    if a.gate_r1 {
+        if a.validate || a.plant.is_some() {
+            return Err("--gate-r1 is a layers-off clean run".into());
+        }
+        if a.draws != 0 && a.draws != GATE_DRAWS {
+            return Err(format!("--gate-r1 records {GATE_DRAWS} draws per list"));
+        }
+        a.draws = GATE_DRAWS;
     }
     Ok(Cli::Run(a))
 }

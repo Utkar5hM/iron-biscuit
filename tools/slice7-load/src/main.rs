@@ -12,8 +12,9 @@
 //! EXERCISED`, a failure) and a tracker or a readback saw the invariant broken. `--plant-desc-inplace` runs either
 //! backend (see `causal.rs` for what the push backend can and cannot show). `--plant-third-queue` needs a COMPUTE host
 //! queue distinct from DIRECT's and COPY's (else blocked, exit 4). `--two-pass` is the persistent cache check.
-//! `--gpu-time` is a layers-off measurement of the DIRECT host queue's submissions (see `gputime.rs`). A clean run
-//! without `--validate` also gates spec 21 R1: record p50 at most 250 ns/draw over complete samples.
+//! `--gpu-time` is a layers-off measurement of the DIRECT host queue's submissions (see `gputime.rs`). Every clean
+//! run reports the record times and requires complete samples; `--gate-r1` gates spec 21 R1a: 1,000 draws per list,
+//! layers off, record p50 at most 250 ns/draw.
 
 mod cache;
 mod causal;
@@ -173,7 +174,7 @@ fn dropped_samples(log: &host::Log, frames: u32) -> Option<String> {
     })
 }
 
-/// Reported, with one gate: R1 (record p50, [`RECORD_P50_MAX_NS`]) is enforced by `run_device` in layers-off runs.
+/// Reported, with one gate: R1a (record p50, [`RECORD_P50_MAX_NS`]) is enforced by `run_device` in `--gate-r1` runs.
 /// `native` is the reference device's baseline (never the guest's path); `direct` the `--gpu-time` measurement of
 /// the guest's DIRECT submissions.
 fn telemetry(log: &host::Log, r: &Report, frames: u32, native: Option<Vec<f64>>, direct: Option<gputime::Summary>) {
@@ -475,13 +476,20 @@ fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8
         return Ok(if seen { Outcome::Detected } else { Outcome::NotDetected });
     }
     let mut problems = Vec::new();
-    // Spec 21 R1, layers off (this point is reached only by clean runs): every sample, then the p50.
+    // Spec 21 R1a (this point is reached only by clean runs): every sample; then, in a `--gate-r1` run (layers off,
+    // enforced by the command line), every list of the gate workload and the p50.
     let dropped = dropped_samples(&log, frames);
+    let list_draws = log.records.last().map_or(0, |r| r.1);
+    let other = log.records.iter().filter(|r| r.1 != u64::from(cli::GATE_DRAWS)).count();
     if let Some(why) = &dropped {
         problems.push(why.clone());
-    } else if !args.validate {
+    } else if !args.gate_r1 {
+        println!("gate R1: not evaluated (lists of {list_draws} draws, report only; the gate run is --gate-r1)");
+    } else if other > 0 {
+        problems.push(format!("the R1 gate workload did not run: {other} lists of other than {} draws", cli::GATE_DRAWS));
+    } else {
         let p50 = percentile(&mut record_ns_per_draw(&log), 50);
-        println!("gate R1: record p50 {p50:.0} ns/draw (limit {RECORD_P50_MAX_NS:.0}) over {} lists", log.records.len());
+        println!("gate R1: record p50 {p50:.0} ns/draw (limit {RECORD_P50_MAX_NS:.0}) over {} lists of {list_draws} draws", log.records.len());
         if p50 > RECORD_P50_MAX_NS {
             problems.push(format!("record p50 {p50:.0} ns/draw is above the {RECORD_P50_MAX_NS:.0} ns/draw of spec 21 R1"));
         }

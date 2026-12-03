@@ -7,10 +7,11 @@
 //! `PLANT DETECTED`; its clean twin is the same command without `--plant`. The entropy hook is a generic, project
 //! framed table decoder over synthetic tables: it is not compatible with any proprietary texture codec.
 //!
-//! A clean run without `--validate` also gates spec 21 R1 on guest3's draw lists: a recording thread draws the
-//! streamed 2D textures (sampled in the vertex stage, texture table and root CBV changed before every draw; `--draws`
-//! per list), and their record p50 must be at most 250 ns per draw, over complete samples only. Copy and dispatch
-//! lists are reported separately and not gated.
+//! Every clean run reports the record times of guest3's draw lists: a recording thread draws the streamed 2D
+//! textures (sampled in the vertex stage, texture table and root CBV changed before every draw; `--draws` per list,
+//! 3 by default for Gate 7 continuity). `--gate-r1` gates spec 21 R1 (R1a): 1,000 draws per list, layers off, every
+//! sample present and every draw list of 1,000 draws, record p50 at most 250 ns per draw. Copy and dispatch lists are
+//! reported separately and not gated.
 
 mod assets;
 mod cli;
@@ -81,7 +82,8 @@ fn percentile(v: &mut [f64], p: usize) -> f64 {
 }
 
 /// Reports guest3's record times by list kind (spec 20 §6 metric: QPC ticks of a list's span over its commands) and,
-/// when `gate`, returns what fails spec 21 R1: dropped samples, no draw list, or a draw-list p50 above the limit.
+/// when `gate` (`--gate-r1`), returns what fails spec 21 R1a: dropped samples, no draw list, a draw list of other than
+/// [`cli::GATE_DRAWS`] draws (the gate workload did not run), or a draw-list p50 above the limit.
 /// Copy and dispatch lists are reported only: R1 is a cost per draw.
 fn record_gate(log: &host::Log, gate: bool) -> Option<String> {
     let ns = |ticks: u64| ticks as f64 * 1.0e9 / log.qpf.max(1) as f64;
@@ -105,6 +107,7 @@ fn record_gate(log: &host::Log, gate: bool) -> Option<String> {
     let unknown = log.records.iter().filter(|r| r.2 > REC_DRAW).count();
     let complete = log.qpf > 0 && log.lists == Some(log.records.len() as u64) && unknown == 0 && !per_draw.is_empty();
     if !gate {
+        println!("gate R1: not evaluated (lists of {draws} draws, report only; the gate run is --gate-r1)");
         return None;
     }
     if !complete {
@@ -116,7 +119,11 @@ fn record_gate(log: &host::Log, gate: bool) -> Option<String> {
             log.qpf
         ));
     }
-    println!("gate R1: record p50 {p50:.0} ns/draw (limit {RECORD_P50_MAX_NS:.0}) over {} draw lists", per_draw.len());
+    let other = log.records.iter().filter(|r| r.2 == REC_DRAW && r.1 > 0 && r.1 != u64::from(cli::GATE_DRAWS)).count();
+    if other > 0 {
+        return Some(format!("the R1 gate workload did not run: {other} draw lists of other than {} draws", cli::GATE_DRAWS));
+    }
+    println!("gate R1: record p50 {p50:.0} ns/draw (limit {RECORD_P50_MAX_NS:.0}) over {} draw lists of {draws} draws", per_draw.len());
     (p50 > RECORD_P50_MAX_NS).then(|| format!("record p50 {p50:.0} ns/draw is above the {RECORD_P50_MAX_NS:.0} ns/draw of spec 21 R1"))
 }
 
@@ -335,8 +342,8 @@ fn run_device(args: &Args, c: &Candidate, work: &Path) -> Res<Outcome> {
         process.traps(),
         process.probes()
     );
-    // Spec 21 R1, layers off, clean runs only (a plant's verdict does not depend on timing).
-    if let Some(why) = record_gate(&log, args.plant.is_none() && !args.validate) {
+    // Spec 21 R1a: `--gate-r1` runs only (layers off, no plant; enforced by the command line).
+    if let Some(why) = record_gate(&log, args.gate_r1) {
         println!("problem: {why}");
         problems.push(why);
     }
