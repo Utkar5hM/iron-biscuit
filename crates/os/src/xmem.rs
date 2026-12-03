@@ -5,7 +5,8 @@
 //! - guest placeholders ([`Xmem::reserve`], [`Xmem::split`], [`Xmem::coalesce`], [`Xmem::release`]): engine records
 //!   only. Host placeholders are [`Window`]'s business (W1 to W3);
 //! - views ([`Xmem::map`], [`Xmem::unmap`]): a range of a physical allocation mapped read-write over exactly one
-//!   guest placeholder (the Win32 rule, X2);
+//!   guest placeholder (the Win32 rule, X2); [`Xmem::map_device`] (GPU-only) and [`Xmem::map_host`] (CPU-only, the
+//!   owner imports the pages itself) are the two narrow spec 19 variants;
 //! - physical allocations ([`Xmem::alloc_phys`]): committed pagefile sections, bounded by `phys_budget`.
 //!
 //! Aliasing (X3). A physical page may be mapped at any number of guest pages: the views are the same host pages, so
@@ -150,6 +151,9 @@ enum Kind {
     View { phys: u32, offset: u64 },
     /// A device-only view (spec 19 X6): no section, no CPU bytes; the window keeps its host placeholder.
     Device,
+    /// A CPU-only view over a private, never-aliased allocation (spec 19 X7): no binds, and a publish over it marks
+    /// nothing. The allocation lives exactly as long as the view.
+    Host { phys: u32 },
 }
 
 struct Region {
@@ -218,6 +222,22 @@ struct Inner {
     fail_map_in: Option<u32>,
 }
 
+/// The planted host-map failure: counts `fail_map_in` down and fails once at zero.
+#[cfg(feature = "fault-injection")]
+fn injected(fail_map_in: &mut Option<u32>) -> Result<(), XmemError> {
+    match *fail_map_in {
+        Some(0) => {
+            *fail_map_in = None;
+            Err(XmemError::Injected)
+        }
+        Some(n) => {
+            *fail_map_in = Some(n - 1);
+            Ok(())
+        }
+        None => Ok(()),
+    }
+}
+
 fn aligned(v: u64) -> bool {
     v % PAGE_SIZE == 0
 }
@@ -253,9 +273,6 @@ impl MappedPlane {
         }
     }
 
-    fn all(&self, i0: usize, i1: usize) -> bool {
-        self.words(i0, i1).all(|(word, m)| word.load(SeqCst) & m == m)
-    }
 }
 
 impl Inner {
@@ -285,14 +302,7 @@ impl Inner {
             return Err(XmemError::PhysRange);
         }
         #[cfg(feature = "fault-injection")]
-        match self.fail_map_in {
-            Some(0) => {
-                self.fail_map_in = None;
-                return Err(XmemError::Injected);
-            }
-            Some(n) => self.fail_map_in = Some(n - 1),
-            None => {}
-        }
+        injected(&mut self.fail_map_in)?;
         // SAFETY: the range is one guest placeholder, so no view covers it and no reference points into it; every
         // map and unmap of this window runs under the engine mutex, which the caller holds.
         unsafe { self.window.map(&phys.section, r.offset, r.at, r.bytes) }.map_err(host)?;
@@ -324,7 +334,7 @@ impl Inner {
         if let (Some(first), Ok(pages)) = (GuestPage::containing(r.at), u32::try_from(r.bytes >> PAGE_SHIFT)) {
             bitmap.clear_dirty(first, pages);
         }
-        x.set_mapped(r.at, r.bytes, true);
+        x.set_plane(&x.mapped, r.at, r.bytes, true);
         let Some(phys) = self.phys.get_mut(&r.phys.0) else { return };
         for i in 0..r.bytes >> PAGE_SHIFT {
             let Some(page) = GuestPage::containing(r.at + (i << PAGE_SHIFT)) else { continue };
@@ -380,6 +390,8 @@ pub struct Xmem {
     budget: u64,
     bitmap: AliasBitmap,
     mapped: MappedPlane,
+    /// The pages inside a CPU-only view ([`Xmem::map_host`]): publishable, with nothing to upload.
+    host: MappedPlane,
     inner: Mutex<Inner>,
 }
 
@@ -403,14 +415,14 @@ impl Xmem {
             #[cfg(feature = "fault-injection")]
             fail_map_in: None,
         };
-        let (base, mapped) = (inner.window.base(), MappedPlane::new(pages));
-        Ok(Self { base, bytes: cfg.window_bytes, budget: cfg.phys_budget, bitmap, mapped, inner: Mutex::new(inner) })
+        let (base, mapped, host) = (inner.window.base(), MappedPlane::new(pages), MappedPlane::new(pages));
+        Ok(Self { base, bytes: cfg.window_bytes, budget: cfg.phys_budget, bitmap, mapped, host, inner: Mutex::new(inner) })
     }
 
-    /// Sets or clears the mapped bits of a 64 KiB-aligned range inside the window (engine mutex held).
-    fn set_mapped(&self, at: u64, bytes: u64, on: bool) {
+    /// Sets or clears the bits of a 64 KiB-aligned range inside the window in `plane` (engine mutex held).
+    fn set_plane(&self, plane: &MappedPlane, at: u64, bytes: u64, on: bool) {
         let i0 = ((at - self.base) >> PAGE_SHIFT) as usize;
-        self.mapped.set(i0, i0 + (bytes >> PAGE_SHIFT) as usize, on);
+        plane.set(i0, i0 + (bytes >> PAGE_SHIFT) as usize, on);
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -626,6 +638,39 @@ impl Xmem {
         Ok(())
     }
 
+    /// Maps a CPU-only view over the guest placeholder `[at, at + bytes)` (spec 19 X7): a fresh committed, zeroed
+    /// allocation of `bytes`, private to the view (no [`Phys`] id is handed out, so nothing else maps or frees it),
+    /// mapped read-write at `at`. No bind is queued: the owner imports the view itself, so the window's GPU pages
+    /// stay unbound. [`Xmem::publish`] over it is accepted and marks nothing; [`Xmem::unmap`] queues no unbind and
+    /// frees the allocation. All or nothing: a refusal leaves no allocation, budget charge or view behind.
+    pub fn map_host(&self, at: u64, bytes: u64) -> Result<(), XmemError> {
+        let mut inner = self.lock();
+        let inner = &mut *inner;
+        inner.in_window(at, bytes)?;
+        let region = inner.regions.get_mut(&at).filter(|g| g.kind == Kind::Placeholder && g.bytes == bytes).ok_or(XmemError::NotPlaceholder)?;
+        if inner.committed.checked_add(bytes).is_none_or(|total| total > self.budget) {
+            return Err(XmemError::OutOfPhys);
+        }
+        let id = inner.next_phys;
+        let next = id.checked_add(1).ok_or(XmemError::OutOfPhys)?;
+        #[cfg(feature = "fault-injection")]
+        injected(&mut inner.fail_map_in)?;
+        let section = Section::new(bytes).map_err(host)?;
+        // SAFETY: the range is one guest placeholder, so no view covers it and no reference points into it; under
+        // the engine mutex. On a refusal the section drops here, unmapped: nothing to roll back.
+        unsafe { inner.window.map(&section, 0, at, bytes) }.map_err(host)?;
+        region.kind = Kind::Host { phys: id };
+        // Closed from the start: `map` and `free_phys` refuse the id, and `unmap` drops the record.
+        inner.phys.insert(id, PhysRec { section, closed: true, views: 1, pages: Vec::new() });
+        inner.next_phys = next;
+        inner.committed += bytes;
+        if let (Some(first), Ok(pages)) = (GuestPage::containing(at), u32::try_from(bytes >> PAGE_SHIFT)) {
+            self.bitmap.clear_dirty(first, pages);
+        }
+        self.set_plane(&self.host, at, bytes, true);
+        Ok(())
+    }
+
     /// Unmaps the view that starts at `at`, leaving one guest placeholder of its size, and queues the unbinds. A
     /// `DIRTY` page hands its mark to a surviving alias of its physical page, else the mark is dropped (X4).
     pub fn unmap(&self, at: u64) -> Result<(), XmemError> {
@@ -633,6 +678,21 @@ impl Xmem {
         let inner = &mut *inner;
         inner.in_window(at, PAGE_SIZE)?;
         let region = inner.regions.get_mut(&at).ok_or(XmemError::NotView)?;
+        if let Kind::Host { phys: id } = region.kind {
+            // SAFETY: a view this engine mapped, under the engine mutex (as below).
+            unsafe { inner.window.unmap(at) }.map_err(host)?;
+            region.kind = Kind::Placeholder;
+            let bytes = region.bytes;
+            self.set_plane(&self.host, at, bytes, false);
+            // Only a publish over a mixed range marks these pages; no upload reads them.
+            if let (Some(first), Ok(pages)) = (GuestPage::containing(at), u32::try_from(bytes >> PAGE_SHIFT)) {
+                self.bitmap.clear_dirty(first, pages);
+            }
+            if let Some(rec) = inner.phys.remove(&id) {
+                inner.committed -= rec.section.bytes();
+            }
+            return Ok(());
+        }
         if region.kind == Kind::Device {
             region.kind = Kind::Placeholder;
             let bytes = region.bytes;
@@ -651,7 +711,7 @@ impl Xmem {
         let bytes = region.bytes;
         // Not publishable from here on, before any mark is moved or dropped: a publish that still got in leaves
         // a mark on a page with no view, which the next map of that page drops.
-        self.set_mapped(at, bytes, false);
+        self.set_plane(&self.mapped, at, bytes, false);
         let Some(phys) = inner.phys.get_mut(&id) else { return Ok(()) };
         for i in 0..bytes >> PAGE_SHIFT {
             let Some(page) = GuestPage::containing(at + (i << PAGE_SHIFT)) else { continue };
@@ -677,8 +737,10 @@ impl Xmem {
     }
 
     /// Declares that the CPU bytes of `[addr, addr + bytes)` must become GPU-visible at the next boundary. Every
-    /// page of the range must be inside a mapped view, else `NotView` and nothing is marked. Any thread; a range
-    /// check, a lock-free test of the mapped plane and a wait-free mark: no lock, no system call.
+    /// page of the range must be inside a mapped view ([`Xmem::map`] or [`Xmem::map_host`]), else `NotView` and
+    /// nothing is marked. Pages of a CPU-only view need no upload: a range of only those is accepted and marks
+    /// nothing. Any thread; a range check, a lock-free test of the two planes and a wait-free mark: no lock, no
+    /// system call.
     ///
     /// A publish must not race an unmap of its own range. If it does, its mark may land on a page that is no longer
     /// mapped (dropped at the next boundary or map); only when that page is also mapped again before the mark lands
@@ -691,9 +753,17 @@ impl Xmem {
         if off.checked_add(bytes).is_none_or(|end| end > self.bytes) {
             return Err(XmemError::OutOfWindow);
         }
-        let i0 = (off >> PAGE_SHIFT) as usize;
-        if !self.mapped.all(i0, i0 + (bytes >> PAGE_SHIFT) as usize) {
-            return Err(XmemError::NotView);
+        let (i0, i1) = ((off >> PAGE_SHIFT) as usize, ((off + bytes) >> PAGE_SHIFT) as usize);
+        let mut uploads = false;
+        for ((mapped, m), (host, _)) in self.mapped.words(i0, i1).zip(self.host.words(i0, i1)) {
+            let (mapped, host) = (mapped.load(SeqCst) & m, host.load(SeqCst) & m);
+            if mapped | host != m {
+                return Err(XmemError::NotView);
+            }
+            uploads |= mapped != 0;
+        }
+        if !uploads {
+            return Ok(());
         }
         self.bitmap.mark_dirty_range(page_at(addr)?, (bytes >> PAGE_SHIFT) as u32).map(drop).ok_or(XmemError::OutOfWindow)
     }

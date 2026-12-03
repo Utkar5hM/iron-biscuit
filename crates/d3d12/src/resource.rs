@@ -2,10 +2,10 @@
 //!
 //! Every D3D12 heap is a reserved range of the Slice 6 guest window, so a buffer's `GetGPUVirtualAddress` is a guest
 //! address. DEFAULT heaps are `W`: an `Xmem::map_device` view, bound in the sparse window at the next boundary,
-//! GPU-only (`Map` is `E_INVALIDARG` [A] PC). UPLOAD and READBACK heaps are `H`: physical pages mapped at the guest
-//! address and imported as a `HostBuffer`; `Map` returns the guest address itself and `Unmap` is a no-op (the
-//! import is host-coherent or refused). UPLOAD is GPU read-only and READBACK a copy destination only [A] PC; a list
-//! that writes READBACK makes its writes visible to the host before its signal (`list.rs`, `Close`). Textures are their own `VkImage` (GPU address 0) and are tracked by image id.
+//! GPU-only (`Map` is `E_INVALIDARG` [A] PC). UPLOAD and READBACK heaps are `H`: an `Xmem::map_host` view (private
+//! pages at the guest address, no sparse binds, publish a no-op) imported as a `HostBuffer`; `Map` returns the guest
+//! address itself and `Unmap` is a no-op (the import is host-coherent or refused). UPLOAD is GPU read-only and
+//! READBACK a copy destination only [A] PC; a list that writes READBACK makes its writes visible to the host before its signal (`list.rs`, `Close`). Textures are their own `VkImage` (GPU address 0) and are tracked by image id.
 //!
 //! Struct layouts **[A]\*** from `d3d12.h` v1.619.5 (x64): `D3D12_HEAP_PROPERTIES` 20 bytes, `D3D12_HEAP_DESC` 48,
 //! `D3D12_RESOURCE_DESC` 56.
@@ -17,7 +17,6 @@ use ash::vk;
 use biscuit_gpu::host::HostBuffer;
 use biscuit_gpu::{ResidentImage, TextureDesc, TextureSpec};
 use biscuit_mem::page::PAGE_SIZE;
-use biscuit_os::{MapReq, Phys};
 use std::ffi::c_void;
 use biscuit_mem::timeline::{MAX_QUEUES, Point, QueueId, RetireAt};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -105,8 +104,8 @@ pub struct Place {
     pub bytes: u64,
     /// `D3D12_HEAP_TYPE`.
     pub ty: u32,
-    /// `H` backing: the physical pages and the imported buffer.
-    pub host: Option<(Phys, HostBuffer, Box<HostPlace>)>,
+    /// `H` backing: the imported buffer over the `Xmem::map_host` view at `va`.
+    pub host: Option<(HostBuffer, Box<HostPlace>)>,
     /// `H` only: per queue id, the last submitted value that wrote the placement (READBACK copy destinations), the
     /// one cross-queue edge of an `H` range (spec 19 D4). Owner only.
     last_write: [AtomicU64; MAX_QUEUES],
@@ -129,24 +128,9 @@ impl Place {
             rt.place_window(va, bytes);
             return Ok(Arc::new(Self { rt: rt.clone(), va, bytes, ty, host: None, last_write: Default::default() }));
         }
-        let undo = |phys: Option<Phys>, mapped: bool| {
-            if mapped {
-                let _ = x.unmap(va);
-            }
-            if let Some(p) = phys {
-                let _ = x.free_phys(p);
-            }
+        // A refused `map_host` leaves the placeholder and no allocation; a refused import unmaps (freeing the pages).
+        if x.map_host(va, bytes).is_err() {
             let _ = x.release(va);
-        };
-        let phys = match x.alloc_phys(bytes) {
-            Ok(p) => p,
-            Err(_) => {
-                undo(None, false);
-                return Err(E_OUTOFMEMORY);
-            }
-        };
-        if x.map(MapReq { phys, offset: 0, at: va, bytes }).is_err() {
-            undo(Some(phys), false);
             return Err(E_OUTOFMEMORY);
         }
         // SAFETY: `[va, va + bytes)` is a committed read-write view of this process that stays mapped until the
@@ -154,13 +138,14 @@ impl Place {
         let buf = match unsafe { HostBuffer::import(&rt.dev, va as *mut u8, bytes) } {
             Ok(b) => b,
             Err(_) => {
-                undo(Some(phys), true);
+                let _ = x.unmap(va);
+                let _ = x.release(va);
                 return Err(E_OUTOFMEMORY);
             }
         };
         let place = Box::new(HostPlace { base: va, bytes, buffer: buf.buffer, bda: buf.bda });
         rt.place_host(&place);
-        Ok(Arc::new(Self { rt: rt.clone(), va, bytes, ty, host: Some((phys, buf, place)), last_write: Default::default() }))
+        Ok(Arc::new(Self { rt: rt.clone(), va, bytes, ty, host: Some((buf, place)), last_write: Default::default() }))
     }
 
     /// Owner only: the points a new write of this placement waits for (write after write across queues).
@@ -186,14 +171,12 @@ impl Drop for Place {
         // The last holder is the owner's graveyard, after every submission that could read it retired.
         let x = &self.rt.xmem;
         self.rt.unplace(self.va, self.bytes);
-        if let Some((phys, buf, _place)) = self.host.take() {
-            // SAFETY: no pending GPU work uses it (graveyard contract).
+        if let Some((buf, _place)) = self.host.take() {
+            // SAFETY: no pending GPU work uses it (graveyard contract). Destroyed before the view goes.
             unsafe { buf.destroy(&self.rt.dev) };
-            let _ = x.unmap(self.va);
-            let _ = x.free_phys(phys);
-        } else {
-            let _ = x.unmap(self.va);
         }
+        // `W`: queues the unbinds; `H`: unmaps the view and frees its private pages.
+        let _ = x.unmap(self.va);
         let _ = x.release(self.va);
     }
 }
