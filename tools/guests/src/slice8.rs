@@ -250,6 +250,9 @@ pub const D_SHUT_MEM: u32 = 8;
 
 /// `Host3::mode`.
 pub const MODE3_RUN: u32 = 0;
+/// `guest3`'s entry result when the recording thread did not join in time: it may still run guest code, so the host
+/// must not unload the image or free anything the thread can reach, and exits nonzero instead.
+pub const RESULT_STRANDED: u32 = 0xFFFF_0010;
 
 /// Draws per R1 list when `Host3::draws` is 0, as `slice7`'s `DRAWS_PER_LIST`.
 pub const DRAWS_PER_LIST: u32 = 3;

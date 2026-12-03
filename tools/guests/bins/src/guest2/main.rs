@@ -54,6 +54,8 @@ impl<T> Shared<T> {
 static HOST: AtomicPtr<Host2> = AtomicPtr::new(core::ptr::null_mut());
 static FAILED: AtomicU32 = AtomicU32::new(0);
 static CHECKS: AtomicU32 = AtomicU32::new(0);
+/// Set when a thread of this image did not join; the entry then returns [`RESULT_STRANDED`].
+pub static STRANDED: AtomicU32 = AtomicU32::new(0);
 
 /// The host table of this call.
 pub fn host() -> &'static Host2 {
@@ -146,6 +148,9 @@ pub unsafe extern "system" fn guest_entry(table: *const Host2) -> u32 {
         MODE2_COM_TRAP => com_trap(),
         _ => return 0xFFFF_0003,
     };
+    if STRANDED.load(SeqCst) != 0 {
+        return RESULT_STRANDED;
+    }
     let failed = FAILED.load(SeqCst);
     note(N_RESULT, u64::from(failed), u64::from(CHECKS.load(SeqCst)));
     failed

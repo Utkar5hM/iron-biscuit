@@ -364,6 +364,12 @@ fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8
         let entry: Guest2Entry = std::mem::transmute::<usize, Guest2Entry>(image.entry());
         entry(&table)
     };
+    if code == RESULT_STRANDED {
+        // A guest2 thread did not join and may still run guest code: the image stays mapped and nothing it can reach
+        // (the runtime, the window, the host log) is uninstalled or freed. The process ends here instead.
+        println!("guest2: a guest thread did not join; exiting without unloading the image");
+        std::process::exit(i32::from(Outcome::Fail.code()));
+    }
     let (log, allocs, regions) = host::finish();
     let trace = causal::finish();
     let direct_gpu = gputime::finish();
@@ -372,7 +378,7 @@ fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8
         fault::arm(f, false);
         fault::hits(f)
     });
-    // SAFETY: the guest joined its threads (or failed before the harness unloads it at exit).
+    // SAFETY: the guest returned and joined every thread it started (a stranded thread exited the process above).
     unsafe { image.process_detach() };
     // SAFETY: no thread runs or returns into the image any more.
     unsafe { image.unload() }?;

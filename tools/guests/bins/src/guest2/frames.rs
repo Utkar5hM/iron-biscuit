@@ -569,14 +569,26 @@ fn flush_setup(s: &State) -> Result<(), Failed> {
     Ok(())
 }
 
-fn teardown(s: &State) -> Result<(), Failed> {
+/// Stops and joins every started recording thread, closing its handles. A thread that does not join may still run
+/// guest code: it and everything after it stay as they are, and the entry reports [`RESULT_STRANDED`].
+fn join(s: &State) -> Result<(), Failed> {
     QUIT.store(1, SeqCst);
-    for t in &s.threads {
+    for t in s.threads.iter().filter(|t| !t.handle.is_null()) {
         d3d::SetEvent(t.start);
-        ensure!(d3d::WaitForSingleObject(t.handle, WAIT_MS) == 0);
+        if d3d::WaitForSingleObject(t.handle, WAIT_MS) != 0 {
+            crate::STRANDED.store(1, SeqCst);
+            ensure!(false);
+        }
         for h in [t.handle, t.start, t.done] {
             ensure!(d3d::CloseHandle(h) != 0);
         }
+    }
+    Ok(())
+}
+
+/// Releases everything once [`join`] joined every recording thread.
+fn teardown(s: &State) -> Result<(), Failed> {
+    for t in &s.threads {
         d3d::release(t.list);
         d3d::release(t.alloc);
     }
@@ -680,8 +692,17 @@ pub fn run(h: &Host2) -> Result<(), Failed> {
     if h.flags >> FLAG_DRAWS_SHIFT != 0 {
         LIST_DRAWS.store(h.flags >> FLAG_DRAWS_SHIFT, SeqCst);
     }
-    start_threads(s)?;
+    let started = start_threads(s);
     let s = state();
+    // Every started thread is joined before the guest returns, whatever the frames did.
+    let ran = started.and_then(|()| frames(h, s, compiled_from));
+    let joined = join(s);
+    ran?;
+    joined?;
+    teardown(s)
+}
+
+fn frames(h: &Host2, s: &State, compiled_from: i64) -> Result<(), Failed> {
     for frame in 0..h.frames {
         let from = qpc();
         let go = one_frame(h, s, frame)?;
@@ -693,5 +714,5 @@ pub fn run(h: &Host2) -> Result<(), Failed> {
             break;
         }
     }
-    teardown(s)
+    Ok(())
 }

@@ -7,6 +7,9 @@ use core::ffi::c_void;
 pub const MODE2_FRAMES: u32 = 0;
 /// `Host2::mode`: call one unimplemented COM slot (`ID3D12Device::GetNodeCount`, slot 7), which must never return.
 pub const MODE2_COM_TRAP: u32 = 1;
+/// `guest2`'s entry result when a recording thread did not join in time: it may still run guest code, so the host
+/// must not unload the image or free anything the thread can reach, and exits nonzero instead.
+pub const RESULT_STRANDED: u32 = 0xFFFF_0010;
 /// `Host2::flags`: present every frame through `IBiscuitPresent`.
 pub const FLAG_PRESENT: u32 = 1;
 
