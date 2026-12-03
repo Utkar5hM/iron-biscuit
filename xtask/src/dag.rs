@@ -11,6 +11,7 @@
 //! - `biscuit-bind`: no dependency of any kind (the crate stays empty);
 //! - `biscuit-loader`: no workspace crate; `biscuit-os`: only `biscuit-mem` and `biscuit-loader`;
 //!   `biscuit-svc`: only `biscuit-os` (spec 17 §1);
+//! - `biscuit-d3d12`: only `biscuit-mem`, `biscuit-frame`, `biscuit-gpu`, `biscuit-lift`, and `biscuit-os` (spec 19 §1);
 //! - no crate in `crates/` depends on `biscuit-bind`, on anything under `tools/`, or on `xtask`.
 //!
 //! Crates not listed above (future upper crates) get only the last rule.
@@ -29,6 +30,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("biscuit-loader", &[]),
     ("biscuit-os", &["biscuit-mem", "biscuit-loader"]),
     ("biscuit-svc", &["biscuit-os"]),
+    ("biscuit-d3d12", &["biscuit-mem", "biscuit-frame", "biscuit-gpu", "biscuit-lift", "biscuit-os"]),
 ];
 
 /// One dependency entry: its key, its effective package name and its `path`, when it has one.
@@ -293,5 +295,14 @@ mod tests {
         assert!(check(&crate_with("biscuit-svc", &["biscuit-os"])).is_empty());
         let direct = check(&crate_with("biscuit-svc", &["biscuit-os", "biscuit-loader", "biscuit-mem"]));
         assert_eq!(direct.len(), 2, "loader types come through biscuit-os only: {direct:?}");
+    }
+
+    #[test]
+    fn d3d12_row() {
+        let allowed = ["biscuit-mem", "biscuit-frame", "biscuit-gpu", "biscuit-lift", "biscuit-os"];
+        assert!(check(&crate_with("biscuit-d3d12", &allowed)).is_empty());
+        for forbidden in ["biscuit-svc", "biscuit-loader", "biscuit-stream"] {
+            assert_eq!(check(&crate_with("biscuit-d3d12", &[forbidden])).len(), 1, "{forbidden}");
+        }
     }
 }
