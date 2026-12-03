@@ -31,6 +31,8 @@ const SLOT_ENTRIES: u64 = 1 << MAX_LOG;
 pub const MAGIC: u32 = u32::from_le_bytes(*b"IBE0");
 /// Largest output of one chunk.
 pub const MAX_CHUNK_OUT: u32 = 64 * 1024;
+/// Most chunks in one frame (one status word each).
+pub const MAX_CHUNKS: u32 = 4096;
 /// Workgroup size.
 pub const GROUP: u32 = 64;
 /// Bytes of one GPU chunk record (`in_word, bits, out_off, out_len, state0, state_end`).
@@ -93,8 +95,8 @@ impl Frame {
             return Err(Corrupt("bad magic or version"));
         }
         let (slot, log, count, total) = (h(2)?, h(3)?, h(4)?, h(5)?);
-        if slot as usize >= SLOTS || log == 0 || log > MAX_LOG {
-            return Err(Corrupt("slot or log out of range"));
+        if slot as usize >= SLOTS || log == 0 || log > MAX_LOG || count > MAX_CHUNKS {
+            return Err(Corrupt("slot, log or chunk count out of range"));
         }
         if total != out_bytes {
             return Err(Corrupt("frame size differs from UncompressedSize"));

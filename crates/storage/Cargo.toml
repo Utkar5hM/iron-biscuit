@@ -1,0 +1,26 @@
+[package]
+name = "biscuit-storage"
+description = "Storage queue (Slice 8): PC IDStorageFactory / IDStorageQueue-shaped requests, stored and zlib codecs, the generic GPU entropy hook and file-to-GPU streaming lanes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ash.workspace = true
+biscuit-gpu = { path = "../gpu" }
+biscuit-mem = { path = "../mem" }
+biscuit-os = { path = "../os" }
+biscuit-stream = { path = "../stream" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader"] }
+
+[features]
+# Planted-fault hooks for the gate harnesses (spec 21 §8; owner amendment: deterministic per-tag request delay); never
+# in production builds.
+fault-injection = []
+
+[lints]
+workspace = true

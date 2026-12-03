@@ -179,6 +179,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "biscuit-storage"
+version = "0.0.0"
+dependencies = [
+ "ash",
+ "biscuit-gpu",
+ "biscuit-mem",
+ "biscuit-os",
+ "biscuit-stream",
+ "windows-sys",
+]
+
+[[package]]
 name = "biscuit-stream"
 version = "0.0.0"
 dependencies = [
