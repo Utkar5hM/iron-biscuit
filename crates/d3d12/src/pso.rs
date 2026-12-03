@@ -9,7 +9,7 @@
 //! Struct layouts **[A]\*** from `d3d12.h` v1.619.5 (x64): `D3D12_GRAPHICS_PIPELINE_STATE_DESC` 656 bytes,
 //! `D3D12_COMPUTE_PIPELINE_STATE_DESC` 56; enum values from the same header.
 
-use crate::com::{Com, E_INVALIDARG, Guid, Hresult, IID_PIPELINE_STATE, IID_ROOT_SIGNATURE, Interface, child_iids};
+use crate::com::{Com, E_INVALIDARG, Guid, Hresult, IID_PAGEABLE, IID_PIPELINE_STATE, IID_ROOT_SIGNATURE, Interface, child_iids};
 use crate::container::{self, Ibs0, SgprRoot, ShaderStage};
 use crate::rootsig::{self, VERTEX_SLOTS};
 use crate::rt::{Descriptors, Runtime, format, is_depth};
@@ -78,13 +78,24 @@ pub struct UsedDesc {
     pub push_offset: Option<u32>,
 }
 
+/// A root CBV one pipeline reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsedCbv {
+    /// Root parameter.
+    pub param: u32,
+    /// Written through its device address.
+    pub write: bool,
+    /// Declared block bytes (the range a draw tracks and must find in one placement).
+    pub bytes: u32,
+}
+
 /// What a pipeline reads, published by its compile job before the compile.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Used {
     /// Descriptors (deduplicated by parameter and offset).
     pub descs: Vec<UsedDesc>,
-    /// Root CBV parameters read, and whether written through a device address.
-    pub cbvs: Vec<(u32, bool)>,
+    /// Root CBVs read.
+    pub cbvs: Vec<UsedCbv>,
     /// Vertex buffer slots read.
     pub vbs: Vec<u32>,
 }
@@ -103,12 +114,26 @@ pub struct Pso {
     pub used: Arc<OnceLock<Used>>,
     /// Graphics: the list topology `IASetPrimitiveTopology` must name (`D3D_PRIMITIVE_TOPOLOGY`).
     pub topology: u32,
+    /// Graphics: the attachment formats the bound targets must match.
+    pub targets: Targets,
+}
+
+/// Attachment formats of a graphics pipeline (dynamic rendering needs the bound views to match exactly).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Targets {
+    /// Color formats `0..n`.
+    pub colors: [vk::Format; 8],
+    /// Color target count.
+    pub n: usize,
+    /// Depth format (`UNDEFINED`: no depth target).
+    pub depth: vk::Format,
 }
 
 impl Interface for Pso {
     const NAME: &'static str = "ID3D12PipelineState";
     const TRAP: usize = 7;
-    const IIDS: &'static [Guid] = child_iids!(IID_PIPELINE_STATE);
+    // `ID3D12PipelineState : ID3D12Pageable` [A]* PC.
+    const IIDS: &'static [Guid] = child_iids!(IID_PAGEABLE, IID_PIPELINE_STATE);
     fn vtable() -> &'static [usize] {
         static V: OnceLock<Box<[usize]>> = OnceLock::new();
         crate::com::build::<Self, 7>(&V, 9, &[])
@@ -210,6 +235,14 @@ struct Cached {
     len: usize,
 }
 
+/// `D3D12_INPUT_LAYOUT_DESC`: `{pInputElementDescs, NumElements}` (16 bytes, x64).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct InputLayout {
+    elements: *const c_void,
+    count: u32,
+}
+
 /// `D3D12_GRAPHICS_PIPELINE_STATE_DESC`.
 #[repr(C)]
 pub struct GraphicsPsoDesc {
@@ -224,7 +257,7 @@ pub struct GraphicsPsoDesc {
     sample_mask: u32,
     raster: Raster,
     depth: Depth,
-    input: Cached,
+    input: InputLayout,
     strip_cut: u32,
     topology_type: u32,
     num_rts: u32,
@@ -246,7 +279,7 @@ pub struct ComputePsoDesc {
     flags: u32,
 }
 
-const _: () = assert!(size_of::<GraphicsPsoDesc>() == 656 && size_of::<ComputePsoDesc>() == 56 && size_of::<Blend>() == 328);
+const _: () = assert!(size_of::<GraphicsPsoDesc>() == 656 && size_of::<ComputePsoDesc>() == 56 && size_of::<Blend>() == 328 && size_of::<InputLayout>() == 16);
 
 fn blend_factor(b: u32) -> Option<vk::BlendFactor> {
     use vk::BlendFactor as F;
@@ -298,12 +331,18 @@ fn blend_state(b: &RtBlend) -> Option<BlendState> {
     })
 }
 
-/// The fixed-function part of a graphics description (shaders and bindings come from the job), and the list
-/// topology it draws.
-fn fixed(d: &GraphicsPsoDesc) -> Option<(GraphicsDesc, u32)> {
+/// The fixed-function part of a graphics description (shaders and bindings come from the job), the list topology
+/// it draws, and its attachment formats.
+///
+/// Refused: an input layout (shaders fetch vertices through the vertex-slot addresses; the PC input assembler is not
+/// implemented) and any depth bias (the host pipeline has no bias state; a nonzero bias would be silently dropped).
+fn fixed(d: &GraphicsPsoDesc) -> Option<(GraphicsDesc, u32, Targets)> {
     let none = |b: &Bytecode| b.ptr.is_null() || b.len == 0;
     let (r, z) = (&d.raster, &d.depth);
     if !(none(&d.ds) && none(&d.hs) && none(&d.gs)) || !d.stream_out.decl.is_null() || d.blend.alpha_to_coverage != 0 {
+        return None;
+    }
+    if d.input.count != 0 || r.bias != 0 || r.bias_clamp != 0.0 || r.slope != 0.0 {
         return None;
     }
     if r.fill != 3 || r.clip == 0 || r.conservative != 0 || r.forced_samples != 0 || z.stencil != 0 || d.samples != [1, 0] || d.sample_mask & 1 == 0 {
@@ -340,7 +379,9 @@ fn fixed(d: &GraphicsPsoDesc) -> Option<(GraphicsDesc, u32)> {
     } else if z.enable != 0 {
         return None;
     }
-    Some((g, list))
+    let mut t = Targets { n: g.color_formats.len(), depth: g.depth_format, ..Targets::default() };
+    t.colors[..t.n].copy_from_slice(&g.color_formats);
+    Some((g, list, t))
 }
 
 /// The lift configuration of one stage against `root`.
@@ -402,9 +443,33 @@ fn strides(rt: &Runtime) -> (u32, u32) {
 }
 
 const BAD: biscuit_gpu::Error = biscuit_gpu::Error::Invalid("lifted shader reads outside its root signature (spec 19 C5)");
+const NO_CBV_BYTES: biscuit_gpu::Error = biscuit_gpu::Error::Invalid("root CBV read with no declared block size (spec 19 D2)");
 
-/// Maps one lifted stage onto `root`: its bindings, the SPIR-V with renumbered bindings, and what it reads.
-fn map_stage(out: &LiftOutput, root: &RootData, backend: RootBackend, strides: (u32, u32), used: &mut Used) -> biscuit_gpu::Result<(Vec<u32>, StageBindings)> {
+/// The root CBV block sizes the stages declare (the largest per parameter); each must name a root CBV parameter.
+fn declared_cbvs(root: &RootData, stages: &[&Ibs0]) -> Result<Vec<(u32, u32)>, Hresult> {
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for &(param, bytes) in stages.iter().flat_map(|s| &s.cbv_bytes) {
+        if root.params.get(param as usize) != Some(&RootParam::Cbv) {
+            return Err(E_INVALIDARG);
+        }
+        match out.iter_mut().find(|c| c.0 == param) {
+            Some(c) => c.1 = c.1.max(bytes),
+            None => out.push((param, bytes)),
+        }
+    }
+    Ok(out)
+}
+
+/// Maps one lifted stage onto `root`: its bindings, the SPIR-V with renumbered bindings, and what it reads. `cbv` is
+/// the declared root CBV block sizes; reading a root CBV without one is refused.
+fn map_stage(
+    out: &LiftOutput,
+    root: &RootData,
+    cbv: &[(u32, u32)],
+    backend: RootBackend,
+    strides: (u32, u32),
+    used: &mut Used,
+) -> biscuit_gpu::Result<(Vec<u32>, StageBindings)> {
     let b = &out.binding;
     let guest = root.guest();
     let mut renumber: Vec<(u32, u32)> = Vec::new();
@@ -463,9 +528,10 @@ fn map_stage(out: &LiftOutput, root: &RootData, backend: RootBackend, strides: (
             if root.params.get(bank as usize) != Some(&RootParam::Cbv) {
                 return Err(BAD);
             }
-            match used.cbvs.iter_mut().find(|c| c.0 == bank) {
-                Some(c) => c.1 |= write,
-                None => used.cbvs.push((bank, write)),
+            let bytes = cbv.iter().find(|c| c.0 == bank).map(|c| c.1).ok_or(NO_CBV_BYTES)?;
+            match used.cbvs.iter_mut().find(|c| c.param == bank) {
+                Some(c) => c.write |= write,
+                None => used.cbvs.push(UsedCbv { param: bank, write, bytes }),
             }
         } else if bank < guest + VERTEX_SLOTS && !write {
             if !used.vbs.contains(&(bank - guest)) {
@@ -533,21 +599,22 @@ pub unsafe fn create_graphics(rt: &Arc<Runtime>, d: &GraphicsPsoDesc) -> Result<
     // SAFETY: caller contract.
     let root = unsafe { root_of(d.root) }?;
     let (vs, ps) = (stage(&d.vs, ShaderStage::Vertex)?, stage(&d.ps, ShaderStage::Pixel)?);
-    let (g, topology) = fixed(d).ok_or(E_INVALIDARG)?;
+    let (g, topology, targets) = fixed(d).ok_or(E_INVALIDARG)?;
+    let cbv = declared_cbvs(&root, &[&vs, &ps])?;
     let (vcfg, pcfg) = (lift_cfg(rt, &vs, &root).ok_or(E_INVALIDARG)?, lift_cfg(rt, &ps, &root).ok_or(E_INVALIDARG)?);
     let used = Arc::new(OnceLock::new());
     let (l1, r2, u2, backend, st) = (rt.l1.clone(), root.clone(), used.clone(), rt.cfg.backend, strides(rt));
     let job = Box::new(move || {
         let (vo, po) = (lift(&l1, &vs, &vcfg)?, lift(&l1, &ps, &pcfg)?);
         let mut u = Used::default();
-        let (vs, vs_bindings) = map_stage(&vo, &r2, backend, st, &mut u)?;
-        let (fs, fs_bindings) = map_stage(&po, &r2, backend, st, &mut u)?;
+        let (vs, vs_bindings) = map_stage(&vo, &r2, &cbv, backend, st, &mut u)?;
+        let (fs, fs_bindings) = map_stage(&po, &r2, &cbv, backend, st, &mut u)?;
         check_push(backend, &vs_bindings, &fs_bindings)?;
         let _ = u2.set(u);
         Ok(Stages::Graphics { vs, fs, vs_bindings, fs_bindings })
     });
     let id = rt.compiler.request_deferred(job, DeferredDesc::Graphics(g)).map_err(|_| E_INVALIDARG)?;
-    Ok(Com::create(Pso { rt: rt.clone(), id, compute: false, root, used, topology }))
+    Ok(Com::create(Pso { rt: rt.clone(), id, compute: false, root, used, topology, targets }))
 }
 
 /// `CreateComputePipelineState` body.
@@ -558,19 +625,20 @@ pub unsafe fn create_compute(rt: &Arc<Runtime>, d: &ComputePsoDesc) -> Result<*m
     // SAFETY: caller contract.
     let root = unsafe { root_of(d.root) }?;
     let cs = stage(&d.cs, ShaderStage::Compute)?;
+    let cbv = declared_cbvs(&root, &[&cs])?;
     let cfg = lift_cfg(rt, &cs, &root).ok_or(E_INVALIDARG)?;
     let used = Arc::new(OnceLock::new());
     let (l1, r2, u2, backend, st) = (rt.l1.clone(), root.clone(), used.clone(), rt.cfg.backend, strides(rt));
     let job = Box::new(move || {
         let out = lift(&l1, &cs, &cfg)?;
         let mut u = Used::default();
-        let (cs, bindings) = map_stage(&out, &r2, backend, st, &mut u)?;
+        let (cs, bindings) = map_stage(&out, &r2, &cbv, backend, st, &mut u)?;
         check_push(backend, &bindings, &StageBindings::default())?;
         let _ = u2.set(u);
         Ok(Stages::Compute { cs, bindings })
     });
     let id = rt.compiler.request_deferred(job, DeferredDesc::Compute).map_err(|_| E_INVALIDARG)?;
-    Ok(Com::create(Pso { rt: rt.clone(), id, compute: true, root, used, topology: 0 }))
+    Ok(Com::create(Pso { rt: rt.clone(), id, compute: true, root, used, topology: 0, targets: Targets::default() }))
 }
 
 /// Push backend: the pipeline's descriptors must fit one push (spec 19 G2: refused at creation otherwise).

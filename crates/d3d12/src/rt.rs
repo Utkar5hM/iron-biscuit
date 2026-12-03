@@ -223,12 +223,14 @@ impl Runtime {
         }
     }
 
-    /// Where `[va, va + len)` lives: one placement must hold the whole range. Lock-free (two atomic loads).
+    /// Where `[va, va + len)` lives: one placement must hold the whole range contiguously. Every page of the range is
+    /// checked (two `W` heaps with an unplaced or `H` gap between them share the `W` page value, so the endpoints
+    /// alone prove nothing). Lock-free: one atomic load per 64 KiB page.
     pub fn host(&self, va: u64, len: u64) -> Option<HostRange> {
         let last = va.checked_add(len.max(1) - 1)?;
         let (a, b) = (self.page_index(va)?, self.page_index(last)?);
-        let (v, w) = (self.pages[a].load(Ordering::Acquire), self.pages[b].load(Ordering::Acquire));
-        if v == 0 || v != w {
+        let v = self.pages[a].load(Ordering::Acquire);
+        if v == 0 || self.pages[a + 1..=b].iter().any(|p| p.load(Ordering::Acquire) != v) {
             return None;
         }
         let off = va - self.xmem.base();
@@ -238,7 +240,7 @@ impl Runtime {
         // SAFETY: a non-W value is a `HostPlace` published by `place_host`, freed only behind the GPU after `unplace`.
         let place = unsafe { &*(v as *const HostPlace) };
         let rel = va.checked_sub(place.base)?;
-        (rel + len <= place.bytes).then_some(HostRange { buffer: place.buffer, offset: rel, bda: place.bda + rel, window: false })
+        (rel.checked_add(len)? <= place.bytes).then_some(HostRange { buffer: place.buffer, offset: rel, bda: place.bda + rel, window: false })
     }
 
     /// True when `point` completed (a timeline query, never a wait).

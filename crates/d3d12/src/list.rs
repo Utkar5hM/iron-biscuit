@@ -16,11 +16,11 @@ use crate::com::{
     child_iids,
 };
 use crate::descriptors::{Desc, Heap, INCREMENT, TYPE_SAMPLER};
-use crate::pso::{Pso, RootData, Used};
+use crate::pso::{Pso, RootData, Targets, Used};
 use crate::queue::{Grave, bury};
 use crate::rootsig::VERTEX_SLOTS;
-use crate::rt::{Descriptors, HostRange, Runtime, Stats, texel_bytes};
-use crate::resource::{HEAP_READBACK, Res};
+use crate::rt::{Descriptors, HostRange, Runtime, Stats, is_depth, texel_bytes};
+use crate::resource::{HEAP_READBACK, Res, Texture};
 use ash::vk;
 use biscuit_frame::record::{RecordCaps, RecordList};
 use biscuit_frame::track::{DrawError, Use};
@@ -38,9 +38,6 @@ use std::sync::{Arc, OnceLock};
 pub const MAX_EXT: usize = 512;
 /// Most distinct descriptor heaps one list binds.
 pub const MAX_LIST_HEAPS: usize = 16;
-/// Bytes a root CBV use covers for tracking (the lift reports no block size; 4 KiB covers every `cbuffer` of the
-/// slice's guests and stays inside one tracked page or two).
-const CBV_TRACK: u64 = 4096;
 
 /// A texture or `H` buffer a list touches (outside `RecordList`).
 #[derive(Clone, Copy, Debug)]
@@ -648,7 +645,11 @@ fn resolve(l: &List, rec: &mut Rec, compute: bool, s: &mut Scratch) -> Result<Bo
         let (heap, base) = unsafe { Heap::at(table) }.ok_or(E_INVALIDARG)?;
         let index = base.checked_add(u.offset).ok_or(E_INVALIDARG)?;
         let record = heap.record(index).ok_or(E_INVALIDARG)?;
-        let ok = match (u.kind, record.load()) {
+        // One consistent snapshot of the view, its push sampler and its host slot (a writer of this index publishing
+        // meanwhile makes the read retry, then refuse).
+        let slots = heap.slots.as_deref();
+        let snap = record.read(|| slots.and_then(|t| t.resolve(index))).ok_or(E_INVALIDARG)?;
+        let ok = match (u.kind, snap.desc) {
             (DescKind::StorageBuffer, Desc::Buffer { va, size, uav }) => {
                 let h = rt.host(va, size).ok_or(E_INVALIDARG)?;
                 // UPLOAD and READBACK are never shader-writable ([A] PC): no `H` write escapes the READBACK rule.
@@ -679,7 +680,7 @@ fn resolve(l: &List, rec: &mut Rec, compute: bool, s: &mut Scratch) -> Result<Bo
             }
             (DescKind::Sampler, Desc::Sampler(_)) => {
                 if !heap_backend {
-                    let info = vk::DescriptorImageInfo { sampler: record.sampler(), ..Default::default() };
+                    let info = vk::DescriptorImageInfo { sampler: snap.sampler, ..Default::default() };
                     s.write(PushWrite { binding: u.binding, ty: vk::DescriptorType::SAMPLER, info: PushInfo::Image(info) })?;
                 }
                 heap.ty == TYPE_SAMPLER
@@ -689,8 +690,8 @@ fn resolve(l: &List, rec: &mut Rec, compute: bool, s: &mut Scratch) -> Result<Bo
         if !ok {
             return Err(E_INVALIDARG);
         }
-        if let (true, Some(slots), Some(at)) = (heap_backend, heap.slots.as_ref(), u.push_offset) {
-            let (gd, slot) = slots.resolve(index).ok_or(E_INVALIDARG)?;
+        if let (true, Some(slots), Some(at)) = (heap_backend, slots, u.push_offset) {
+            let (gd, slot) = snap.also.ok_or(E_INVALIDARG)?;
             let host_index = (slots.slot_offset_of(slot) / heap.stride.max(1)) as u32;
             let hi = heap_slot(rec, heap).ok_or(E_OUTOFMEMORY)?;
             rec.rl.desc(gd).map_err(|_| E_OUTOFMEMORY)?;
@@ -700,19 +701,21 @@ fn resolve(l: &List, rec: &mut Rec, compute: bool, s: &mut Scratch) -> Result<Bo
         }
     }
     let base = root.layout.cbv_base() as usize;
-    let end = rt.xmem.base() + rt.xmem.bytes();
-    for &(param, write) in &used.cbvs {
+    for c in &used.cbvs {
         let bind = if compute { &mut rec.cmp } else { &mut rec.gfx };
-        let va = bind.cbv[param as usize];
-        let h = rt.host(va, 1).ok_or(E_INVALIDARG)?;
-        bind.push[base + 8 * param as usize..][..8].copy_from_slice(&h.bda.to_le_bytes());
-        s.use_(h, va, CBV_TRACK.min(end.saturating_sub(va)), write)?;
+        let va = *bind.cbv.get(c.param as usize).ok_or(E_INVALIDARG)?;
+        // The declared block from the 256-aligned address must lie in one placement, whole (spec 19 D2).
+        let len = u64::from(c.bytes);
+        let h = rt.host(va, len).ok_or(E_INVALIDARG)?;
+        let at = base + 8 * c.param as usize;
+        bind.push.get_mut(at..at + 8).ok_or(E_INVALIDARG)?.copy_from_slice(&h.bda.to_le_bytes());
+        s.use_(h, va, len, c.write)?;
     }
     for &slot in &used.vbs {
         let (va, size) = rec.vbs[slot as usize];
         let h = rt.host(va, size).ok_or(E_INVALIDARG)?;
         let at = base + 8 * (root.guest() + slot) as usize;
-        rec.gfx.push[at..at + 8].copy_from_slice(&h.bda.to_le_bytes());
+        rec.gfx.push.get_mut(at..at + 8).ok_or(E_INVALIDARG)?.copy_from_slice(&h.bda.to_le_bytes());
         s.use_(h, va, size, false)?;
     }
     Ok(Bound { pipeline, layout, push_bytes: root.layout.push_bytes() })
@@ -774,12 +777,22 @@ fn emit(l: &List, rec: &mut Rec, compute: bool, b: &Bound, s: &Scratch) -> Resul
     Ok(())
 }
 
+/// The bound render and depth targets have exactly the pipeline's attachment formats (count, order, depth presence):
+/// dynamic rendering requires the pipeline's formats to equal the views'.
+fn targets_match(rec: &Rec, t: &Targets) -> bool {
+    // SAFETY: views point at live resources (guest contract).
+    let fmt = |r: *const Res| unsafe { r.as_ref() }.and_then(Res::texture).map(|t| t.image.desc.format);
+    let colors = rec.n_rtv == t.n && rec.rtv[..rec.n_rtv].iter().zip(&t.colors).all(|(&r, &f)| fmt(r) == Some(f));
+    let depth = if t.depth == vk::Format::UNDEFINED { rec.dsv.is_null() } else { fmt(rec.dsv) == Some(t.depth) };
+    colors && depth
+}
+
 /// A draw: resolve, record, segment, render, emit, then `f`.
 fn draw_with(l: &List, rec: &mut Rec, indexed: bool, f: impl FnOnce(&ash::Device, vk::CommandBuffer)) {
     let run = || {
         // SAFETY: see `resolve`.
-        let topology = unsafe { rec.pso.as_ref() }.map_or(0, |p| p.body.topology);
-        if l.kind != GuestQueue::Direct || rec.topology != topology {
+        let (topology, targets) = unsafe { rec.pso.as_ref() }.map_or((0, Targets::default()), |p| (p.body.topology, p.body.targets));
+        if l.kind != GuestQueue::Direct || rec.topology != topology || !targets_match(rec, &targets) {
             return Err(E_INVALIDARG);
         }
         let mut s = Scratch::new();
@@ -949,34 +962,107 @@ fn layers(mip: u32) -> vk::ImageSubresourceLayers {
     vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: mip, base_array_layer: 0, layer_count: 1 }
 }
 
-fn copy_texture_region(l: &List, rec: &mut Rec, dst: (&CopyLocation, &Res), at: (u32, u32, u32), src: (&CopyLocation, &Res), bx: Option<&[u32; 6]>) -> Result<(), Hresult> {
-    let d = &l.rt.dev.device;
-    let ((dl, dr), (sl, sr)) = (dst, src);
-    if at.2 != 0 || bx.is_some_and(|b| b[3] < b[0] || b[4] < b[1]) {
+/// `D3D12_TEXTURE_DATA_PITCH_ALIGNMENT` and `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT` **[A]**.
+const PITCH_ALIGN: u32 = 256;
+const PLACEMENT_ALIGN: u64 = 512;
+
+/// One side of a texture copy, validated.
+enum Loc<'a> {
+    /// A color subresource (mip) of a 2D texture, and its extent.
+    Tex(&'a Res, &'a Texture, u32, (u32, u32)),
+    /// A placed footprint in a buffer, and its texel bytes.
+    Buf(&'a Res, &'a CopyLocation, u32),
+}
+
+impl<'a> Loc<'a> {
+    /// Checks a copy location: a texture subresource in range (color formats only: copies use the color aspect), or
+    /// a 2D footprint whose format has a texel size, nonzero extent, 256-aligned pitch covering a row, 512-aligned
+    /// placement, and which lies whole inside its buffer.
+    fn new(l: &'a CopyLocation, r: &'a Res) -> Result<Self, Hresult> {
+        match (l.ty, r.texture()) {
+            (0, Some(t)) => {
+                // `SubresourceIndex` is the union's low `UINT` (the high dword is unspecified); one layer, one plane.
+                let mip = Some(l.offset as u32).filter(|&m| m < t.image.desc.mips).ok_or(E_INVALIDARG)?;
+                if is_depth(t.image.desc.format) {
+                    return Err(E_INVALIDARG);
+                }
+                Ok(Loc::Tex(r, t, mip, t.image.mip_extent(mip)))
+            }
+            (1, None) => {
+                let texel = texel_bytes(l.format).ok_or(E_INVALIDARG)?;
+                let row = l.width.checked_mul(texel).ok_or(E_INVALIDARG)?;
+                let bad = l.depth != 1 || l.width == 0 || l.height == 0 || l.row_pitch % PITCH_ALIGN != 0 || l.row_pitch % texel != 0;
+                if bad || l.row_pitch < row || l.offset % PLACEMENT_ALIGN != 0 {
+                    return Err(E_INVALIDARG);
+                }
+                let bytes = u64::from(l.row_pitch) * u64::from(l.height - 1) + u64::from(row);
+                if l.offset.checked_add(bytes).is_none_or(|e| e > r.bytes) {
+                    return Err(E_INVALIDARG);
+                }
+                Ok(Loc::Buf(r, l, texel))
+            }
+            _ => Err(E_INVALIDARG),
+        }
+    }
+
+    fn extent(&self) -> (u32, u32) {
+        match self {
+            Loc::Tex(.., e) => *e,
+            Loc::Buf(_, l, _) => (l.width, l.height),
+        }
+    }
+}
+
+/// `x + w <= limit` without overflow.
+fn fits(x: u32, w: u32, limit: u32) -> bool {
+    x.checked_add(w).is_some_and(|e| e <= limit)
+}
+
+/// The buffer range of a `w` x `h` region at `(x, y)` of a footprint, and its host placement (checked whole in one).
+fn footprint_range(l: &List, r: &Res, fp: &CopyLocation, texel: u32, (x, y): (u32, u32), (w, h): (u32, u32)) -> Result<(u64, u64, HostRange), Hresult> {
+    let pitch = u64::from(fp.row_pitch);
+    let start = fp.offset + u64::from(y) * pitch + u64::from(x) * u64::from(texel);
+    let len = u64::from(h - 1) * pitch + u64::from(w) * u64::from(texel);
+    let va = r.va.checked_add(start).ok_or(E_INVALIDARG)?;
+    let host = l.rt.host(va, len).ok_or(E_INVALIDARG)?;
+    // Vulkan: a color copy's buffer offset is a multiple of the texel size, and of 4 on a transfer-only queue.
+    if host.offset % u64::from(texel) != 0 || host.offset % 4 != 0 {
         return Err(E_INVALIDARG);
     }
+    Ok((va, len, host))
+}
+
+fn copy_texture_region(l: &List, rec: &mut Rec, dst: (&CopyLocation, &Res), at: (u32, u32, u32), src: (&CopyLocation, &Res), bx: Option<&[u32; 6]>) -> Result<(), Hresult> {
+    let d = &l.rt.dev.device;
+    let (dloc, sloc) = (Loc::new(dst.0, dst.1)?, Loc::new(src.0, src.1)?);
+    // 2D only: destination z 0, box front 0 and back 1, right >= left and bottom >= top.
+    if at.2 != 0 || bx.is_some_and(|b| b[2] != 0 || b[5] != 1 || b[3] < b[0] || b[4] < b[1]) {
+        return Err(E_INVALIDARG);
+    }
+    let ((sw, sh), (dw, dh)) = (sloc.extent(), dloc.extent());
+    let (sx, sy, w, h) = bx.map_or((0, 0, sw, sh), |b| (b[0], b[1], b[3] - b[0], b[4] - b[1]));
+    let (dx, dy) = (at.0, at.1);
+    if !(fits(sx, w, sw) && fits(sy, h, sh) && fits(dx, w, dw) && fits(dy, h, dh)) {
+        return Err(E_INVALIDARG);
+    }
+    let off = |x: u32, y: u32| Some(vk::Offset3D { x: i32::try_from(x).ok()?, y: i32::try_from(y).ok()?, z: 0 });
+    let (Some(src_off), Some(dst_off)) = (off(sx, sy), off(dx, dy)) else { return Err(E_INVALIDARG) };
+    let extent = vk::Extent3D { width: w, height: h, depth: 1 };
     let mut s = Scratch::new();
-    match (dl.ty, sl.ty, dr.texture(), sr.texture()) {
-        // A buffer footprint into a texture subresource, or back.
-        (0, 1, Some(t), None) | (1, 0, None, Some(t)) => {
-            let upload = dl.ty == 0;
-            let (fp, buf, sub) = if upload { (sl, sr, dl.offset as u32) } else { (dl, dr, sl.offset as u32) };
-            let texel = texel_bytes(fp.format).ok_or(E_INVALIDARG)?;
-            if fp.row_pitch % texel != 0 || fp.depth != 1 || sub >= t.image.desc.mips {
+    match (&dloc, &sloc) {
+        // A buffer footprint into a texture subresource, or back: the formats are the same.
+        (Loc::Tex(tr, t, mip, _), Loc::Buf(br, fp, texel)) | (Loc::Buf(br, fp, texel), Loc::Tex(tr, t, mip, _)) => {
+            let upload = matches!(dloc, Loc::Tex(..));
+            if fp.format != tr.desc.format {
                 return Err(E_INVALIDARG);
             }
-            let (ox, oy, w, h) = match (upload, bx) {
-                (true, Some(b)) => (at.0, at.1, b[3] - b[0], b[4] - b[1]),
-                (true, None) => (at.0, at.1, fp.width, fp.height),
-                (false, Some(b)) => (b[0], b[1], b[3] - b[0], b[4] - b[1]),
-                (false, None) => (0, 0, fp.width, fp.height),
-            };
-            let len = u64::from(fp.row_pitch) * u64::from(h.max(1));
-            let va = buf.va.checked_add(fp.offset).ok_or(E_INVALIDARG)?;
-            let host = l.rt.host(va, len).ok_or(E_INVALIDARG)?;
-            copy_use(rec, &mut s, buf, host, va, len, !upload)?;
-            let tex = if upload { dr } else { sr };
-            if !add_ext(rec, std::ptr::from_ref(tex), upload) {
+            if w == 0 || h == 0 {
+                return Ok(());
+            }
+            let (fp_at, img_off) = if upload { ((sx, sy), dst_off) } else { ((dx, dy), src_off) };
+            let (va, len, host) = footprint_range(l, br, fp, *texel, fp_at, (w, h))?;
+            copy_use(rec, &mut s, br, host, va, len, !upload)?;
+            if !add_ext(rec, std::ptr::from_ref(*tr), upload) {
                 return Err(E_OUTOFMEMORY);
             }
             record(l, rec, &s)?;
@@ -985,11 +1071,12 @@ fn copy_texture_region(l: &List, rec: &mut Rec, dst: (&CopyLocation, &Res), at: 
                 buffer_offset: host.offset,
                 buffer_row_length: fp.row_pitch / texel,
                 buffer_image_height: 0,
-                image_subresource: layers(sub),
-                image_offset: vk::Offset3D { x: ox as i32, y: oy as i32, z: 0 },
-                image_extent: vk::Extent3D { width: w, height: h, depth: 1 },
+                image_subresource: layers(*mip),
+                image_offset: img_off,
+                image_extent: extent,
             };
-            // SAFETY: recording outside rendering; images stay in `GENERAL`; the range lies in a live buffer.
+            // SAFETY: recording outside rendering; images stay in `GENERAL`; the region lies in the subresource and
+            // the buffer range lies in one live placement (both checked above).
             unsafe {
                 if upload {
                     d.cmd_copy_buffer_to_image(rec.cb, host.buffer, t.image.image, vk::ImageLayout::GENERAL, &[region]);
@@ -998,26 +1085,21 @@ fn copy_texture_region(l: &List, rec: &mut Rec, dst: (&CopyLocation, &Res), at: 
                 }
             }
         }
-        (0, 0, Some(td), Some(ts)) => {
-            let (dm, sm) = (dl.offset as u32, sl.offset as u32);
-            if dm >= td.image.desc.mips || sm >= ts.image.desc.mips {
+        (Loc::Tex(dr, td, dm, _), Loc::Tex(sr, ts, sm, _)) => {
+            if dr.desc.format != sr.desc.format {
                 return Err(E_INVALIDARG);
             }
-            let (w, h) = ts.image.mip_extent(sm);
-            let (ox, oy, w, h) = bx.map_or((0, 0, w, h), |b| (b[0], b[1], b[3] - b[0], b[4] - b[1]));
-            if !add_ext(rec, std::ptr::from_ref(sr), false) || !add_ext(rec, std::ptr::from_ref(dr), true) {
+            if w == 0 || h == 0 {
+                return Ok(());
+            }
+            if !add_ext(rec, std::ptr::from_ref(*sr), false) || !add_ext(rec, std::ptr::from_ref(*dr), true) {
                 return Err(E_OUTOFMEMORY);
             }
             record(l, rec, &s)?;
             end_rendering(l, rec);
-            let region = vk::ImageCopy {
-                src_subresource: layers(sm),
-                src_offset: vk::Offset3D { x: ox as i32, y: oy as i32, z: 0 },
-                dst_subresource: layers(dm),
-                dst_offset: vk::Offset3D { x: at.0 as i32, y: at.1 as i32, z: 0 },
-                extent: vk::Extent3D { width: w, height: h, depth: 1 },
-            };
-            // SAFETY: recording outside rendering; both images live and in `GENERAL`.
+            let region =
+                vk::ImageCopy { src_subresource: layers(*sm), src_offset: src_off, dst_subresource: layers(*dm), dst_offset: dst_off, extent };
+            // SAFETY: recording outside rendering; both images live and in `GENERAL`; both regions checked in range.
             unsafe { d.cmd_copy_image(rec.cb, ts.image.image, vk::ImageLayout::GENERAL, td.image.image, vk::ImageLayout::GENERAL, &[region]) };
         }
         _ => return Err(E_INVALIDARG),
@@ -1097,6 +1179,10 @@ unsafe extern "system" fn barrier(this: *mut c_void, n: u32, _barriers: *const c
 
 unsafe extern "system" fn set_heaps(this: *mut c_void, n: u32, heaps: *const *mut c_void) {
     let f = |_: &List, rec: &mut Rec| {
+        // At most one heap of each shader-visible type [A] PC; a null array with a count is refused, never read.
+        if n > 2 || (n > 0 && heaps.is_null()) {
+            return rec.fail(E_INVALIDARG);
+        }
         for i in 0..n as usize {
             // SAFETY: `n` readable heap pointers (COM contract).
             match unsafe { Com::<Heap>::from(*heaps.add(i)) } {
@@ -1176,7 +1262,11 @@ unsafe fn set_constants(this: *mut c_void, p: u32, n: u32, src: *const u32, dst:
         let (Some(RootSlot::Constants { push_offset, dwords }), false) = (slot, src.is_null()) else {
             return rec.fail(E_INVALIDARG);
         };
-        if dst.checked_add(n).is_none_or(|e| e > dwords) {
+        // `dst + n <= dwords` and the root layout keeps `push_offset + 4 dwords` within the push bytes.
+        let Some(end) = dst.checked_add(n).filter(|&e| e <= dwords).and_then(|e| push_offset.checked_add(4 * e)) else {
+            return rec.fail(E_INVALIDARG);
+        };
+        if end as usize > b.push.len() {
             return rec.fail(E_INVALIDARG);
         }
         for i in 0..n {
@@ -1271,7 +1361,7 @@ unsafe extern "system" fn set_vertex_buffers(this: *mut c_void, start: u32, n: u
 /// `h` is a handle of a live heap.
 unsafe fn view(h: u64) -> Option<Desc> {
     // SAFETY: caller contract.
-    unsafe { Heap::at(h) }.and_then(|(heap, i)| heap.record(i)).map(|r| r.load())
+    unsafe { Heap::at(h) }.and_then(|(heap, i)| heap.record(i)).and_then(|r| r.load())
 }
 
 unsafe extern "system" fn set_targets(this: *mut c_void, n: u32, rtvs: *const u64, single: i32, dsv: *const u64) {

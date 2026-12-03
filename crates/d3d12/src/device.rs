@@ -189,11 +189,22 @@ unsafe fn res<'a>(p: *mut c_void) -> Option<&'a Res> {
     unsafe { Com::<Res>::from(p) }.map(|r| &r.body)
 }
 
-unsafe extern "system" fn create_cbv(this: *mut c_void, desc: *const (u64, u32), dest: u64) {
+/// `D3D12_CONSTANT_BUFFER_VIEW_DESC` (x64, 16 bytes) **[A]\***: `BufferLocation` (`D3D12_GPU_VIRTUAL_ADDRESS`),
+/// `SizeInBytes` (`UINT`), tail padding.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CbvDesc {
+    location: u64,
+    size: u32,
+}
+
+const _: () = assert!(size_of::<CbvDesc>() == 16 && align_of::<CbvDesc>() == 8);
+
+unsafe extern "system" fn create_cbv(this: *mut c_void, desc: *const CbvDesc, dest: u64) {
     // SAFETY: COM contract.
     let Some(rt) = (unsafe { dev(this) }) else { return };
-    // SAFETY: null or a readable `D3D12_CONSTANT_BUFFER_VIEW_DESC` {location, size}.
-    let d = unsafe { desc.as_ref() }.and_then(|&(va, size)| {
+    // SAFETY: null or a readable `D3D12_CONSTANT_BUFFER_VIEW_DESC`. Placement and size are multiples of 256 [A] PC.
+    let d = unsafe { desc.as_ref() }.and_then(|&CbvDesc { location: va, size }| {
         (va % 256 == 0 && size % 256 == 0 && size > 0).then_some(Desc::Buffer { va, size: u64::from(size), uav: false })
     });
     // SAFETY: COM contract.

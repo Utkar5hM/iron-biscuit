@@ -215,8 +215,8 @@ const CS_CFG: [u32; 38] = [
     0, 0, 0, 0, 0, 0, 0, //
 ];
 
-/// Compute cfg tail: the last `mrt` entry and no image types.
-const CS_CFG_END: [u32; 2] = [0, 0];
+/// Compute cfg tail: the last `mrt` entry, no image types, and the parameter block at root slot 1.
+const CS_CFG_END: [u32; 5] = [0, 0, 1, 1, 16];
 
 const VS_CFG: [u32; 36] = [
     1, 1, 1, FLOAT[0], FLOAT[1], 0, //
@@ -229,8 +229,8 @@ const VS_CFG: [u32; 36] = [
     0, 0, 0, //
 ];
 
-/// Vertex cfg tail: `mrt[3..8]` and no image types.
-const VS_CFG_END: [u32; 6] = [0, 0, 0, 0, 0, 0];
+/// Vertex cfg tail: `mrt[3..8]`, no image types, and the geometry and color blocks.
+const VS_CFG_END: [u32; 11] = [0, 0, 0, 0, 0, 0, 2, 0, 32, 1, 16];
 
 const PS_CFG: [u32; 33] = [
     1, 1, 1, FLOAT[0], FLOAT[1], 0, //
@@ -294,8 +294,8 @@ const fn container<const C: usize, const F: usize, const N: usize>(stage: u32, c
 }
 
 /// Compute stage blob.
-pub static COMPUTE: [u32; 16 + 35 + 40] = container(0, CS, cat::<38, 2, 40>(CS_CFG, CS_CFG_END));
+pub static COMPUTE: [u32; 16 + 35 + 43] = container(0, CS, cat::<38, 5, 43>(CS_CFG, CS_CFG_END));
 /// Vertex stage blob.
-pub static VERTEX: [u32; 16 + 40 + 42] = container(1, cat::<34, 6, 40>(VS, VS_END), cat::<36, 6, 42>(VS_CFG, VS_CFG_END));
+pub static VERTEX: [u32; 16 + 40 + 47] = container(1, cat::<34, 6, 40>(VS, VS_END), cat::<36, 11, 47>(VS_CFG, VS_CFG_END));
 /// Pixel stage blob.
 pub static PIXEL: [u32; 16 + 11 + 37] = container(2, PS, cat::<33, 4, 37>(PS_CFG, PS_CFG_END));

@@ -19,7 +19,10 @@
 //!   `cull_mask`;
 //! - `n`, then `n` links `{attr, slot, flat}`; `n`, then `n` defaults `{attr, value}`;
 //! - `mrt[8]` (0 none, 1 float, 2 uint, 3 sint);
-//! - `n`, then `n` image sampled types `{root parameter, table offset, type}` (type as `mrt`, 1 to 3).
+//! - `n`, then `n` image sampled types `{root parameter, table offset, type}` (type as `mrt`, 1 to 3);
+//! - optionally, `n`, then `n` root CBV block sizes `{root parameter, bytes}`: the bytes the stage reads or writes
+//!   from the root CBV address (a multiple of 16, HLSL row packing, and at most 64 KiB, 4096 rows [A] PC). A pipeline
+//!   whose stage reads a root CBV that no stage declares is refused (no default range is ever assumed).
 //!
 //! A descriptor of root table parameter `p` at table offset `k` sits at bank `p`, byte `32 k` (the lift's
 //! `DescSource::Bank`); see `rootsig`.
@@ -98,7 +101,12 @@ pub struct Ibs0 {
     pub io: StageIo,
     /// Sampled type per `(root parameter, table offset)`.
     pub image_types: Vec<(u32, u32, ImageSampledType)>,
+    /// Declared root CBV block bytes per root parameter.
+    pub cbv_bytes: Vec<(u32, u32)>,
 }
+
+/// Largest root CBV block a stage may declare: 4096 rows of 16 bytes **[A]** (`D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT`).
+pub const MAX_CBV_BYTES: u32 = 4096 * 16;
 
 struct Reader<'a> {
     words: &'a [u8],
@@ -273,9 +281,19 @@ pub fn decode(blob: &[u8]) -> Result<Ibs0, ShaderError> {
         let (param, offset) = (r.u32()?, r.u32()?);
         image_types.push((param, offset, sampled(r.u32()?)?.ok_or(ShaderError::Malformed)?));
     }
+    let mut cbv_bytes: Vec<(u32, u32)> = Vec::new();
+    if r.at != p.len() {
+        for _ in 0..r.count(64)? {
+            let (param, bytes) = (r.u32()?, r.u32()?);
+            if bytes == 0 || bytes % 16 != 0 || bytes > MAX_CBV_BYTES || cbv_bytes.iter().any(|c| c.0 == param) {
+                return Err(ShaderError::Malformed);
+            }
+            cbv_bytes.push((param, bytes));
+        }
+    }
     if r.at != p.len() {
         return Err(ShaderError::Malformed);
     }
     let abi = EntryAbi { sgprs: Vec::new(), local_id_vgprs, lds_bytes, vgprs };
-    Ok(Ibs0 { stage, wave, code, local_size, float, sgprs, abi, io, image_types })
+    Ok(Ibs0 { stage, wave, code, local_size, float, sgprs, abi, io, image_types, cbv_bytes })
 }

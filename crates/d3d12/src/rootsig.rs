@@ -36,10 +36,15 @@ pub enum RootError {
     Refused(&'static str),
 }
 
-fn u32_at(p: &[u8], at: u32) -> Result<u32, RootError> {
-    let at = at as usize;
-    p.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).ok_or(RootError::Malformed)
+/// The `u32` at byte `base + add` of the part; any offset overflow or out-of-range read is `Malformed`.
+fn u32_at(p: &[u8], base: u32, add: u32) -> Result<u32, RootError> {
+    let at = base.checked_add(add).ok_or(RootError::Malformed)? as usize;
+    p.get(at..at.checked_add(4).ok_or(RootError::Malformed)?).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).ok_or(RootError::Malformed)
 }
+
+/// Root signature size limit in DWORDs **[A]** (PC "Root Signature Limits": a table costs 1, a root descriptor 2,
+/// root constants 1 per 32-bit value).
+pub const MAX_ROOT_DWORDS: u32 = 64;
 
 /// Decodes a serialized root signature into guest parameters.
 pub fn decode(blob: &[u8]) -> Result<Vec<RootParam>, RootError> {
@@ -48,13 +53,13 @@ pub fn decode(blob: &[u8]) -> Result<Vec<RootParam>, RootError> {
     if fourcc != RTS0 {
         return Err(RootError::Container(ShaderError::UnsupportedPart(fourcc)));
     }
-    let version = u32_at(p, 0)?;
+    let version = u32_at(p, 0, 0)?;
     let v11 = match version {
         1 => false,
         2 => true,
         _ => return Err(RootError::Malformed),
     };
-    let (n, params_at, samplers) = (u32_at(p, 4)?, u32_at(p, 8)?, u32_at(p, 12)?);
+    let (n, params_at, samplers) = (u32_at(p, 4, 0)?, u32_at(p, 8, 0)?, u32_at(p, 12, 0)?);
     if samplers != 0 {
         return Err(RootError::Refused("static samplers"));
     }
@@ -62,12 +67,13 @@ pub fn decode(blob: &[u8]) -> Result<Vec<RootParam>, RootError> {
         return Err(RootError::Refused("more root parameters than this slice maps"));
     }
     let mut out = Vec::with_capacity(n as usize);
+    let mut cost = 0u32;
     for i in 0..n {
         let at = params_at.checked_add(i * 12).ok_or(RootError::Malformed)?;
-        let (ty, payload) = (u32_at(p, at)?, u32_at(p, at + 8)?);
+        let (ty, payload) = (u32_at(p, at, 0)?, u32_at(p, at, 8)?);
         out.push(match ty {
             0 => {
-                let (count, ranges_at) = (u32_at(p, payload)?, u32_at(p, payload + 4)?);
+                let (count, ranges_at) = (u32_at(p, payload, 0)?, u32_at(p, payload, 4)?);
                 if count == 0 || count > 64 {
                     return Err(RootError::Malformed);
                 }
@@ -76,18 +82,18 @@ pub fn decode(blob: &[u8]) -> Result<Vec<RootParam>, RootError> {
                 let mut next = 0u32;
                 for r in 0..count {
                     let at = ranges_at.checked_add(r * stride).ok_or(RootError::Malformed)?;
-                    let kind = match u32_at(p, at)? {
+                    let kind = match u32_at(p, at, 0)? {
                         0 => RangeKind::Srv,
                         1 => RangeKind::Uav,
                         2 => RangeKind::Cbv,
                         3 => RangeKind::Sampler,
                         _ => return Err(RootError::Malformed),
                     };
-                    let num = u32_at(p, at + 4)?;
+                    let num = u32_at(p, at, 4)?;
                     if num != 1 {
                         return Err(RootError::Refused("descriptor ranges must hold exactly one descriptor"));
                     }
-                    let offset = match u32_at(p, at + stride - 4)? {
+                    let offset = match u32_at(p, at, stride - 4)? {
                         APPEND => next,
                         o => o,
                     };
@@ -98,16 +104,28 @@ pub fn decode(blob: &[u8]) -> Result<Vec<RootParam>, RootError> {
                 if samplers != 0 && samplers != ranges.len() {
                     return Err(RootError::Refused("a table mixes samplers with other descriptors"));
                 }
+                cost += 1;
                 RootParam::Table(ranges)
             }
-            1 => RootParam::Constants { dwords: u32_at(p, payload + 8)? },
+            1 => {
+                let dwords = u32_at(p, payload, 8)?;
+                if dwords > MAX_ROOT_DWORDS {
+                    return Err(RootError::Malformed);
+                }
+                cost += dwords;
+                RootParam::Constants { dwords }
+            }
             2 => {
-                u32_at(p, payload + if v11 { 8 } else { 4 })?;
+                u32_at(p, payload, if v11 { 8 } else { 4 })?;
+                cost += 2;
                 RootParam::Cbv
             }
             3 | 4 => return Err(RootError::Refused("root SRV and UAV parameters")),
             _ => return Err(RootError::Malformed),
         });
+        if cost > MAX_ROOT_DWORDS {
+            return Err(RootError::Refused("root signature over 64 DWORDs"));
+        }
     }
     Ok(out)
 }

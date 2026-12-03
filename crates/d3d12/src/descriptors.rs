@@ -17,7 +17,7 @@ use ash::vk::Handle;
 use biscuit_frame::slots::{GuestSlotTable, SlotError, SpaceLayout};
 use biscuit_gpu::ext::DeviceAddressRange;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering, fence};
 use std::sync::{Arc, OnceLock};
 
 /// Bytes between descriptor handles of every heap type.
@@ -35,13 +35,24 @@ const SHADER_VISIBLE: u32 = 1;
 pub const MAX_DESCRIPTORS: u32 = 1 << 20;
 
 /// One guest descriptor.
+///
+/// Publication is a sequence lock without waiting: `seq` is even when the words are stable and odd while one writer
+/// publishes. A writer claims the record with one compare-exchange (a lost exchange is a race: nothing changed), then
+/// stores the words and releases `seq + 2`. A reader snapshots the words (and anything it resolves alongside, such as
+/// the host slot) between two loads of `seq` and accepts the snapshot only when both are the same even value, so a
+/// tag is never paired with another write's pointer. No lock, no allocation; a reader retries a bounded number of
+/// times and then refuses.
 #[repr(C, align(128))]
 pub struct Record {
     heap: AtomicU64,
+    seq: AtomicU64,
     w: [AtomicU64; 7],
     /// Push backend: the interned `VkSampler` of a sampler view.
     sampler: AtomicU64,
 }
+
+/// Consistent-read attempts before a reader refuses (a writer of the same index is mid-publish).
+const READ_TRIES: u32 = 64;
 
 /// A view as the record holds it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -69,53 +80,108 @@ pub enum Desc {
     Sampler([u32; 13]),
 }
 
-impl Record {
-    fn store(&self, d: Desc) {
-        let mut w = [0u64; 7];
-        match d {
-            Desc::Null => {}
-            Desc::Buffer { va, size, uav } => w = [1 | u64::from(uav) << 8, va, size, 0, 0, 0, 0],
-            Desc::Srv(r) => w[..2].copy_from_slice(&[2, r as u64]),
-            Desc::Uav(r) => w[..2].copy_from_slice(&[3, r as u64]),
-            Desc::Rtv(r) => w[..2].copy_from_slice(&[4, r as u64]),
-            Desc::Dsv(r) => w[..2].copy_from_slice(&[5, r as u64]),
-            Desc::Sampler(s) => {
-                w[0] = 6 | u64::from(s[0]) << 32;
-                for (i, pair) in s[1..].chunks_exact(2).enumerate() {
-                    w[1 + i] = u64::from(pair[0]) | u64::from(pair[1]) << 32;
-                }
+/// One consistent snapshot of a record.
+#[derive(Clone, Copy, Debug)]
+pub struct Snapshot<T> {
+    /// The view.
+    pub desc: Desc,
+    /// Push backend: the `VkSampler` of a sampler view (null otherwise).
+    pub sampler: vk::Sampler,
+    /// What the reader resolved inside the same window.
+    pub also: T,
+}
+
+fn encode(d: Desc) -> [u64; 7] {
+    let mut w = [0u64; 7];
+    match d {
+        Desc::Null => {}
+        Desc::Buffer { va, size, uav } => w = [1 | u64::from(uav) << 8, va, size, 0, 0, 0, 0],
+        Desc::Srv(r) => w[..2].copy_from_slice(&[2, r as u64]),
+        Desc::Uav(r) => w[..2].copy_from_slice(&[3, r as u64]),
+        Desc::Rtv(r) => w[..2].copy_from_slice(&[4, r as u64]),
+        Desc::Dsv(r) => w[..2].copy_from_slice(&[5, r as u64]),
+        Desc::Sampler(s) => {
+            w[0] = 6 | u64::from(s[0]) << 32;
+            for (i, pair) in s[1..].chunks_exact(2).enumerate() {
+                w[1 + i] = u64::from(pair[0]) | u64::from(pair[1]) << 32;
             }
         }
-        for (a, v) in self.w.iter().zip(w) {
+    }
+    w
+}
+
+fn decode(w: [u64; 7]) -> Desc {
+    let ptr = w[1] as *const Res;
+    match w[0] & 0xFF {
+        1 => Desc::Buffer { va: w[1], size: w[2], uav: w[0] >> 8 & 1 != 0 },
+        2 => Desc::Srv(ptr),
+        3 => Desc::Uav(ptr),
+        4 => Desc::Rtv(ptr),
+        5 => Desc::Dsv(ptr),
+        6 => {
+            let mut s = [0u32; 13];
+            s[0] = (w[0] >> 32) as u32;
+            for i in 0..6 {
+                (s[1 + 2 * i], s[2 + 2 * i]) = (w[1 + i] as u32, (w[1 + i] >> 32) as u32);
+            }
+            Desc::Sampler(s)
+        }
+        _ => Desc::Null,
+    }
+}
+
+impl Record {
+    fn new() -> Self {
+        Self { heap: AtomicU64::new(0), seq: AtomicU64::new(0), w: Default::default(), sampler: AtomicU64::new(0) }
+    }
+
+    /// Claims the record for one publish: the even sequence it held, or `None` when another writer holds it.
+    fn begin(&self) -> Option<u64> {
+        let s = self.seq.load(Ordering::Relaxed);
+        if s & 1 != 0 || self.seq.compare_exchange(s, s + 1, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+            return None;
+        }
+        // Orders the odd sequence before every store of this publish (and of the slot table) for the readers.
+        fence(Ordering::Release);
+        Some(s)
+    }
+
+    /// Ends a claim without changing anything (the words still hold sequence `s`'s view).
+    fn abort(&self, s: u64) {
+        self.seq.store(s, Ordering::Release);
+    }
+
+    /// Publishes `d` (and its push-backend sampler) under the claim `s`.
+    fn publish(&self, s: u64, d: Desc, sampler: u64) {
+        for (a, v) in self.w.iter().zip(encode(d)) {
             a.store(v, Ordering::Relaxed);
         }
+        self.sampler.store(sampler, Ordering::Relaxed);
+        self.seq.store(s + 2, Ordering::Release);
     }
 
-    /// Push backend: the `VkSampler` of a sampler view (null otherwise).
-    pub fn sampler(&self) -> vk::Sampler {
-        vk::Sampler::from_raw(self.sampler.load(Ordering::Relaxed))
-    }
-
-    /// The view held now (relaxed loads: the guest orders a write before the reads it publishes it to).
-    pub fn load(&self) -> Desc {
-        let w: [u64; 7] = std::array::from_fn(|i| self.w[i].load(Ordering::Relaxed));
-        let ptr = w[1] as *const Res;
-        match w[0] & 0xFF {
-            1 => Desc::Buffer { va: w[1], size: w[2], uav: w[0] >> 8 & 1 != 0 },
-            2 => Desc::Srv(ptr),
-            3 => Desc::Uav(ptr),
-            4 => Desc::Rtv(ptr),
-            5 => Desc::Dsv(ptr),
-            6 => {
-                let mut s = [0u32; 13];
-                s[0] = (w[0] >> 32) as u32;
-                for i in 0..6 {
-                    (s[1 + 2 * i], s[2 + 2 * i]) = (w[1 + i] as u32, (w[1 + i] >> 32) as u32);
+    /// A consistent snapshot, with `also` evaluated inside the same read window; `None` while a writer of this index
+    /// keeps publishing (the caller refuses).
+    pub fn read<T>(&self, mut also: impl FnMut() -> T) -> Option<Snapshot<T>> {
+        for _ in 0..READ_TRIES {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 & 1 == 0 {
+                let w: [u64; 7] = std::array::from_fn(|i| self.w[i].load(Ordering::Relaxed));
+                let sampler = self.sampler.load(Ordering::Relaxed);
+                let t = also();
+                fence(Ordering::Acquire);
+                if self.seq.load(Ordering::Relaxed) == s1 {
+                    return Some(Snapshot { desc: decode(w), sampler: vk::Sampler::from_raw(sampler), also: t });
                 }
-                Desc::Sampler(s)
             }
-            _ => Desc::Null,
+            std::hint::spin_loop();
         }
+        None
+    }
+
+    /// The view held now (a consistent snapshot; `None` while a writer of this index publishes).
+    pub fn load(&self) -> Option<Desc> {
+        self.read(|| ()).map(|s| s.desc)
     }
 }
 
@@ -165,37 +231,86 @@ impl Heap {
         self.records.as_ptr() as u64
     }
 
-    /// Writes view `d` at `index`: the record, then (heap backend, shader-visible) a host slot.
+    /// Writes view `d` at `index`. Everything is validated first; then the record is claimed (a concurrent writer
+    /// of the same index is a race: nothing changes), the host slot is taken and written (heap backend,
+    /// shader-visible), and the view is published. A failure after the claim leaves the record and slot unchanged,
+    /// or (host write failed after the slot was taken) publishes `Null` so no reader pairs the view with that slot.
     pub fn write(&self, index: u32, d: Desc) -> Result<(), Hresult> {
         let rec = self.records.get(index as usize).ok_or(E_INVALIDARG)?;
-        rec.store(d);
-        if let (Desc::Sampler(s), Descriptors::Push(_)) = (d, &self.rt.desc) {
-            rec.sampler.store(intern_sampler(&self.rt, &s).ok_or(E_INVALIDARG)?.as_raw(), Ordering::Relaxed);
-        }
-        let (Some(slots), Descriptors::Heap(heaps)) = (&self.slots, &self.rt.desc) else { return Ok(()) };
-        let w = slots.write(index).map_err(slot_error)?;
-        // SAFETY: the slot was just taken for this index: no submission reads it (renamed otherwise) and the guest's
-        // one-writer-per-index contract keeps other threads off it.
-        let done = unsafe {
-            match d {
-                Desc::Buffer { va, size, .. } => match self.rt.host(va, size) {
-                    Some(h) => heaps.write_buffer(w.offset, vk::DescriptorType::STORAGE_BUFFER, DeviceAddressRange { address: h.bda, size }),
-                    None => return Err(E_INVALIDARG),
-                },
-                Desc::Srv(r) | Desc::Uav(r) => {
-                    let Some(ResKind::Texture(t)) = r.as_ref().map(|r| &r.kind) else { return Err(E_INVALIDARG) };
-                    let ty = if matches!(d, Desc::Srv(_)) { vk::DescriptorType::SAMPLED_IMAGE } else { vk::DescriptorType::STORAGE_IMAGE };
-                    heaps.write_image(w.offset, ty, &t.image.view_info(), vk::ImageLayout::GENERAL)
-                }
-                Desc::Sampler(s) => match sampler_info(&s) {
-                    Some(info) => heaps.write_sampler(w.offset, &info),
-                    None => return Err(E_INVALIDARG),
-                },
-                Desc::Null | Desc::Rtv(_) | Desc::Dsv(_) => return Err(E_INVALIDARG),
-            }
+        let host_heap = match (&self.slots, &self.rt.desc) {
+            (Some(slots), Descriptors::Heap(heaps)) => Some((slots, heaps)),
+            _ => None,
         };
-        done.map_err(|_| E_INVALIDARG)
+        // 1. Validate: heap type, placement, resource kind, sampler state.
+        let want = match d {
+            Desc::Null => self.ty,
+            Desc::Buffer { .. } | Desc::Srv(_) | Desc::Uav(_) => TYPE_CBV_SRV_UAV,
+            Desc::Sampler(_) => TYPE_SAMPLER,
+            Desc::Rtv(_) => TYPE_RTV,
+            Desc::Dsv(_) => TYPE_DSV,
+        };
+        if want != self.ty {
+            return Err(E_INVALIDARG);
+        }
+        let mut sampler = 0;
+        let host = match d {
+            Desc::Buffer { va, size, .. } => {
+                let h = self.rt.host(va, size).filter(|_| size > 0).ok_or(E_INVALIDARG)?;
+                HostWrite::Buffer(DeviceAddressRange { address: h.bda, size })
+            }
+            Desc::Srv(r) | Desc::Uav(r) => {
+                // SAFETY: view creation passes a live resource of this frontend.
+                let Some(ResKind::Texture(t)) = (unsafe { r.as_ref() }).map(|r| &r.kind) else { return Err(E_INVALIDARG) };
+                let ty = if matches!(d, Desc::Srv(_)) { vk::DescriptorType::SAMPLED_IMAGE } else { vk::DescriptorType::STORAGE_IMAGE };
+                HostWrite::Image(ty, &t.image)
+            }
+            Desc::Sampler(s) => {
+                let info = sampler_info(&s).ok_or(E_INVALIDARG)?;
+                if let Descriptors::Push(_) = self.rt.desc {
+                    sampler = intern_sampler(&self.rt, &s).ok_or(E_INVALIDARG)?.as_raw();
+                }
+                HostWrite::Sampler(info)
+            }
+            Desc::Null | Desc::Rtv(_) | Desc::Dsv(_) => HostWrite::None,
+        };
+        // 2. Claim the record.
+        let s = rec.begin().ok_or(E_INVALIDARG)?;
+        // 3. Heap backend: take and fill the host slot (a `Null` view is record-only: readers refuse it).
+        if let (Some((slots, heaps)), false) = (host_heap, matches!(host, HostWrite::None)) {
+            let w = match slots.write(index) {
+                Ok(w) => w,
+                Err(e) => {
+                    rec.abort(s);
+                    return Err(slot_error(e));
+                }
+            };
+            // SAFETY: the slot was just taken for this index: no submission reads it (renamed otherwise), and the
+            // record claim keeps every other writer of this index off it.
+            let done = unsafe {
+                match &host {
+                    HostWrite::Buffer(range) => heaps.write_buffer(w.offset, vk::DescriptorType::STORAGE_BUFFER, *range),
+                    HostWrite::Image(ty, image) => heaps.write_image(w.offset, *ty, &image.view_info(), vk::ImageLayout::GENERAL),
+                    HostWrite::Sampler(info) => heaps.write_sampler(w.offset, info),
+                    HostWrite::None => Ok(()),
+                }
+            };
+            if done.is_err() {
+                rec.publish(s, Desc::Null, 0);
+                return Err(E_INVALIDARG);
+            }
+        }
+        // 4. Publish.
+        rec.publish(s, d, sampler);
+        Ok(())
     }
+}
+
+/// The host descriptor a validated view writes (heap backend).
+enum HostWrite<'a> {
+    None,
+    Buffer(DeviceAddressRange),
+    Image(vk::DescriptorType, &'a biscuit_gpu::ResidentImage),
+    Sampler(vk::SamplerCreateInfo<'static>),
 }
 
 /// Push backend: the `VkSampler` of a sampler description, created once per distinct description. Sampler
@@ -368,7 +483,7 @@ pub fn create(rt: &Arc<Runtime>, desc: [u32; 4]) -> Result<*mut c_void, Hresult>
             }
         }
     }
-    let records = (0..len).map(|_| Record { heap: AtomicU64::new(0), w: Default::default(), sampler: AtomicU64::new(0) }).collect();
+    let records = (0..len).map(|_| Record::new()).collect();
     let body = Heap { rt: rt.clone(), ty, len, records, slots: slots.clone(), part, stride, desc };
     let obj = Com::create(body);
     // SAFETY: just created; not yet visible to any other thread.
@@ -412,8 +527,9 @@ pub unsafe fn copy_simple(rt: &Runtime, n: u32, dst: u64, src: u64, ty: u32) -> 
         return E_INVALIDARG;
     }
     for k in 0..n {
-        let d = sh.record(si + k).map_or(Desc::Null, Record::load);
-        if dh.write(di + k, d).is_err() {
+        // A source mid-publish by another thread is refused like any failed write.
+        let d = sh.record(si + k).and_then(Record::load);
+        if d.is_none_or(|d| dh.write(di + k, d).is_err()) {
             Stats::bump(&rt.stats.refused_calls);
         }
     }
