@@ -6,6 +6,9 @@
 //! Every device runs in its own child process, one at a time, the discrete GPU first. A planted run exits 1 with
 //! `PLANT DETECTED`; its clean twin is the same command without `--plant`. The entropy hook is a generic, project
 //! framed table decoder over synthetic tables: it is not compatible with any proprietary texture codec.
+//!
+//! A clean run without `--validate` also gates spec 21 R1 on guest3's DIRECT lists: record p50 at most 250 ns per
+//! copy or dispatch (guest3 records no draws), over complete samples only.
 
 mod assets;
 mod cli;
@@ -65,6 +68,40 @@ impl Outcome {
             Self::NotDetected => "PLANT NOT DETECTED",
         }
     }
+}
+
+/// Spec 21 R1: the most a recorded list may cost per draw at p50 in a layers-off run (as `slice7-load`).
+const RECORD_P50_MAX_NS: f64 = 250.0;
+
+fn percentile(v: &mut [f64], p: usize) -> f64 {
+    v.sort_unstable_by(f64::total_cmp);
+    v.get((v.len() * p).div_ceil(100).saturating_sub(1)).copied().unwrap_or(0.0)
+}
+
+/// Reports guest3's record times (spec 20 §6 metric: QPC ticks of a list's span over its draws, here its copies and
+/// dispatches) and, when `gate`, returns what fails spec 21 R1: dropped samples, or a p50 above the limit.
+fn record_gate(log: &host::Log, gate: bool) -> Option<String> {
+    let ns = |ticks: u64| ticks as f64 * 1.0e9 / log.qpf.max(1) as f64;
+    // A list with no copy or dispatch (the final empty submission) has no per-draw cost.
+    let mut per: Vec<f64> = log.records.iter().filter(|r| r.1 > 0).map(|&(t, n)| ns(t) / n as f64).collect();
+    let empty = log.records.len() - per.len();
+    let within = per.iter().filter(|&&v| v <= RECORD_P50_MAX_NS).count();
+    let (p50, p99) = (percentile(&mut per, 50), percentile(&mut per, 99));
+    println!(
+        "telemetry: record ns per copy or dispatch p50 {p50:.0} p99 {p99:.0} over {} lists ({empty} without commands left out; clock tick {:.0} ns); {:.1}% within {RECORD_P50_MAX_NS:.0}",
+        per.len(),
+        ns(1),
+        100.0 * within as f64 / per.len().max(1) as f64
+    );
+    let complete = log.qpf > 0 && log.lists == Some(log.records.len() as u64) && !per.is_empty();
+    if !gate {
+        return None;
+    }
+    if !complete {
+        return Some(format!("dropped telemetry samples: {} list records of {:?} lists, {} with commands, QPC frequency {}", log.records.len(), log.lists, per.len(), log.qpf));
+    }
+    println!("gate R1: record p50 {p50:.0} ns/draw (limit {RECORD_P50_MAX_NS:.0}) over {} lists", per.len());
+    (p50 > RECORD_P50_MAX_NS).then(|| format!("record p50 {p50:.0} ns/draw is above the {RECORD_P50_MAX_NS:.0} ns/draw of spec 21 R1"))
 }
 
 /// Every device the selection names, the discrete GPU first.
@@ -276,6 +313,11 @@ fn run_device(args: &Args, c: &Candidate, work: &Path) -> Res<Outcome> {
         process.traps(),
         process.probes()
     );
+    // Spec 21 R1, layers off, clean runs only (a plant's verdict does not depend on timing).
+    if let Some(why) = record_gate(&log, args.plant.is_none() && !args.validate) {
+        println!("problem: {why}");
+        problems.push(why);
+    }
     let mut expect = |ok: bool, what: &str| {
         if !ok {
             println!("problem: {what}");

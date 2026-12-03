@@ -98,7 +98,7 @@ fn streaming(g: &mut Gpu, io: &mut Io, h: &Host3) -> Result<(), Failed> {
     // SAFETY: the mapped UPLOAD buffer of `bytes` bytes.
     unsafe { core::ptr::write_bytes(p.cast::<u8>(), 0xA5, bytes as usize) };
     // DIRECT owns the DEFAULT destination first: the lanes must take it over.
-    g.run(|_, l| d3d::copy_buffer(l, dst, 0, upload, 0, bytes))?;
+    g.copy(dst, upload, bytes)?;
 
     let q = io.queue(g, 256)?;
     for (i, a) in h.streams.iter().enumerate() {
@@ -124,7 +124,7 @@ fn streaming(g: &mut Gpu, io: &mut Io, h: &Host3) -> Result<(), Failed> {
         note(N3_STREAM_STATUS, i as u64, u64::from(ds::status_hr(io.status, i as u32) as u32));
     }
     let readback = g.readback;
-    g.run(|_, l| d3d::copy_buffer(l, readback, 0, dst, 0, bytes))?;
+    g.copy(readback, dst, bytes)?;
     // A READBACK destination is read where it is: it is never a copy source.
     let mut host_bytes = null_mut();
     hr!(d3d::map(host_dst, &mut host_bytes));
@@ -250,7 +250,7 @@ fn sustained(g: &mut Gpu, io: &mut Io, h: &Host3) -> Result<(), Failed> {
     io.finish(g, q)?;
     hr!(ds::status_hr(io.status, 4));
     let readback = g.readback;
-    g.run(|_, l| d3d::copy_buffer(l, readback, 0, dst, 0, SUSTAIN_TOTAL))?;
+    g.copy(readback, dst, SUSTAIN_TOTAL)?;
     data(D_SUSTAIN, 0, 0, g.mapped, SUSTAIN_TOTAL);
     ds::close_queue(q);
     staging(io, h, DEFAULT_RING)

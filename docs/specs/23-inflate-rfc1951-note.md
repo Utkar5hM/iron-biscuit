@@ -38,7 +38,8 @@ Literal/length lengths: 0..=143 are 8, 144..=255 are 9, 256..=279 are 7, 280..=2
 built over 32 symbols so 30 and 31 decode and are rejected.
 
 ## 7. Dynamic header [A] RFC 1951 §3.2.7
-`HLIT` (5 bits) + 257 literal/length lengths (at most 286), `HDIST` (5 bits) + 1 distance lengths (at most 30),
+`HLIT` (5 bits) + 257 literal/length lengths (at most 286), `HDIST` (5 bits) + 1 distance lengths (1 to 32: 31 and
+32 are valid, symbols 30 and 31 take part in the code and are rejected only when decoded, §5),
 `HCLEN` (4 bits) + 4 code-length-code lengths, 3 bits each, in the order
 16 17 18 0 8 7 9 6 10 5 11 4 12 3 13 2 14 1 15 (missing ones are 0). Build that code, then decode `HLIT + HDIST`
 lengths as one sequence (repeats may cross from literal into distance lengths):
@@ -58,3 +59,7 @@ codes, over-subscribed or incomplete lengths, repeat with no previous length, le
 invalid Huffman code, invalid length or distance symbol, distance before output start, output overrun (capped at
 `size`), input exhausted, Adler-32 mismatch, final length other than `size`. Bytes after `ADLER32` are ignored.
 Every loop step consumes input bits or output space, so decoding terminates.
+
+## 10. Oracle limit
+The test oracle (`miniz_oxide`), like zlib, refuses more than 30 distance lengths at the header, stricter than
+§3.2.7. The 31 and 32 cases are hand-built streams anchored by the same stream at 30, which the oracle decodes.

@@ -6,6 +6,7 @@ use crate::{Failed, Shared, ensure, hr, note, shaders};
 use biscuit_guests::slice8::*;
 use core::ffi::c_void;
 use core::ptr::{null, null_mut};
+use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
 /// Longest wait for any fence or status entry.
 pub const WAIT_MS: u32 = 60_000;
@@ -17,6 +18,14 @@ pub const SAMPLED: u64 = 16 << 20;
 const KEEP: usize = 96;
 /// The objects to release, outside [`Gpu`] so no frame of this guest needs a stack probe.
 static KEPT: Shared<[Obj; KEEP]> = Shared::new([core::ptr::null_mut(); KEEP]);
+/// Lists [`Gpu::run`] began.
+pub static LISTS: AtomicU32 = AtomicU32::new(0);
+
+/// The performance counter (`None`: the query failed).
+fn qpc() -> Option<i64> {
+    let mut t = 0i64;
+    (d3d::QueryPerformanceCounter(&mut t) != 0).then_some(t)
+}
 
 /// Everything the guest creates on the device.
 pub struct Gpu {
@@ -118,16 +127,32 @@ impl Gpu {
         Ok(s)
     }
 
-    /// Records `f` into the list, executes it on DIRECT and waits for it.
-    pub fn run(&mut self, f: impl FnOnce(&Self, Obj)) -> Result<(), Failed> {
+    /// Records `f` into the list, executes it on DIRECT and waits for it; `f` returns the copies and dispatches it
+    /// recorded. The recording, allocator reset to `Close`, is noted as `N3_RECORD`.
+    pub fn run(&mut self, f: impl FnOnce(&Self, Obj) -> u32) -> Result<(), Failed> {
+        LISTS.fetch_add(1, SeqCst);
+        let from = qpc();
         hr!(d3d::reset_allocator(self.alloc));
         hr!(d3d::reset(self.list, self.alloc));
-        f(self, self.list);
-        hr!(d3d::close(self.list));
+        let commands = f(self, self.list);
+        let closed = d3d::close(self.list);
+        let end = qpc();
+        hr!(closed);
+        if let (Some(from), Some(end)) = (from, end) {
+            note(N3_RECORD, (end - from) as u64, u64::from(commands));
+        }
         d3d::execute(self.queue, &[self.list]);
         self.value += 1;
         hr!(d3d::signal(self.queue, self.fence, self.value));
         wait_fence(self.fence, self.value, self.event)
+    }
+
+    /// One copy of `bytes` bytes from the start of `src` to the start of `dst`, executed on DIRECT and waited for.
+    pub fn copy(&mut self, dst: Obj, src: Obj, bytes: u64) -> Result<(), Failed> {
+        self.run(|_, l| {
+            d3d::copy_buffer(l, dst, 0, src, 0, bytes);
+            1
+        })
     }
 
     /// The (SRV, UAV) table of texture `index`.
@@ -168,7 +193,7 @@ impl Gpu {
         }
         // The graveyard frees behind the GPU; one empty submission then carries the unbinds those frees queued.
         d3d::BiscuitD3D12Shutdown();
-        self.run(|_, _| {})?;
+        self.run(|_, _| 0)?;
         for o in [self.list, self.alloc, self.fence, self.queue] {
             d3d::release(o);
         }

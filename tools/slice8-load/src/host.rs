@@ -29,6 +29,12 @@ pub struct Log {
     pub shut_quiet: BTreeMap<u64, bool>,
     /// The report of the uninstall the guest asked for.
     pub final_report: Option<Report>,
+    /// QPC ticks per second (0: not noted).
+    pub qpf: u64,
+    /// `(ticks, copies and dispatches)` of every DIRECT list recorded (`N3_RECORD`).
+    pub records: Vec<(u64, u64)>,
+    /// Lists the guest says it recorded (`N3_LISTS`).
+    pub lists: Option<u64>,
 }
 
 static LOG: Mutex<Option<Log>> = Mutex::new(None);
@@ -69,6 +75,9 @@ unsafe extern "system" fn note(key: u32, a: u64, b: u64) {
         N3_SHUT_STATUS => drop(l.shut_status.insert(a, b as u32)),
         N3_SHUT => drop(l.shut_live.insert(a, b)),
         N3_SHUT_QUIET => drop(l.shut_quiet.insert(a, b != 0)),
+        N3_QPF => l.qpf = a,
+        N3_RECORD => l.records.push((a, b)),
+        N3_LISTS => l.lists = Some(a),
         _ => {}
     });
 }

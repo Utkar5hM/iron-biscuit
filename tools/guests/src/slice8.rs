@@ -214,6 +214,14 @@ pub const N3_SHUT_STATUS: u32 = 9;
 pub const N3_SHUT: u32 = 10;
 /// Scenario `a` found its poisoned memory destinations untouched after the shutdown (`b` = 1).
 pub const N3_SHUT_QUIET: u32 = 11;
+/// QPC frequency: `a` = ticks per second (not noted when the query fails).
+pub const N3_QPF: u32 = 12;
+/// One DIRECT list (spec 21 R1, the spec 20 §6 metric): `a` = QPC ticks from the allocator reset to the return of
+/// `Close`, `b` = copies and dispatches recorded (the per-draw unit of a list without draws). Not noted when the list
+/// failed or a clock read failed.
+pub const N3_RECORD: u32 = 13;
+/// Lists the guest recorded in all: `a` (the `N3_RECORD` notes it owes), noted before `N3_RESULT`.
+pub const N3_LISTS: u32 = 14;
 
 /// `Host3::data` kinds: a scenario 1 destination (`index` = request).
 pub const D_STREAM: u32 = 1;
