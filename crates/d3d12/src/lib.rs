@@ -1,0 +1,215 @@
+//! `biscuit-d3d12`: the thread-direct D3D12 frontend of Slice 7 (spec 19).
+//!
+//! A guest reaches it through the project-named flat exports of `biscuit_d3d12.dll` ([`register`]):
+//! `BiscuitD3D12CreateDevice(riid, ppv)` hands out an `ID3D12Device` laid out as PC `d3d12.h` **[A]\*** (MIT
+//! `DirectX-Headers` v1.619.5, `ee479f0`), and `BiscuitD3D12Shutdown()` drains the GPU. No console DLL name, export,
+//! vtable or struct layout is used (spec 19 §2 E1).
+//!
+//! The harness installs one [`Runtime`] per process with [`install`] (after the Slice 6 `Xmem` engine) and removes it
+//! with [`uninstall`], which returns the counters of [`rt::Report`].
+#![cfg(windows)]
+
+pub mod com;
+pub mod container;
+pub mod descriptors;
+pub mod device;
+pub mod diagnostics;
+pub mod list;
+pub mod pso;
+pub mod queue;
+pub mod resource;
+pub mod rootsig;
+pub mod rt;
+pub mod sync;
+
+use crate::com::{E_FAIL, Guid, Hresult, hand_out};
+use crate::queue::Owner;
+use crate::rt::{Config, Descriptors, Report, Runtime, lock};
+use crate::sync::Watch;
+use biscuit_gpu::heap::root::RootBackend;
+use biscuit_gpu::{DescriptorHeaps, Device, PipelineCompiler, PushImages, SparseWindow};
+use biscuit_lift::{HostFloatCaps, L1Cache, TargetCaps};
+use biscuit_os::{ExportKey, Registry, RegistryError, Xmem};
+use std::ffi::c_void;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+
+/// The frontend's DLL name in the Slice 6 registry.
+pub const DLL: &str = "biscuit_d3d12.dll";
+
+static RT: RwLock<Option<Arc<Runtime>>> = RwLock::new(None);
+
+/// Why [`install`] failed. Nothing stays installed.
+#[derive(Debug)]
+pub enum InstallError {
+    /// A runtime is already installed.
+    Installed,
+    /// A device object could not be created.
+    Gpu(biscuit_gpu::Error),
+    /// The lift cache directory could not be opened.
+    Cache(std::io::Error),
+}
+
+impl From<biscuit_gpu::Error> for InstallError {
+    fn from(e: biscuit_gpu::Error) -> Self {
+        Self::Gpu(e)
+    }
+}
+
+fn current() -> Option<Arc<Runtime>> {
+    RT.read().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// Lift host caps of the opened device.
+fn host_caps(dev: &Device) -> HostFloatCaps {
+    let s = &dev.shader;
+    HostFloatCaps {
+        denorm_preserve_f32: s.denorm_preserve_f32,
+        denorm_flush_to_zero_f32: s.denorm_flush_f32,
+        signed_zero_inf_nan_preserve_f32: s.signed_zero_inf_nan_preserve_f32,
+        subgroup_uniform_control_flow: s.subgroup_uniform_control_flow,
+        subgroup_broadcast_dynamic_id: s.subgroup_broadcast_dynamic_id,
+        shader_fma_f32: s.shader_fma_f32,
+    }
+}
+
+/// Lift target caps of the opened device.
+fn target_caps(dev: &Device) -> TargetCaps {
+    let (s, g) = (&dev.shader, &dev.graphics);
+    TargetCaps {
+        float16: s.shader_float16,
+        float16_controls: s.signed_zero_inf_nan_preserve_f16 && s.denorm_preserve_f16,
+        nonuniform_indexing: g.nonuniform_indexing(&dev.binding.indexing),
+        cube_array: g.image_cube_array,
+        sample_rate_shading: g.sample_rate_shading,
+        clip_cull_distance: g.clip_distance && g.cull_distance,
+        stencil_export: g.stencil_export,
+        geometry_shader: g.geometry_shader,
+        max_patch_components: g.max_patch_components,
+    }
+}
+
+/// Installs the runtime over `dev` and the guest window of `xmem`.
+pub fn install(dev: Device, xmem: Arc<Xmem>, cfg: Config) -> Result<(), InstallError> {
+    let mut slot = RT.write().unwrap_or_else(PoisonError::into_inner);
+    if slot.is_some() {
+        return Err(InstallError::Installed);
+    }
+    let l1 = Arc::new(L1Cache::open(&cfg.l1_dir).map_err(InstallError::Cache)?);
+    let window = SparseWindow::new(&dev, xmem.bytes())?;
+    let built = (|| -> Result<_, InstallError> {
+        let owner = Owner::new(&dev, &window, &xmem, &cfg)?;
+        let desc = match cfg.backend {
+            RootBackend::Heap => Descriptors::Heap(Box::new(DescriptorHeaps::new(&dev, cfg.resource_heap_bytes, cfg.sampler_heap_bytes)?)),
+            RootBackend::Push => Descriptors::Push(Box::new(PushImages::new(&dev)?)),
+        };
+        let compiler = PipelineCompiler::new(&dev, cfg.l2_dir.as_deref(), cfg.workers)?;
+        Ok((owner, desc, compiler))
+    })();
+    let (owner, desc, compiler) = match built {
+        Ok(b) => b,
+        Err(e) => {
+            // SAFETY: nothing was bound or submitted.
+            unsafe { window.destroy(&dev) };
+            return Err(e);
+        }
+    };
+    let partitions = match &desc {
+        Descriptors::Heap(h) => {
+            let (r, s) = (h.resource_layout(), h.sampler_layout());
+            [vec![(r.reserved, r.heap_bytes - r.reserved)], vec![(s.reserved, s.heap_bytes - s.reserved)]]
+        }
+        Descriptors::Push(_) => [Vec::new(), Vec::new()],
+    };
+    let max_push = match (&desc, dev.binding.heap) {
+        (Descriptors::Heap(_), Some(h)) => h.max_push_data.min(256) as u32,
+        _ => dev.binding.max_push_constants.min(256),
+    };
+    let watch = Arc::new(Watch::default());
+    watch.start(dev.device.clone());
+    let rt = Runtime {
+        host_caps: host_caps(&dev),
+        target_caps: target_caps(&dev),
+        pages: Runtime::page_map(&xmem),
+        aliases: Runtime::alias_view(),
+        timelines: Default::default(),
+        stats: Default::default(),
+        owner: Mutex::new(owner),
+        samplers: Mutex::new(Vec::new()),
+        partitions: Mutex::new(partitions),
+        morgue: Mutex::new(Vec::new()),
+        watch,
+        dev,
+        xmem,
+        cfg,
+        compiler,
+        l1,
+        max_push,
+        desc,
+        window,
+    };
+    *slot = Some(Arc::new(rt));
+    Ok(())
+}
+
+/// Drains the GPU, frees every released object and removes the runtime; `None` when none was installed. When the
+/// guest still holds objects, their host objects are left for process exit (the counters are still returned).
+pub fn uninstall() -> Option<Report> {
+    let rt = RT.write().unwrap_or_else(PoisonError::into_inner).take()?;
+    let report = rt.stats.report();
+    rt.watch.stop();
+    {
+        let mut o = lock(&rt.owner);
+        // SAFETY: every queue submit happens under the owner lock, held here.
+        let _ = unsafe { rt.dev.device.device_wait_idle() };
+        o.poll(&rt);
+        o.drain(&rt);
+    }
+    if let Ok(rt) = Arc::try_unwrap(rt) {
+        // SAFETY: the device is idle and the runtime has no other holder.
+        unsafe { destroy(rt) };
+    }
+    Some(report)
+}
+
+/// Destroys every host object of an idle runtime.
+///
+/// # Safety
+/// The device is idle; nothing references the runtime.
+unsafe fn destroy(rt: Runtime) {
+    let Runtime { dev, compiler, desc, window, owner, samplers, .. } = rt;
+    let owner = owner.into_inner().unwrap_or_else(PoisonError::into_inner);
+    // SAFETY: caller contract: no pending work; the window goes before the slab it was bound to.
+    unsafe {
+        let _ = compiler.shutdown();
+        for (_, s) in samplers.into_inner().unwrap_or_else(PoisonError::into_inner) {
+            dev.device.destroy_sampler(s, None);
+        }
+        drop(desc);
+        window.destroy(&dev);
+        owner.destroy(&dev);
+    }
+}
+
+/// `BiscuitD3D12CreateDevice(riid, ppv)`.
+unsafe extern "system" fn create_device_export(riid: *const Guid, ppv: *mut *mut c_void) -> Hresult {
+    let Some(rt) = current() else { return E_FAIL };
+    let obj = device::create_device(&rt);
+    // SAFETY: guest contract: `riid` is a GUID and `ppv` writable (or null).
+    unsafe { hand_out::<device::Device>(obj, riid, ppv) }
+}
+
+/// `BiscuitD3D12Shutdown()`: waits for the GPU and frees released objects (the runtime stays installed).
+unsafe extern "system" fn shutdown_export() {
+    let Some(rt) = current() else { return };
+    let mut o = lock(&rt.owner);
+    // SAFETY: every queue submit happens under the owner lock, held here.
+    let _ = unsafe { rt.dev.device.device_wait_idle() };
+    o.poll(&rt);
+}
+
+/// Adds `biscuit_d3d12.dll` with its two flat exports to the Slice 6 registry (spec 19 C1).
+pub fn register(reg: &mut Registry) -> Result<(), RegistryError> {
+    reg.shim(DLL)?;
+    reg.export(DLL, ExportKey::Name("BiscuitD3D12CreateDevice".into()), create_device_export as *const () as usize)?;
+    reg.export(DLL, ExportKey::Name("BiscuitD3D12Shutdown".into()), shutdown_export as *const () as usize)
+}

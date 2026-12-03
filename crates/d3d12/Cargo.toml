@@ -1,0 +1,26 @@
+[package]
+name = "biscuit-d3d12"
+description = "Thread-direct D3D12 frontend: PC COM surface, shader containers, recording and multi-queue submission (Slice 7)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ash.workspace = true
+biscuit-frame = { path = "../frame" }
+biscuit-gpu = { path = "../gpu" }
+biscuit-lift = { path = "../lift" }
+biscuit-mem = { path = "../mem" }
+biscuit-os = { path = "../os" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[features]
+# Planted-fault hooks for the gate harnesses (spec 14 precedent); never in production builds.
+fault-injection = ["biscuit-gpu/fault-injection", "biscuit-os/fault-injection"]
+
+[lints]
+workspace = true
