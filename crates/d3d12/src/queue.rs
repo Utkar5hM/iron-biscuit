@@ -175,9 +175,8 @@ pub struct Owner {
     up: RecordList,
     segs: Vec<vk::CommandBuffer>,
     barriers: Vec<u32>,
-    /// Points of acquire halves submitted on their own (a roll forward): every queue added or reused later waits for
-    /// them, since a later submit of their family may touch the acquired ranges without any tracked dependency.
-    rolled: RetireAt,
+    /// Latest acquire per queue, used to seed waits on new or reused queues of its family.
+    acquires: RetireAt,
     /// A Vulkan failure left state that cannot be undone ([`Stats::fatal`]): all GPU work is refused.
     broken: bool,
 }
@@ -240,7 +239,7 @@ impl Owner {
             up: RecordList::new(),
             segs: Vec::new(),
             barriers: Vec::new(),
-            rolled: RetireAt::NOW,
+            acquires: RetireAt::NOW,
             broken: false,
         })
     }
@@ -264,9 +263,10 @@ impl Owner {
     /// released slot of another type is not, since its submitter and family differ (refusal seam).
     pub fn add_queue(&mut self, rt: &Runtime, kind: GuestQueue) -> Result<usize, Hresult> {
         if let Some(i) = self.queues.iter().position(|q| q.released && q.kind == kind) {
+            let waits = self.acquire_waits(self.queues[i].family, self.queues[i].sub.queue());
             let q = &mut self.queues[i];
             q.released = false;
-            q.waits = self.rolled;
+            q.waits = waits;
             return Ok(i);
         }
         let i = self.queues.len();
@@ -291,6 +291,7 @@ impl Owner {
         sub.set_timeline(BIND_Q, self.bind_tl.semaphore());
         self.binder.set_timeline(id, sem);
         rt.timelines[id.index()].store(sem.as_raw(), Ordering::Release);
+        let waits = self.acquire_waits(family, sub.queue());
         self.queues.push(GuestQ {
             kind,
             id,
@@ -301,7 +302,7 @@ impl Owner {
             pool,
             spare: Vec::new(),
             pending: VecDeque::new(),
-            waits: self.rolled,
+            waits,
             released: false,
         });
         Ok(i)
@@ -693,6 +694,9 @@ impl Owner {
             p.wrote_at(point);
         }
         self.families.commit(&self.merge);
+        if !xf_pages.is_empty() {
+            self.order_after_acquire(family, point);
+        }
         for t in &imgs {
             let _ = self.families.claim_image(t.id, family as u8);
             t.initialized.store(true, Ordering::Release);
@@ -759,14 +763,20 @@ impl Owner {
         Stats::bump(&rt.stats.submits);
     }
 
-    /// An acquire-only `point` on `family` that no tracked use records: every queue of the family, existing or added
-    /// later, waits for it before its next submission, and a semaphore wait also orders everything submitted after it
-    /// on that queue [A] Vulkan 1.4. Other families reach the ranges only through a release waiting on their users.
+    /// Distinct host queues in the destination family wait before any later use can observe the ownership acquire.
+    /// The submission tracker can otherwise treat a read after a read on another queue as independent.
     fn order_after_acquire(&mut self, family: u32, point: Point) {
-        for o in self.queues.iter_mut().filter(|o| o.family == family) {
+        let source = self.queues[point.queue.index()].sub.queue();
+        for o in self.queues.iter_mut().filter(|o| o.family == family && o.sub.queue() != source) {
             o.waits = o.waits.after(point);
         }
-        self.rolled = self.rolled.after(point);
+        self.acquires = self.acquires.after(point);
+    }
+
+    fn acquire_waits(&self, family: u32, queue: vk::Queue) -> RetireAt {
+        self.queues.iter().filter(|q| q.family == family && q.sub.queue() != queue).fold(RetireAt::NOW, |waits, q| {
+            waits.after(Point { queue: q.id, value: self.acquires.value(q.id) })
+        })
     }
 
     /// Marks the runtime unusable after a Vulkan failure it cannot undo: every later list, signal and present is
