@@ -60,6 +60,9 @@ pub fn device(args: &Args, c: &Candidate) -> Res<Outcome> {
     if args.validate {
         cmd.arg("--validate");
     }
+    if args.draws != 0 {
+        cmd.args(["--draws", &args.draws.to_string()]);
+    }
     cmd.args(["--device", &uuid]).env(CHILD, "1").env("VK_LOADER_LAYERS_DISABLE", "~implicit~");
     if args.validate {
         cmd.env("VK_INSTANCE_LAYERS", "VK_LAYER_KHRONOS_validation")

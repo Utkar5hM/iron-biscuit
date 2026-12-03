@@ -2,6 +2,7 @@
 //! DIRECT, every texel of every mip (of the first, middle and last depth slice of a 3D one).
 
 use crate::d3d::{self, Obj};
+use crate::draws::Recorder;
 use crate::gpu::{Gpu, SAMPLED};
 use crate::scenes::Io;
 use crate::storage::{self as ds, Dest};
@@ -36,7 +37,7 @@ fn sample(g: &mut Gpu, list: &[Tex], views: &[Obj; MAX_TEX], pick: impl Fn(&Tex)
         g.views(i as u32, views[i]);
     }
     let (sampled, readback) = (g.sampled, g.readback);
-    g.run(|g, l| {
+    g.run(REC_DISPATCH, |g, l| {
         let (mut at, mut dispatches) = (0, 0);
         for (i, t) in list.iter().enumerate().filter(|(_, t)| pick(t)) {
             each_plane(t, |m, _, [w, h], slice| {
@@ -59,7 +60,7 @@ fn sample(g: &mut Gpu, list: &[Tex], views: &[Obj; MAX_TEX], pick: impl Fn(&Tex)
 }
 
 /// Streams the textures of `scenario` and hands the host what DIRECT samples from them.
-pub fn stream(g: &mut Gpu, io: &mut Io, h: &Host3, scenario: u32) -> Result<(), Failed> {
+pub fn stream(g: &mut Gpu, io: &mut Io, h: &Host3, scenario: u32, rec: &Recorder) -> Result<(), Failed> {
     ensure!(h.n_textures as usize <= MAX_TEX);
     // SAFETY: the host passes `n_textures` descriptions that live for the whole call.
     let list = unsafe { core::slice::from_raw_parts(h.textures, h.n_textures as usize) };
@@ -95,5 +96,12 @@ pub fn stream(g: &mut Gpu, io: &mut Io, h: &Host3, scenario: u32) -> Result<(), 
     let mapped = g.mapped;
     sample(g, list, &views, mine, |i, sub, at, n| data(D_TEX, i as u32, sub, mapped.wrapping_add(at as usize * 4), u64::from(n) * 4))?;
     ds::close_queue(q);
-    Ok(())
+    // Spec 21 R1: the 2D textures just streamed, drawn (their SRVs were written by the sampling above).
+    let mut tables = [0u64; MAX_TEX];
+    let mut n = 0;
+    for (i, _) in list.iter().enumerate().filter(|(_, t)| mine(t) && t.depth == 1) {
+        tables[n] = g.table(i as u32);
+        n += 1;
+    }
+    rec.pass(g, &tables[..n])
 }

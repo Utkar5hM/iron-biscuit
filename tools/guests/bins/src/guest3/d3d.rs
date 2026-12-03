@@ -42,3 +42,12 @@ pub fn completed(fence: Obj) -> u64 {
 pub fn set_event(fence: Obj, value: u64, event: *mut c_void) -> i32 {
     com!(fence, 9, (u64, *mut c_void) -> i32, value, event)
 }
+
+pub fn graphics_table(l: Obj, param: u32, handle: u64) {
+    com!(l, 32, (u32, u64) -> (), param, handle);
+}
+
+/// `OMSetRenderTargets` with one render target and no depth view.
+pub fn target(l: Obj, rtv: u64) {
+    com!(l, 46, (u32, *const u64, i32, *const u64) -> (), 1, &rtv, 0, null());
+}

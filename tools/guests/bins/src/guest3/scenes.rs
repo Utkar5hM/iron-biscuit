@@ -1,6 +1,7 @@
 //! Scenarios 1 to 3 of `guest3`, the storage helpers every scenario shares and the run around all of them.
 
 use crate::d3d::{self, Obj};
+use crate::draws::Recorder;
 use crate::gpu::{Gpu, WAIT_MS, wait_fence};
 use crate::storage::{self as ds, Dest, Request};
 use crate::{Failed, Shared, data, ensure, hr, note, shutdown, textures};
@@ -256,20 +257,31 @@ fn sustained(g: &mut Gpu, io: &mut Io, h: &Host3) -> Result<(), Failed> {
     staging(io, h, DEFAULT_RING)
 }
 
+/// Scenarios 1 to 6.
+fn streamed(g: &mut Gpu, io: &mut Io, h: &Host3, rec: &Recorder) -> Result<(), Failed> {
+    note(N3_PHASE, 1, 0);
+    streaming(g, io, h)?;
+    note(N3_PHASE, 2, 0);
+    ordering(g, io, h)?;
+    note(N3_PHASE, 3, 0);
+    sustained(g, io, h)?;
+    for scenario in [4, 5, 6] {
+        note(N3_PHASE, u64::from(scenario), 0);
+        textures::stream(g, io, h, scenario, rec)?;
+    }
+    Ok(())
+}
+
 /// Every scenario, then the release of every object.
 pub fn run(h: &Host3) -> Result<(), Failed> {
     let mut g = Gpu::new()?;
     let mut io = Io::new(&mut g)?;
-    note(N3_PHASE, 1, 0);
-    streaming(&mut g, &mut io, h)?;
-    note(N3_PHASE, 2, 0);
-    ordering(&mut g, &mut io, h)?;
-    note(N3_PHASE, 3, 0);
-    sustained(&mut g, &mut io, h)?;
-    for scenario in [4, 5, 6] {
-        note(N3_PHASE, u64::from(scenario), 0);
-        textures::stream(&mut g, &mut io, h, scenario)?;
-    }
+    let rec = Recorder::new(&mut g, h.draws)?;
+    // The recording thread is stopped before the guest returns, whatever the scenarios did.
+    let done = streamed(&mut g, &mut io, h, &rec);
+    let stopped = rec.stop();
+    done?;
+    stopped?;
     note(N3_PHASE, u64::from(SCENE_CLOSE), 0);
     shutdown::run(&mut g, &mut io, h, SCENE_CLOSE)?;
     // Last: the storage runtime is gone afterwards.

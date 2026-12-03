@@ -31,8 +31,8 @@ pub struct Log {
     pub final_report: Option<Report>,
     /// QPC ticks per second (0: not noted).
     pub qpf: u64,
-    /// `(ticks, copies and dispatches)` of every DIRECT list recorded (`N3_RECORD`).
-    pub records: Vec<(u64, u64)>,
+    /// `(ticks, commands, REC_* kind)` of every DIRECT list recorded (`N3_RECORD`).
+    pub records: Vec<(u64, u64, u64)>,
     /// Lists the guest says it recorded (`N3_LISTS`).
     pub lists: Option<u64>,
 }
@@ -76,7 +76,7 @@ unsafe extern "system" fn note(key: u32, a: u64, b: u64) {
         N3_SHUT => drop(l.shut_live.insert(a, b)),
         N3_SHUT_QUIET => drop(l.shut_quiet.insert(a, b != 0)),
         N3_QPF => l.qpf = a,
-        N3_RECORD => l.records.push((a, b)),
+        N3_RECORD => l.records.push((a, b & ((1 << REC_SHIFT) - 1), b >> REC_SHIFT)),
         N3_LISTS => l.lists = Some(a),
         _ => {}
     });
@@ -114,8 +114,8 @@ unsafe extern "system" fn shutdown() -> u32 {
     0
 }
 
-/// The table of one run over `assets`; `textures` must outlive the guest.
-pub fn table(assets: &crate::assets::Assets, textures: &[Tex]) -> Host3 {
+/// The table of one run over `assets` with `draws` per R1 list; `textures` must outlive the guest.
+pub fn table(assets: &crate::assets::Assets, textures: &[Tex], draws: u32) -> Host3 {
     Host3 {
         size: size_of::<Host3>() as u32,
         mode: MODE3_RUN,
@@ -125,6 +125,7 @@ pub fn table(assets: &crate::assets::Assets, textures: &[Tex]) -> Host3 {
         sustain: assets.sustain,
         textures: textures.as_ptr(),
         n_textures: textures.len() as u32,
+        draws,
         note,
         data,
         delay,
