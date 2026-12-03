@@ -27,7 +27,7 @@ panic = "abort"
 
 [package]
 name = "biscuit-guest-bins"
-description = "Slice 6 and 7 PE64 guest fixtures, built from source by tools/guests/build.rs. Not part of the runtime."
+description = "Slice 6 to 8 PE64 guest fixtures, built from source by tools/guests/build.rs. Not part of the runtime."
 version = "0.0.0"
 edition = "2024"
 rust-version = "1.85"
@@ -53,6 +53,14 @@ bench = false
 [[bin]]
 name = "guest2"
 path = "src/guest2/main.rs"
+test = false
+bench = false
+
+# The Slice 8 storage guest: streaming, ordering, backpressure, entropy and tiled uploads sampled on DIRECT
+# (spec 21 §8).
+[[bin]]
+name = "guest3"
+path = "src/guest3/main.rs"
 test = false
 bench = false
 

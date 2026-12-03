@@ -22,6 +22,8 @@ mod file;
 mod io;
 mod lanes;
 mod order;
+#[cfg(feature = "fault-injection")]
+mod plant;
 mod queue;
 mod zlib;
 
@@ -202,6 +204,9 @@ pub fn delay_tag(mask: u64, value: u64, after: u32) -> Result<(), InstallError> 
     shared.set_delay(mask, value, after);
     Ok(())
 }
+
+#[cfg(feature = "fault-injection")]
+pub use plant::{arm_swizzle, swizzle_hits};
 
 /// `BiscuitStorageGetFactory(riid, ppv)`.
 unsafe extern "system" fn get_factory(riid: *const Guid, ppv: *mut *mut c_void) -> Hresult {

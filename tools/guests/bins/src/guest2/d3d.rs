@@ -38,7 +38,7 @@ unsafe extern "system" {
 #[repr(C)]
 pub struct Guid(u32, u16, u16, [u8; 8]);
 
-const fn guid(a: u32, b: u16, c: u16, d: u64) -> Guid {
+pub const fn guid(a: u32, b: u16, c: u16, d: u64) -> Guid {
     Guid(a, b, c, d.to_be_bytes())
 }
 
@@ -217,7 +217,7 @@ const _: () = assert!(size_of::<HeapDesc>() == 48 && size_of::<ResDesc>() == 56 
 ///
 /// # Safety
 /// `obj` is a live interface pointer and `F` is the signature of that slot.
-unsafe fn slot<F: Copy>(obj: Obj, index: usize) -> F {
+pub unsafe fn slot<F: Copy>(obj: Obj, index: usize) -> F {
     // SAFETY: caller contract: a COM object starts with its vtable pointer; `F` is a function pointer.
     unsafe { core::mem::transmute_copy::<usize, F>(&*(*obj.cast::<*const usize>()).add(index)) }
 }

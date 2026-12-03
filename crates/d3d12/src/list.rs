@@ -752,6 +752,10 @@ fn resolve(l: &List, rec: &mut Rec, compute: bool) -> Result<(), Hresult> {
                 let storage = u.kind == DescKind::StorageImage;
                 // SAFETY: views point at live resources (guest contract; resources are buried behind the GPU).
                 let t = unsafe { r.as_ref() }.and_then(Res::texture).ok_or(E_INVALIDARG)?;
+                // A view whose dimension differs from the shader's declaration is refused, never bound.
+                if u.volume != (t.image.spec().image_type == vk::ImageType::TYPE_3D) {
+                    return Err(E_INVALIDARG);
+                }
                 if !add_ext(ext, r, storage) {
                     return Err(E_OUTOFMEMORY);
                 }

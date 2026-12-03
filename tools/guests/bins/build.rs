@@ -5,7 +5,7 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
         return;
     }
-    for bin in ["guest1", "guest1-trap", "guest2"] {
+    for bin in ["guest1", "guest1-trap", "guest2", "guest3"] {
         for arg in ["/NODEFAULTLIB", "/SUBSYSTEM:CONSOLE", "/ENTRY:guest_entry", "/DYNAMICBASE", "/FIXED:NO", "/MANIFEST:NO"] {
             println!("cargo:rustc-link-arg-bin={bin}={arg}");
         }

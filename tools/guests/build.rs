@@ -1,5 +1,5 @@
 //! Builds the guest executables (`bins/`, a nested workspace with `panic = "abort"`) into this package's
-//! `OUT_DIR` and hands their paths to the library as `BISCUIT_GUEST1_EXE` and `BISCUIT_GUEST1_TRAP_EXE`. The nested
+//! `OUT_DIR` and hands their paths to the library as `BISCUIT_GUEST{1,2,3}_EXE` and `BISCUIT_GUEST1_TRAP_EXE`. The nested
 //! build has its own target directory, so it never waits on the lock of the outer build.
 
 use std::path::{Path, PathBuf};
@@ -8,7 +8,8 @@ use std::process::Command;
 /// Set for the nested build: there the library is only the guests' fixture ABI and builds nothing.
 const NESTED: &str = "BISCUIT_GUESTS_NESTED";
 
-fn emit(guest1: &str, trap: &str, guest2: &str) {
+fn emit(guest1: &str, trap: &str, guest2: &str, guest3: &str) {
+    println!("cargo:rustc-env=BISCUIT_GUEST3_EXE={guest3}");
     println!("cargo:rustc-env=BISCUIT_GUEST2_EXE={guest2}");
     println!("cargo:rustc-env=BISCUIT_GUEST1_EXE={guest1}");
     println!("cargo:rustc-env=BISCUIT_GUEST1_TRAP_EXE={trap}");
@@ -33,7 +34,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed={NESTED}");
     let windows_msvc = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     if std::env::var_os(NESTED).is_some() || !windows_msvc {
-        emit("", "", "");
+        emit("", "", "", "");
         return;
     }
     let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
@@ -64,5 +65,5 @@ fn main() {
     }
     let dir = out.join(if release { "release" } else { "debug" });
     let exe = |name: &str| dir.join(name).display().to_string();
-    emit(&exe("guest1.exe"), &exe("guest1-trap.exe"), &exe("guest2.exe"));
+    emit(&exe("guest1.exe"), &exe("guest1-trap.exe"), &exe("guest2.exe"), &exe("guest3.exe"));
 }

@@ -4,10 +4,12 @@
 
 use crate::abi::{E_INVALIDARG, ERROR_INVALID_HANDLE, Guid, Hresult, IID_FILE, IID_IUNKNOWN, S_OK, hresult_from_win32};
 use crate::com::{Iface, Obj, unknown};
+use biscuit_os::mount::MountError;
 use std::ffi::c_void;
+use std::os::windows::io::IntoRawHandle;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_NAME, GetLastError, HANDLE};
 use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
 
 /// Resolves guest paths to host files, read-only.
@@ -16,6 +18,23 @@ pub trait Mount: Send + Sync {
     /// `FILE_FLAG_OVERLAPPED`, never writing anything; the caller owns the returned handle. `Err` is a Win32 error
     /// code (a refused name, an escape from the root, a missing file).
     fn open_read(&self, path: &[u16]) -> Result<HANDLE, u32>;
+}
+
+/// The X9 asset mount of `biscuit-os`: overlay first, then assets, opened for overlapped reads only.
+impl Mount for biscuit_os::mount::Mount {
+    fn open_read(&self, path: &[u16]) -> Result<HANDLE, u32> {
+        let name = String::from_utf16(path).map_err(|_| ERROR_INVALID_NAME)?;
+        self.open_read_overlapped(&name).map(|f| f.into_raw_handle() as HANDLE).map_err(|e| mount_code(&e))
+    }
+}
+
+/// The Win32 code a refused open reports.
+fn mount_code(e: &MountError) -> u32 {
+    match e {
+        MountError::BadName => ERROR_INVALID_NAME,
+        MountError::Io(e) => e.raw_os_error().and_then(|c| u32::try_from(c).ok()).unwrap_or(ERROR_ACCESS_DENIED),
+        _ => ERROR_ACCESS_DENIED,
+    }
 }
 
 /// An open storage file.

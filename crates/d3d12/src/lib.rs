@@ -27,8 +27,9 @@ use crate::queue::Owner;
 use crate::rt::{Config, Descriptors, Report, Runtime, Teardown, lock};
 use crate::sync::Watch;
 use biscuit_gpu::heap::root::RootBackend;
-use biscuit_gpu::{DescriptorHeaps, Device, L2Status, PipelineCompiler, PushImages, SparseWindow};
+use biscuit_gpu::{DescriptorHeaps, Device, L2Status, PipelineCompiler, PushImages, SparseWindow, StreamSink};
 use biscuit_lift::{HostFloatCaps, L1Cache, TargetCaps};
+use biscuit_os::mount::{MountError, PathRole, outside_source_tree};
 use biscuit_os::{ExportKey, Registry, RegistryError, Xmem};
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -48,6 +49,8 @@ pub enum InstallError {
     Gpu(biscuit_gpu::Error),
     /// The lift cache directory could not be opened.
     Cache(std::io::Error),
+    /// A cache directory was refused by the source-tree guard (spec 21 X10); nothing was created.
+    Refused(MountError),
 }
 
 impl From<biscuit_gpu::Error> for InstallError {
@@ -99,6 +102,10 @@ pub fn install(dev: Device, xmem: Arc<Xmem>, cfg: Config) -> Result<(), InstallE
     // A Slice 6 alias view binds one pool page at two window pages: the window needs sparse aliasing [A].
     if !dev.caps.sparse_aliased {
         return Err(InstallError::Gpu(biscuit_gpu::Error::Invalid("sparseResidencyAliased is not supported")));
+    }
+    // Checked before anything is created (spec 21 X10).
+    for dir in std::iter::once(&cfg.l1_dir).chain(&cfg.l2_dir) {
+        outside_source_tree(dir, PathRole::Cache).map_err(InstallError::Refused)?;
     }
     let l1 = Arc::new(L1Cache::open(&cfg.l1_dir).map_err(InstallError::Cache)?);
     // Built in order, each undone on a later failure: descriptor objects drop themselves, the compiler is shut down,
@@ -176,6 +183,18 @@ pub fn install(dev: Device, xmem: Arc<Xmem>, cfg: Config) -> Result<(), InstallE
     *slot = Some(Arc::new(rt));
     Ok(())
 }
+
+/// The storage frontend side of the installed runtime (spec 21 S7): creates the two lane queues on first use. Drop
+/// every clone (uninstall storage) before [`uninstall`]: each holds the runtime. `None` when no runtime is installed or
+/// a lane queue could not be created.
+pub fn stream_sink() -> Option<Arc<dyn StreamSink>> {
+    let rt = current()?;
+    lock(&rt.owner).ensure_lanes(&rt).ok()?;
+    Some(Arc::new(queue::Lanes::new(rt)))
+}
+
+#[cfg(feature = "fault-injection")]
+pub use queue::{arm_drop_storage_release, dropped_storage_releases};
 
 /// Drains the GPU, frees every released object and removes the runtime; `None` when none was installed. The report
 /// carries the final counters, the cache counters and [`Teardown`]: every host object is destroyed, or, when the guest

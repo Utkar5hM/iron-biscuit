@@ -64,6 +64,8 @@ pub enum Place {
         mips: u32,
         /// Array layers.
         layers: u32,
+        /// A 3D image (its depth is `extent.depth`, which may be 1).
+        volume: bool,
         /// Current layout; storage returns the image in it.
         layout: vk::ImageLayout,
     },

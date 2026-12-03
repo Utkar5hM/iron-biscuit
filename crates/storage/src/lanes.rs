@@ -24,7 +24,7 @@ use biscuit_gpu::{DetileMode, DetilePipeline, Device, EntropyHook, Lane, Place, 
 use biscuit_mem::ring::{Ring, RingError};
 use biscuit_mem::timeline::{Completed, Point, RetireAt};
 use biscuit_stream::stream::{StagingRing, StreamError};
-use biscuit_stream::tile::{ChipCfg, Dim, Format, Surface, SwizzleMode};
+use biscuit_stream::tile::{ChipCfg, Dim, Format, Surface, SwizzleMode, ext_table};
 use ash::vk;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -82,8 +82,12 @@ pub struct Gpu {
     /// The entropy hook (`None` without `shaderInt64`).
     pub hook: Option<EntropyHook>,
     detile: Option<DetilePipeline>,
+    /// The ext rows of every 3D swizzle equation (spec 21 W3), written once and read by device address.
+    ext: biscuit_gpu::memory::BoundBuffer,
     lanes: [LaneCtx; 2],
     last_offset: u64,
+    /// `ring_full` refusals of the rings [`Gpu::resize`] replaced.
+    full_before: u64,
     /// Times the staging ring wrapped.
     pub ring_wraps: u64,
     /// Bytes written into staging spans.
@@ -159,22 +163,19 @@ struct Img {
     extent: vk::Extent3D,
     mips: u32,
     layers: u32,
+    volume: bool,
     layout: vk::ImageLayout,
 }
 
 impl Img {
-    fn three_d(&self) -> bool {
-        self.extent.depth > 1
-    }
-
     /// (mip, layer) of subresource `sub`.
     fn sub(&self, sub: u32) -> Option<(u32, u32)> {
-        let layers = if self.three_d() { 1 } else { self.layers };
+        let layers = if self.volume { 1 } else { self.layers };
         (sub < self.mips.checked_mul(layers)?).then(|| (sub % self.mips, sub / self.mips))
     }
 
     fn dims(&self, mip: u32) -> [u32; 3] {
-        let d = if self.three_d() { mip_dim(self.extent.depth, mip) } else { 1 };
+        let d = if self.volume { mip_dim(self.extent.depth, mip) } else { 1 };
         [mip_dim(self.extent.width, mip), mip_dim(self.extent.height, mip), d]
     }
 }
@@ -221,17 +222,19 @@ fn footprints(img: &Img, dst: &Dst) -> Result<(Vec<Copy>, u64), StorageError> {
     }
 }
 
-/// The GFX10.3 surface of a tiled request into `img`.
+/// The GFX10.3 surface of a tiled request into `img`: 3D for a 3D image (`depth_or_slices` is its depth), else 2D or
+/// 2D array. One sample: multisampled surfaces have no image to fill (spec 21 §10 B4).
 fn surface(t: &BiscuitTile, img: &Img) -> Result<Surface, StorageError> {
     let mode = SwizzleMode::from_addr(t.mode).map_err(|_| StorageError::Unsupported)?;
     let format = Format::from_vk(t.format).map_err(|_| StorageError::Unsupported)?;
-    if t.samples != 1 || img.three_d() || format.vk() != img.format.as_raw() as u32 {
+    if t.samples != 1 || format.vk() != img.format.as_raw() as u32 {
         return Err(StorageError::Unsupported);
     }
-    if t.width != img.extent.width || t.height != img.extent.height || t.mips != img.mips || t.depth_or_slices != img.layers {
+    let (dim, slices) = if img.volume { (Dim::D3, img.extent.depth) } else { (Dim::D2, img.layers) };
+    if t.width != img.extent.width || t.height != img.extent.height || t.mips != img.mips || t.depth_or_slices != slices {
         return Err(StorageError::SizeMismatch);
     }
-    let s = Surface { mode, format, width_px: t.width, height_px: t.height, slices: t.depth_or_slices, mips: t.mips, pbx: t.pbx, chip: ChipCfg::NAVI21_0X444, dim: Dim::D2, samples: 1 };
+    let s = Surface { mode, format, width_px: t.width, height_px: t.height, slices, mips: t.mips, pbx: t.pbx, chip: ChipCfg::NAVI21_0X444, dim, samples: 1 };
     s.layout().map_err(|_| StorageError::Unsupported)?;
     Ok(s)
 }
@@ -242,7 +245,7 @@ fn tiled_plan(s: &Surface, img: &Img, dst: &Dst) -> Result<(Vec<Detile>, Vec<Cop
         Dst::Region { sub, bx, .. } => {
             let (mip, layer) = img.sub(sub).ok_or(StorageError::SizeMismatch)?;
             let d = img.dims(mip);
-            if bx != [0, 0, 0, d[0], d[1], 1] {
+            if bx != [0, 0, 0, d[0], d[1], d[2]] {
                 return Err(StorageError::Unsupported); // a tiled region is a whole subresource
             }
             vec![(mip, layer)]
@@ -255,12 +258,14 @@ fn tiled_plan(s: &Surface, img: &Img, dst: &Dst) -> Result<(Vec<Detile>, Vec<Cop
     for (mip, slice) in subs {
         let r = s.region_span(mip, slice).map_err(|_| StorageError::Unsupported)?;
         let (ex, ey) = s.copy_extent(mip);
+        // A 3D region holds every z of its level; the linear side is packed planes `pitch * ey` apart.
+        let planes = u64::from(s.copy_planes(mip));
         let pitch = up(u64::from(ex) * u64::from(bpe), PITCH);
         let dst_off = up(end, ALIGN);
         det.push(Detile { mip, slice, src: r.offset, dst: dst_off, pitch: pitch as u32 });
         let d = img.dims(mip);
         copies.push(Copy { src: dst_off, row_texels: (pitch / u64::from(bpe)) as u32 * px, height_texels: ey * px, mip, layer: slice, offset: [0; 3], extent: d });
-        end = dst_off + pitch * u64::from(ey);
+        end = dst_off + pitch * u64::from(ey) * planes;
     }
     Ok((det, copies, end))
 }
@@ -342,8 +347,8 @@ impl Gpu {
                 return Err(e);
             }
         };
-        let (staging, ring) = match Self::staging(d, bytes, &fams) {
-            Ok(s) => s,
+        let ext = match ty.ok_or(biscuit_gpu::Error::Invalid("no host-coherent memory for the ext rows")).and_then(|ty| Self::ext_rows(d, ty)) {
+            Ok(b) => b,
             Err(e) => {
                 destroy_pools(&lanes);
                 // SAFETY: unused buffer.
@@ -351,10 +356,35 @@ impl Gpu {
                 return Err(e);
             }
         };
+        let (staging, ring) = match Self::staging(d, bytes, &fams) {
+            Ok(s) => s,
+            Err(e) => {
+                destroy_pools(&lanes);
+                // SAFETY: unused buffers.
+                unsafe {
+                    status.destroy(d);
+                    ext.destroy(d);
+                }
+                return Err(e);
+            }
+        };
         let hook = EntropyHook::new(d).ok();
         let detile = DetilePipeline::new(d, DetileMode::Classic).ok();
         let status_ring = Ring::new(STATUS_BYTES).ok_or(biscuit_gpu::Error::Invalid("status ring"))?;
-        Ok(Self { sink, staging, ring, status, status_ring, hook, detile, lanes, last_offset: 0, ring_wraps: 0, bytes_staged: 0, submits: [0; 2] })
+        Ok(Self { sink, staging, ring, status, status_ring, hook, detile, ext, lanes, last_offset: 0, full_before: 0, ring_wraps: 0, bytes_staged: 0, submits: [0; 2] })
+    }
+
+    /// A buffer of memory type `ty` holding [`ext_table`].
+    fn ext_rows(d: &Device, ty: u32) -> Result<biscuit_gpu::memory::BoundBuffer, biscuit_gpu::Error> {
+        let bytes: Vec<u8> = ext_table().iter().flat_map(|w| w.to_le_bytes()).collect();
+        let b = biscuit_gpu::memory::BoundBuffer::new(d, bytes.len() as u64, ty)?;
+        // SAFETY: a fresh buffer of that size that nothing reads yet.
+        if let Err(e) = unsafe { b.write(0, &bytes) } {
+            // SAFETY: unused buffer.
+            unsafe { b.destroy(d) };
+            return Err(e);
+        }
+        Ok(b)
     }
 
     fn staging(d: &Device, bytes: u64, fams: &[u32; 2]) -> Result<(StagingBuffer, StagingRing), biscuit_gpu::Error> {
@@ -384,6 +414,7 @@ impl Gpu {
         let d = dev(&self.sink);
         let (staging, ring) = Self::staging(d, bytes, &[self.lanes[0].family, self.lanes[1].family])?;
         let old = std::mem::replace(&mut self.staging, staging);
+        self.full_before += self.ring.ring_full_count();
         self.ring = ring;
         self.last_offset = 0;
         // SAFETY: idle (checked): no GPU work uses the old buffer.
@@ -396,9 +427,9 @@ impl Gpu {
         self.ring.capacity()
     }
 
-    /// Raw `ring_full` count of the staging ring.
+    /// Raw `ring_full` count of every staging ring so far.
     pub fn ring_full(&self) -> u64 {
-        self.ring.ring_full_count()
+        self.full_before + self.ring.ring_full_count()
     }
 
     fn reserve(&mut self, len: u64) -> Result<u64, StageErr> {
@@ -459,11 +490,11 @@ impl Gpu {
                 }
                 Plan::Buffer { buffer, at: offset + off, bda: bda + off, off }
             }
-            Place::Image { image, format, extent, mips, layers, layout, .. } => {
+            Place::Image { image, format, extent, mips, layers, volume, layout, .. } => {
                 if layout == vk::ImageLayout::UNDEFINED || layout == vk::ImageLayout::PREINITIALIZED {
                     return Err(StorageError::Sink("image layout cannot be returned").into());
                 }
-                let img = Img { image, format, extent, mips, layers, layout };
+                let img = Img { image, format, extent, mips, layers, volume, layout };
                 match &req.tile {
                     Some(t) => {
                         let s = surface(t, &img)?;
@@ -570,10 +601,19 @@ impl Gpu {
                             let (ex, ey) = s.copy_extent(t.mip);
                             let src = base + tiled_src + t.src;
                             let dst = det_base + t.dst;
-                            let push = s.push_words(t.mip, t.slice, src, dst, t.pitch).map_err(|_| StorageError::Unsupported)?;
+                            let planes = u64::from(s.copy_planes(t.mip));
+                            #[cfg_attr(not(feature = "fault-injection"), allow(unused_mut))]
+                            let mut push = if s.dim == Dim::D3 {
+                                s.push_words_ext(t.mip, t.slice, src, dst, t.pitch, self.ext.address)
+                            } else {
+                                s.push_words(t.mip, t.slice, src, dst, t.pitch)
+                            }
+                            .map_err(|_| StorageError::Unsupported)?;
+                            #[cfg(feature = "fault-injection")]
+                            crate::plant::corrupt_swizzle(&s, &mut push);
                             let r = if s.format.bpe() < 4 {
                                 let region = s.region_span(t.mip, t.slice).map_err(|_| StorageError::Unsupported)?;
-                                p.record_dispatch_subdword(cb, &push, (ex, ey), src..src + region.size, dst..dst + u64::from(t.pitch) * u64::from(ey))
+                                p.record_dispatch_subdword(cb, &push, (ex, ey), src..src + region.size, dst..dst + u64::from(t.pitch) * u64::from(ey) * planes)
                             } else {
                                 p.record_dispatch(cb, &push, (ex, ey))
                             };
@@ -692,6 +732,7 @@ impl Gpu {
             drop(self.detile);
             self.staging.destroy(d);
             self.status.destroy(d);
+            self.ext.destroy(d);
         }
     }
 }

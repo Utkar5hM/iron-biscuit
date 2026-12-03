@@ -26,15 +26,21 @@ use biscuit_mem::page::{GuestPage, PAGE_SHIFT, PAGE_SIZE, PageTable};
 use biscuit_mem::pool::PagePool;
 use biscuit_mem::remap::{Remap, RemapError, RemapOp, Target};
 use biscuit_mem::ring::Ring;
-use biscuit_mem::timeline::{Completed, Point, QueueId, RetireAt};
+use biscuit_mem::timeline::{Completed, MAX_QUEUES, Point, QueueId, RetireAt};
 use biscuit_os::Xmem;
+use biscuit_os::xmem::Boundary;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::Ordering;
 
-/// Guest queues (spec 19 D6: `MAX_QUEUES` less the bind queue and the async stream).
-pub const MAX_GUEST_QUEUES: usize = 6;
+mod stream;
+pub use stream::Lanes;
+#[cfg(feature = "fault-injection")]
+pub use stream::{arm_drop_storage_release, dropped_storage_releases};
+
+/// Guest queues (spec 19 D6 as amended by spec 21 L3: `MAX_QUEUES` less the bind queue and the two storage lanes).
+pub const MAX_GUEST_QUEUES: usize = 5;
 /// The bind timeline's queue id.
 pub const BIND_Q: QueueId = match QueueId::new(7) {
     Some(q) => q,
@@ -254,7 +260,7 @@ impl Owner {
             }
         };
         Ok(Self {
-            queues: Vec::with_capacity(MAX_GUEST_QUEUES),
+            queues: Vec::with_capacity(MAX_QUEUES),
             binder,
             slab,
             table: PageTable::new(),
@@ -313,11 +319,15 @@ impl Owner {
             q.waits = waits;
             return Ok(i);
         }
-        let i = self.queues.len();
-        if i == MAX_GUEST_QUEUES {
+        let n = self.queues.iter().filter(|q| q.id.index() < MAX_GUEST_QUEUES).count();
+        if n == MAX_GUEST_QUEUES {
             return Err(E_OUTOFMEMORY);
         }
-        let id = QueueId::new(i as u8).ok_or(E_OUTOFMEMORY)?;
+        self.new_queue(rt, kind, QueueId::new(n as u8).ok_or(E_OUTOFMEMORY)?)
+    }
+
+    /// Creates the host side of a queue of `kind` signalling `id` and appends it; returns its index.
+    fn new_queue(&mut self, rt: &Runtime, kind: GuestQueue, id: QueueId) -> Result<usize, Hresult> {
         let (mut sub, tl) = rt.dev.guest_submitter(kind, id).map_err(|_| E_OUTOFMEMORY)?;
         let family = sub.family();
         let info = vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
@@ -336,6 +346,7 @@ impl Owner {
         self.binder.set_timeline(id, sem);
         rt.timelines[id.index()].store(sem.as_raw(), Ordering::Release);
         let waits = self.acquire_waits(family, sub.queue());
+        let i = self.queues.len();
         self.queues.push(GuestQ {
             kind,
             id,
@@ -484,6 +495,27 @@ impl Owner {
         Applied::Done
     }
 
+    /// Applies the boundary's queued binds in order; `Some(true)` when one stayed queued (with every later one), `None`
+    /// when one failed fatally.
+    fn apply_binds(&mut self, rt: &Runtime, b: &mut Boundary<'_>) -> Option<bool> {
+        for i in 0..b.binds().len() {
+            let applied = self.apply(rt, &b.binds()[i]);
+            // The pages the batch took, reported while the boundary still holds the engine mutex (X8).
+            rt.xmem.set_pool_free(self.pool_free());
+            match applied {
+                Applied::Done => b.ack_binds(1),
+                Applied::Deferred => return Some(true),
+                Applied::Fatal => {
+                    // Enqueued on the GPU but not published: never re-enqueue it.
+                    b.ack_binds(1);
+                    self.fail(rt);
+                    return None;
+                }
+            }
+        }
+        Some(false)
+    }
+
     /// `ExecuteCommandLists` on queue `qi` (spec 19 C6, D5). Every list either runs whole or is refused whole, and
     /// every refusal is counted. A list is refused when it is not closed cleanly, is of another type, appears twice in
     /// the call, still runs from an earlier execution, or names buffers its allocator's `Reset` recycled.
@@ -531,25 +563,7 @@ impl Owner {
         // Step 2: binds in order. One that cannot apply stays queued with every later one, and the lists that touch
         // `W` wait for a later boundary (refused): they would read the old mapping.
         let mut b = rt.xmem.boundary(MAX_RUN);
-        let mut blocked = false;
-        for i in 0..b.binds().len() {
-            let applied = self.apply(rt, &b.binds()[i]);
-            // The pages the batch took, reported while the boundary still holds the engine mutex (X8).
-            rt.xmem.set_pool_free(self.pool_free());
-            match applied {
-                Applied::Done => b.ack_binds(1),
-                Applied::Deferred => {
-                    blocked = true;
-                    break;
-                }
-                Applied::Fatal => {
-                    // Enqueued on the GPU but not published: never re-enqueue it.
-                    b.ack_binds(1);
-                    self.fail(rt);
-                    return 0;
-                }
-            }
-        }
+        let Some(mut blocked) = self.apply_binds(rt, &mut b) else { return 0 };
         // Published uploads: ring space, bytes and the synthetic list of write uses, before any merge. An upload
         // that does not fit stays published for a later boundary and blocks `W` lists like a deferred bind. Behind a
         // deferred bind none is copied: it could land in a slot that bind is about to replace.
@@ -824,7 +838,7 @@ impl Owner {
     /// Distinct host queues in the destination family wait before any later use can observe the ownership acquire.
     /// The submission tracker can otherwise treat a read after a read on another queue as independent.
     fn order_after_acquire(&mut self, family: u32, point: Point) {
-        let source = self.queues[point.queue.index()].sub.queue();
+        let Some(source) = self.queues.iter().find(|q| q.id == point.queue).map(|q| q.sub.queue()) else { return };
         for o in self.queues.iter_mut().filter(|o| o.family == family && o.sub.queue() != source) {
             o.waits = o.waits.after(point);
         }
@@ -1015,7 +1029,7 @@ impl Owner {
 
     /// Leaks per class after the GPU idled and the graveyard drained (uninstall).
     pub fn leaks(&self, t: &mut Teardown) {
-        t.queues = self.queues.iter().filter(|q| !q.released).count() as u64;
+        t.queues = self.queues.iter().filter(|q| !q.released && q.id.index() < MAX_GUEST_QUEUES).count() as u64;
         t.slot_tables = self.tables.len() as u64;
         t.images = self.img_users.len().saturating_sub(self.free_ids.len()) as u64;
         t.ring_bytes = self.ring.used();

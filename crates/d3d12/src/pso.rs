@@ -77,6 +77,8 @@ pub struct UsedDesc {
     pub binding: u32,
     /// Push index offset (heap backend).
     pub push_offset: Option<u32>,
+    /// The image a stage declares here is 3D (false for 2D images and non-images).
+    pub volume: bool,
 }
 
 /// A root CBV one pipeline reads.
@@ -475,7 +477,7 @@ fn map_stage(
     let guest = root.guest();
     let mut renumber: Vec<(u32, u32)> = Vec::new();
     let mut bindings: Vec<DescBinding> = Vec::new();
-    let mut add = |old: u32, src: LiftSource, count: u32, want: &[RangeKind], kind: DescKind, used: &mut Used| -> biscuit_gpu::Result<()> {
+    let mut add = |old: u32, src: LiftSource, count: u32, want: &[RangeKind], kind: DescKind, volume: bool, used: &mut Used| -> biscuit_gpu::Result<()> {
         let LiftSource::Bank { bank, offset } = src else { return Err(BAD) };
         if bank >= guest || offset % 32 != 0 || count != 1 {
             return Err(BAD);
@@ -501,31 +503,33 @@ fn map_stage(
             bindings.push(DescBinding { binding, kind, count: 1, source });
         }
         renumber.push((old, binding));
-        let u = UsedDesc { param: bank, offset: offset / 32, kind, binding, push_offset };
+        let u = UsedDesc { param: bank, offset: offset / 32, kind, binding, push_offset, volume };
         match used.descs.iter().find(|d| d.param == u.param && d.offset == u.offset) {
             // Two stages reading one table entry must agree on what it holds.
-            Some(prev) if prev.kind != kind => return Err(BAD),
+            Some(prev) if prev.kind != kind || prev.volume != volume => return Err(BAD),
             Some(_) => {}
             None => used.descs.push(u),
         }
         Ok(())
     };
     for i in &b.images {
-        if i.dim != ImageDim::D2 {
-            return Err(BAD);
-        }
+        let volume = match i.dim {
+            ImageDim::D2 => false,
+            ImageDim::D3 => true,
+            _ => return Err(BAD),
+        };
         let (want, kind): (&[RangeKind], _) = match i.kind {
             ImageKind::Sampled => (&[RangeKind::Srv], DescKind::SampledImage),
             ImageKind::Storage | ImageKind::StorageAtomic => (&[RangeKind::Uav], DescKind::StorageImage),
         };
-        add(i.binding, i.source, i.count, want, kind, used)?;
+        add(i.binding, i.source, i.count, want, kind, volume, used)?;
     }
     for s in &b.buffers {
         let want: &[RangeKind] = if s.writable || s.atomic { &[RangeKind::Uav] } else { &[RangeKind::Srv, RangeKind::Uav, RangeKind::Cbv] };
-        add(s.binding, s.source, 1, want, DescKind::StorageBuffer, used)?;
+        add(s.binding, s.source, 1, want, DescKind::StorageBuffer, false, used)?;
     }
     for s in &b.samplers {
-        add(s.binding, s.source, s.count, &[RangeKind::Sampler], DescKind::Sampler, used)?;
+        add(s.binding, s.source, s.count, &[RangeKind::Sampler], DescKind::Sampler, false, used)?;
     }
     let bank_addr = |bank: u32, write: bool, used: &mut Used| -> biscuit_gpu::Result<()> {
         if bank < guest {
