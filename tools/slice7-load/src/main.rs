@@ -314,7 +314,7 @@ fn h0(log: &host::Log, r: &Report, counts: Option<&count::Counts>, launch: std::
     let ns = |ticks: u64| ticks as f64 * 1.0e9 / log.qpf.max(1) as f64;
     let ms = |n: u64| n as f64 / 1.0e6;
     let first = log.first_ok.map_or("never".to_owned(), |t| format!("{:.1} ms", t.duration_since(launch).as_secs_f64() * 1.0e3));
-    println!("h0 launch: run start (before the device) to the first correct frame {first}");
+    println!("h0 launch: device creation (after the native reference) to the first correct frame {first}");
     if let Some(c) = counts {
         let calls = |v: &[u64; 5]| count::COUNTED.iter().zip(v).map(|(n, k)| format!("{n} {k}")).collect::<Vec<_>>().join(", ");
         println!("h0 steady-state calls (frame {} to the end): {}; whole run: {}", c.from, calls(&c.steady), calls(&c.total));
@@ -350,7 +350,6 @@ fn h0(log: &host::Log, r: &Report, counts: Option<&count::Counts>, launch: std::
 }
 
 fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8], work: &std::path::Path) -> Res<Outcome> {
-    let launch = std::time::Instant::now();
     let engine = Engine::new()?;
     let xmem = engine.0.clone();
     let com = args.plant == Some(Plant::ComSlot);
@@ -361,6 +360,8 @@ fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8
     };
     std::fs::create_dir_all(work)?;
     let (expected, native_gpu) = if com { (Vec::new(), None) } else { native::expected(c.uuid, work)? };
+    // Launch is timed from the guest device's creation: the native reference above is the harness's own device.
+    let launch = std::time::Instant::now();
     let win = if args.swapchain { Some(window::AppWindow::new(RT as i32, RT as i32)?) } else { None };
     let mut dev = match &win {
         // SAFETY: `win` is a live window of this thread and outlives the device (uninstalled before `win` drops).
