@@ -90,13 +90,15 @@ pub struct List {
     front: UnsafeCell<Front>,
     /// The latest execution of the current recording, packed `queue << 56 | value` (0: none).
     exec: AtomicU64,
+    /// The recording thread's (see [`Views`]).
+    views: UnsafeCell<Views>,
     /// The runtime.
     pub rt: Arc<Runtime>,
     /// The replayed recording: written by the owner inside its claim (deferred) or by the recording thread (direct).
     rec: UnsafeCell<Rec>,
 }
 
-// SAFETY: `front` and `rec` are reached only by the thread that moved `state` to `RECORDING` (`Reset`, then
+// SAFETY: `front`, `views` and `rec` are reached only by the thread that moved `state` to `RECORDING` (`Reset`, then
 // recording calls until `Close`, one thread at a time per PC rules) or to `HELD` (`Close`, `Reset`, the owner's claim).
 unsafe impl Sync for List {}
 // SAFETY: the raw pointers in `front` and `rec` name COM objects the guest keeps alive across threads (PC
@@ -151,8 +153,34 @@ impl List {
     }
 }
 
-/// The list vtable, built with the first list.
-static V: OnceLock<Box<[usize]>> = OnceLock::new();
+/// What every recording call reads of the process, on one cache line: the list vtable (built with the first list)
+/// and a count of the changes to render target and depth views.
+#[repr(C, align(64))]
+struct Hot {
+    table: OnceLock<Box<[usize]>>,
+    views: AtomicU64,
+}
+
+static HOT: Hot = Hot { table: OnceLock::new(), views: AtomicU64::new(0) };
+
+/// A render target or depth view was written, or a descriptor heap created: what `OMSetRenderTargets` resolved
+/// before this is resolved again ([`Views`]).
+pub(crate) fn target_views_changed() {
+    HOT.views.fetch_add(1, Ordering::Release);
+}
+
+/// The one render target and the depth view a list set last, and the resources they resolved to. `OMSetRenderTargets`
+/// reads its views at the call ([A] PC); with the same handles and no such view written since ([`Hot::views`]) the
+/// call would read the same resources again, so it takes them from here: the list's own second line instead of two
+/// descriptor records that a thread recording a short list finds cold (spec 21 R6).
+struct Views {
+    /// [`Hot::views`] when the handles were resolved (`u64::MAX`: nothing held).
+    stamp: u64,
+    rtv: u64,
+    /// The depth view's handle (0: none).
+    dsv: u64,
+    res: [u64; 2],
+}
 
 impl Interface for List {
     const NAME: &'static str = "ID3D12GraphicsCommandList";
@@ -162,7 +190,7 @@ impl Interface for List {
     fn vtable() -> &'static [usize] {
         #[inline]
         fn table() -> &'static [usize] {
-            match V.get() {
+            match HOT.table.get() {
                 Some(v) => v,
                 None => build(),
             }
@@ -197,7 +225,7 @@ impl Interface for List {
                 (47, clear_depth as *const () as usize),
                 (48, clear_color as *const () as usize),
             ];
-            crate::com::build::<List, 3>(&V, 60, &set)
+            crate::com::build::<List, 3>(&HOT.table, 60, &set)
         }
         table()
     }
@@ -236,7 +264,7 @@ fn dropped(l: &List, state: u8) {
 #[inline]
 unsafe fn front<'a>(this: *mut c_void) -> Option<(&'a List, &'a mut Front)> {
     // The table as it is now, never built here: before the first list exists `this` cannot be one.
-    let table = V.get().map_or(std::ptr::null(), |v| v.as_ptr());
+    let table = HOT.table.get().map_or(std::ptr::null(), |v| v.as_ptr());
     // SAFETY: caller contract.
     let l = &unsafe { Com::<List>::from_table(this, table) }?.body;
     let state = l.state.load(Ordering::Acquire);
@@ -352,7 +380,7 @@ fn begin(l: &List, f: &mut Front, alloc: *mut c_void, pso: *mut c_void) -> Hresu
 /// `CreateCommandList` body: a list in the recording state.
 pub fn create_list(rt: &Arc<Runtime>, kind: GuestQueue, alloc: *mut c_void, pso: *mut c_void) -> Result<*mut c_void, Hresult> {
     let front = Front { alloc: std::ptr::null(), generation: 0, error: S_OK, direct: false, calls: Calls::new() };
-    let list = List { state: AtomicU8::new(HELD), kind, front: UnsafeCell::new(front), exec: AtomicU64::new(0), rt: rt.clone(), rec: UnsafeCell::new(Rec::new()) };
+    let list = List { state: AtomicU8::new(HELD), kind, front: UnsafeCell::new(front), exec: AtomicU64::new(0), views: UnsafeCell::new(Views { stamp: u64::MAX, rtv: 0, dsv: 0, res: [0; 2] }), rt: rt.clone(), rec: UnsafeCell::new(Rec::new()) };
     let obj = Com::create(list);
     // SAFETY: just created, not shared yet.
     let Some(l) = (unsafe { Com::<List>::from(obj) }) else { return Err(E_INVALIDARG) };
@@ -567,10 +595,38 @@ unsafe fn view(h: u64, depth: bool) -> Option<u64> {
 unsafe extern "system" fn set_targets(this: *mut c_void, n: u32, rtvs: *const u64, single: i32, dsv: *const u64) {
     // SAFETY: COM contract.
     let Some((l, f)) = (unsafe { front(this) }) else { return };
+    // Before any view is read: a view written from here on makes what is resolved below stale.
+    let stamp = HOT.views.load(Ordering::Acquire);
+    // SAFETY: the recording claim gives this thread exclusive access.
+    let held = unsafe { &mut *l.views.get() };
+    if n == 1 && !rtvs.is_null() {
+        // SAFETY: null or a readable handle.
+        let depth_view = unsafe { dsv.as_ref() }.copied();
+        // SAFETY: one readable handle.
+        if held.stamp == stamp && held.rtv == unsafe { *rtvs } && depth_view != Some(0) && held.dsv == depth_view.unwrap_or(0) {
+            // The same views as last time and none written since: the same resources (see `Views`).
+            let depth = usize::from(held.dsv != 0);
+            f.calls.put_head(head3(C_TARGETS, 1 | (depth as u32) << 8, 1 + depth), held.res[0], held.res[1], 0);
+            if f.calls.len() >= FLUSH_WORDS {
+                flush(l, f);
+            }
+            return;
+        }
+    }
+    // SAFETY: COM contract.
+    unsafe { resolve_targets(l, f, (held, stamp), n, rtvs, single, dsv) };
+}
+
+/// `OMSetRenderTargets` when the views must be read: the resources behind them, read now (the guest may rewrite a
+/// view right after the call, [A] PC), and kept for the next call when there is one render target.
+///
+/// # Safety
+/// COM contract of `OMSetRenderTargets`: `n` readable handles (one base handle when `single`), `dsv` null or readable.
+#[inline(never)]
+unsafe fn resolve_targets(l: &List, f: &mut Front, (held, stamp): (&mut Views, u64), n: u32, rtvs: *const u64, single: i32, dsv: *const u64) {
     if n > 8 || (n > 0 && rtvs.is_null()) {
         return f.fail(E_INVALIDARG);
     }
-    // The resources behind the views, read now: the guest may rewrite a view right after this call ([A] PC).
     let mut p = [0; 9];
     for (i, slot) in p.iter_mut().enumerate().take(n as usize) {
         // SAFETY: readable handles (COM contract): one base handle when `single`, else `n`.
@@ -581,8 +637,10 @@ unsafe extern "system" fn set_targets(this: *mut c_void, n: u32, rtvs: *const u6
             None => return f.fail(E_INVALIDARG),
         }
     }
-    // SAFETY: null or a readable handle of a live heap.
-    let depth = match unsafe { dsv.as_ref() }.map(|&h| unsafe { view(h, true) }) {
+    // SAFETY: null or a readable handle.
+    let depth_view = unsafe { dsv.as_ref() }.copied();
+    // SAFETY: a handle of a live heap.
+    let depth = match depth_view.map(|h| unsafe { view(h, true) }) {
         None => 0,
         Some(Some(r)) => {
             p[n as usize] = r;
@@ -590,6 +648,10 @@ unsafe extern "system" fn set_targets(this: *mut c_void, n: u32, rtvs: *const u6
         }
         Some(None) => return f.fail(E_INVALIDARG),
     };
+    if n == 1 {
+        // SAFETY: one readable handle.
+        *held = Views { stamp, rtv: unsafe { *rtvs }, dsv: depth_view.unwrap_or(0), res: [p[0], p[1]] };
+    }
     log(l, f, C_TARGETS, n | depth << 8, &p[..(n + depth) as usize]);
 }
 

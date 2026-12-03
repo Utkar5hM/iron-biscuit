@@ -153,11 +153,18 @@ impl Record {
 
     /// Publishes `d` (and its push-backend sampler) under the claim `s`.
     fn publish(&self, s: u64, d: Desc, sampler: u64) {
-        for (a, v) in self.w.iter().zip(encode(d)) {
+        let words = encode(d);
+        // A render target or depth view appears, changes or goes: lists stop trusting what they resolved before.
+        let target = |w: u64| matches!(w & 0xFF, 4 | 5);
+        let changed = target(self.w[0].load(Ordering::Relaxed)) || target(words[0]);
+        for (a, v) in self.w.iter().zip(words) {
             a.store(v, Ordering::Relaxed);
         }
         self.sampler.store(sampler, Ordering::Relaxed);
         self.seq.store(s + 2, Ordering::Release);
+        if changed {
+            crate::list::target_views_changed();
+        }
     }
 
     /// A consistent snapshot, with `also` evaluated inside the same read window; `None` while a writer of this index
@@ -627,6 +634,8 @@ pub fn create(rt: &Arc<Runtime>, desc: [u32; 4]) -> Result<*mut c_void, Hresult>
     for r in heap.body.records.iter() {
         r.heap.store(std::ptr::from_ref(&heap.body) as u64, Ordering::Relaxed);
     }
+    // Its handles may reuse the addresses of a released heap's: nothing resolved from those stays trusted.
+    crate::list::target_views_changed();
     if let Some(t) = slots {
         lock(&rt.owner).tables.push(t);
     }
