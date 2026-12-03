@@ -273,6 +273,10 @@ pub fn create_descriptor_heap(d: Obj, ty: u32, count: u32, flags: u32, out: *mut
     com!(d, 14, (*const [u32; 4], *const Guid, *mut Obj) -> i32, &desc, &IID_DESCRIPTOR_HEAP, out)
 }
 
+pub fn create_sampler(d: Obj, desc: &[u32; 13], dest: u64) {
+    com!(d, 22, (*const [u32; 13], u64) -> (), desc, dest)
+}
+
 pub fn increment(d: Obj, ty: u32) -> u32 {
     com!(d, 15, (u32) -> u32, ty)
 }

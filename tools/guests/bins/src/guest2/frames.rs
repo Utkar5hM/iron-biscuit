@@ -596,10 +596,24 @@ fn teardown(s: &State) -> Result<(), Failed> {
     Ok(())
 }
 
+fn probe_sampler(device: Obj) -> Result<(), Failed> {
+    let mut heap = null_mut();
+    hr!(d3d::create_descriptor_heap(device, 1, 1, 1, &mut heap));
+    let dest = d3d::heap_start(heap, false);
+    let nearest_clamp = [0, 3, 3, 3, 0, 1, 8, 0, 0, 0, 0, 0, 0];
+    d3d::create_sampler(device, &nearest_clamp, dest);
+    probe(true);
+    d3d::create_sampler(device, &nearest_clamp, dest);
+    probe(false);
+    d3d::release(heap);
+    Ok(())
+}
+
 pub fn run(h: &Host2) -> Result<(), Failed> {
     // SAFETY: no recording thread exists yet: this thread has exclusive access to `STATE`.
     let s = unsafe { &mut *STATE.get() };
     create_objects(s)?;
+    probe_sampler(s.device)?;
     let compiled_from = qpc();
     create_pipelines(s)?;
     if h.flags & FLAG_PRESENT != 0 {
