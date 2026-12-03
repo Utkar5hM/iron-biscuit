@@ -7,6 +7,10 @@
 //! one recorded list of the lane, submit the release halves of every ownership transfer on a queue of the source
 //! family, then the storage command buffers after the acquire halves (and the first-use layout of images nothing has
 //! used). Every wait is a timeline wait.
+//!
+//! Errors (spec 21 T1): a failed Vulkan call keeps its exact result. Only `VK_ERROR_DEVICE_LOST` is device loss, and
+//! [`Lanes`] latches it before the observing call returns; every other failure, and a runtime broken by an earlier
+//! one, is a refusal that submitted nothing and leaves earlier lane points to complete.
 
 use super::*;
 use biscuit_frame::track::Use as PageUse;
@@ -82,19 +86,19 @@ impl Owner {
     }
 
     /// Submits the lane batch `cbs` writing `writes` (spec 21 L4). Nothing reaches the GPU on a refusal before the
-    /// release halves.
+    /// release halves. A failed submit returns its exact Vulkan error.
     fn stream_submit(&mut self, rt: &Runtime, lane: Lane, cbs: &[vk::CommandBuffer], writes: &[SinkWrite]) -> Result<Point, SinkError> {
         let _submit = Section::enter(Section::SUBMIT, &rt.stats);
         self.poll(rt);
         if self.broken {
-            return Err(SinkError::DeviceLost);
+            return Err(SinkError::Refused("the runtime is broken"));
         }
         let qi = self.lane_index(lane).ok_or(SinkError::Refused("no lane queue"))?;
         let (qid, family) = (self.queues[qi].id, self.queues[qi].family);
         // A destination heap may have no memory behind it yet: its bind applies at this boundary.
         let blocked = {
             let mut b = rt.xmem.boundary(MAX_RUN);
-            self.apply_binds(rt, &mut b).ok_or(SinkError::DeviceLost)?
+            self.apply_binds(rt, &mut b).ok_or(SinkError::Refused("a window bind failed"))?
         };
         self.up.clear();
         let mut imgs: Vec<&Texture> = Vec::new();
@@ -175,12 +179,12 @@ impl Owner {
         };
         let released = match submit_releases(&mut self.queues, &rel) {
             Ok(r) => r,
-            Err(sent) => {
+            Err((sent, e)) => {
                 self.queues[qi].spare.push(pre);
                 if sent > 0 {
                     self.fail(rt);
                 }
-                return Err(SinkError::DeviceLost);
+                return Err(e.into());
             }
         };
         let q = &mut self.queues[qi];
@@ -188,13 +192,14 @@ impl Owner {
         let all = waits.merge(released).merge(q.waits);
         // SAFETY: storage ended its buffers outside rendering and allocated them for the lane's family; timelines are
         // registered.
-        if unsafe { q.sub.submit_segments(&[pre], cbs, barriers, &all, &[], point) }.is_err() {
+        if let Err(e) = unsafe { q.sub.submit_segments(&[pre], cbs, barriers, &all, &[], point) } {
             q.spare.push(pre);
             drop(batch);
             if !xf.is_empty() {
                 self.roll_forward(rt, qi, &xf, &xf_pages, &xf_imgs, released);
             }
-            return Err(SinkError::Refused("lane submit"));
+            // The exact error: a lost device must reach storage as loss, before it publishes anything (spec 21 T1).
+            return Err(e.into());
         }
         q.tl.next_value();
         q.last = point;
@@ -217,14 +222,15 @@ impl Owner {
         Ok(point)
     }
 
-    /// An empty lane C batch waiting for `after`: the one point a guest fence value can name.
+    /// An empty lane C batch waiting for `after`: the one point a guest fence value can name. A failed submit returns
+    /// its exact Vulkan error (an out-of-memory result is not device loss).
     fn stream_point(&mut self, rt: &Runtime, after: &RetireAt) -> Result<Point, SinkError> {
         let _submit = Section::enter(Section::SUBMIT, &rt.stats);
         self.poll(rt);
-        let qi = self.lane_index(Lane::Compute).filter(|_| !self.broken).ok_or(SinkError::DeviceLost)?;
+        let qi = self.lane_index(Lane::Compute).filter(|_| !self.broken).ok_or(SinkError::Refused("no lane queue, or the runtime is broken"))?;
         let q = &mut self.queues[qi];
         let all = after.merge(q.waits);
-        let p = q.submit(&[], &all).ok_or(SinkError::DeviceLost)?;
+        let p = q.submit(&[], &all)?;
         q.waits = RetireAt::NOW;
         Ok(p)
     }
@@ -255,12 +261,17 @@ impl Lanes {
         Self { rt, lost: AtomicBool::new(false) }
     }
 
-    /// A lane call that found the device lost (or the runtime broken) latches the loss, so [`StreamSink::lost`] and
-    /// every later fence see it, even when no timeline query has failed yet.
-    fn latch<T>(&self, r: &Result<T, SinkError>) {
-        if matches!(r, Err(SinkError::DeviceLost)) {
-            self.lost.store(true, Ordering::Release);
+    /// Settles the result of a lane call (spec 21 T1). `VK_ERROR_DEVICE_LOST` latches the loss before the call
+    /// returns, so [`StreamSink::lost`] and every later fence see it. Any other failure asks the timelines once: a
+    /// loss another path of the frontend met first (which left the runtime broken) is reported as loss, and a failure
+    /// on a live device stays what it is and latches nothing.
+    fn settle<T>(&self, r: Result<T, SinkError>) -> Result<T, SinkError> {
+        match r {
+            Ok(v) => return Ok(v),
+            Err(SinkError::DeviceLost) => self.lost.store(true, Ordering::Release),
+            Err(_) => drop(self.completed()),
         }
+        if self.lost() { Err(SinkError::DeviceLost) } else { r }
     }
 }
 
@@ -292,9 +303,12 @@ impl StreamSink for Lanes {
     }
 
     fn submit(&self, lane: Lane, cbs: &[vk::CommandBuffer], writes: &[SinkWrite]) -> Result<Point, SinkError> {
+        // Nothing is submitted on a lost device: none of its points would complete.
+        if self.lost() {
+            return Err(SinkError::DeviceLost);
+        }
         let r = lock(&self.rt.owner).stream_submit(&self.rt, lane, cbs, writes);
-        self.latch(&r);
-        r
+        self.settle(r)
     }
 
     fn fence(&self, fence: u64, value: u64, after: RetireAt) -> Result<(), SinkError> {
@@ -315,10 +329,10 @@ impl StreamSink for Lanes {
             return Ok(());
         }
         // A point even when `after` already retired: a queue `Wait` on this value must carry the lanes' writes. A lost
-        // device completes the fence (as every lost fence does), so no guest wait on this value hangs.
+        // device completes the fence (as every lost fence does), so no guest wait on this value hangs. Any other
+        // failure leaves the fence as it was and is the caller's typed error.
         let p = lock(&self.rt.owner).stream_point(&self.rt, &after);
-        self.latch(&p);
-        let p = p.inspect_err(|e| {
+        let p = self.settle(p).inspect_err(|e| {
             if *e == SinkError::DeviceLost {
                 f.core.lose();
             }

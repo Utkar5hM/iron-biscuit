@@ -133,14 +133,14 @@ impl GuestQ {
         Some(cb)
     }
 
-    /// Submits `cbs` signalling this queue's next point; claims it on success.
-    fn submit(&mut self, cbs: &[vk::CommandBuffer], waits: &RetireAt) -> Option<Point> {
+    /// Submits `cbs` signalling this queue's next point; claims it on success. A failure keeps its exact error.
+    fn submit(&mut self, cbs: &[vk::CommandBuffer], waits: &RetireAt) -> Result<Point, biscuit_gpu::Error> {
         let point = Point { queue: self.id, value: self.tl.peek_next() };
         // SAFETY: executable buffers of this queue's family; registered timelines are live; the point is fresh.
-        unsafe { self.sub.submit(cbs, waits, point) }.ok()?;
+        unsafe { self.sub.submit(cbs, waits, point) }?;
         self.tl.next_value();
         self.last = point;
-        Some(point)
+        Ok(point)
     }
 
     fn retire(&mut self, cb: vk::CommandBuffer, point: Point) {
@@ -776,7 +776,7 @@ impl Owner {
         // Step 4: release halves. A failure after the first leaves ownership split between families: fatal.
         let released = match submit_releases(&mut self.queues, &rel) {
             Ok(r) => r,
-            Err(sent) => {
+            Err((sent, _)) => {
                 self.queues[qi].spare.push(pre);
                 self.queues[qi].spare.append(&mut self.owned);
                 if sent > 0 {
@@ -858,7 +858,7 @@ impl Owner {
                 }
             }
             // SAFETY: begun by `cb`.
-            let p = if unsafe { d.end_command_buffer(cb) }.is_ok() { q.submit(&[cb], &released) } else { None };
+            let p = if unsafe { d.end_command_buffer(cb) }.is_ok() { q.submit(&[cb], &released).ok() } else { None };
             match p {
                 Some(p) => q.retire(cb, p),
                 None => q.spare.push(cb),
@@ -918,7 +918,7 @@ impl Owner {
             return Ok(q.last);
         }
         let w = q.waits;
-        let p = q.submit(&[], &w).ok_or(E_FAIL)?;
+        let p = q.submit(&[], &w).map_err(|_| E_FAIL)?;
         q.waits = RetireAt::NOW;
         Ok(p)
     }
@@ -974,7 +974,7 @@ impl Owner {
         };
         let released = match submit_releases(&mut self.queues, &rel) {
             Ok(r) => r,
-            Err(sent) => {
+            Err((sent, _)) => {
                 self.queues[qi].spare.push(cb);
                 if sent > 0 {
                     self.fail(rt);
@@ -1165,17 +1165,16 @@ fn give_back(queues: &mut [GuestQ], rel: &[(usize, vk::CommandBuffer, RetireAt)]
 }
 
 /// Submits recorded release halves in order; returns their points, or how many were submitted before one failed
-/// (the failed one and the rest are given back).
-fn submit_releases(queues: &mut [GuestQ], rel: &[(usize, vk::CommandBuffer, RetireAt)]) -> Result<RetireAt, usize> {
+/// and its exact error (the failed one and the rest are given back).
+fn submit_releases(queues: &mut [GuestQ], rel: &[(usize, vk::CommandBuffer, RetireAt)]) -> Result<RetireAt, (usize, biscuit_gpu::Error)> {
     let mut waits = RetireAt::NOW;
     for (n, &(i, cb, after)) in rel.iter().enumerate() {
-        let rq = &mut queues[i];
-        let all = after.merge(rq.waits);
-        let Some(p) = rq.submit(&[cb], &all) else {
+        let all = after.merge(queues[i].waits);
+        let p = queues[i].submit(&[cb], &all).map_err(|e| {
             give_back(queues, &rel[n..]);
-            return Err(n);
-        };
-        rq.retire(cb, p);
+            (n, e)
+        })?;
+        queues[i].retire(cb, p);
         waits = waits.after(p);
     }
     Ok(waits)

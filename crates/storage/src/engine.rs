@@ -9,9 +9,15 @@
 //! request waits on the GPU or on a full ring the thread wakes at least every millisecond; it never waits on a Vulkan
 //! object. Every path ends in exactly one [`QueueCore::finish`].
 //!
-//! Device loss is latched at the start of a turn and by any lane call that reports it: from then on every live
-//! request fails `DeviceLost` whatever its state (a read or decode in flight when its completion returns, since its
-//! buffer is in use until then), and so does every request posted later.
+//! Terminal states (spec 21 T1). Device loss is exactly `VK_ERROR_DEVICE_LOST`, latched by the sink before the
+//! observing call returns and published once in [`Shared`] by whoever sees it first: the dispatcher at the start of a
+//! turn, after a lane submit and after a poll, a queue when a fence signal reports it. Publishing ends the requests
+//! every tracked queue still holds unsubmitted, and the dispatcher fails every request it holds whatever its state (a
+//! read or decode in flight when its completion returns, since its buffer is in use until then) and every request
+//! posted later; a lane submit that reports loss is published before any of its requests ends, so no marker behind
+//! them is released as if the device were alive. Any other failure (a refusal, another `VkResult`) ends only the
+//! requests of the batch that met it: batches submitted earlier still complete, and the dispatcher exits, and
+//! destroys its pools and buffers, only once they have (or the device is lost).
 
 use crate::abi::{Codec, Dst, RawRequest, Req, Src};
 use crate::file::Mount;
@@ -26,8 +32,8 @@ use biscuit_mem::timeline::RetireAt;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 /// Largest decoded output of one request (and of the inflated frame of a zlib-then-entropy request).
 const MAX_DECODE: u32 = 256 << 20;
@@ -168,9 +174,14 @@ pub struct Shared {
     waker: Waker,
     stats: Mutex<Stats>,
     stopped: AtomicBool,
+    /// Device loss was observed (spec 21 T1); never cleared.
+    lost: AtomicBool,
     staging: AtomicU64,
     /// Every queue created on this runtime (flushed by [`Shared::flush_queues`]).
     queues: Mutex<Vec<Weak<QueueCore>>>,
+    /// Queues created and not yet gone: a queue in its final release is no longer in `queues` but still publishes.
+    alive: Mutex<usize>,
+    gone: Condvar,
     #[cfg(feature = "fault-injection")]
     delay: Mutex<Option<(u64, u64, u32)>>,
 }
@@ -272,19 +283,64 @@ impl Shared {
         });
     }
 
+    /// Device loss was observed. From then on every request ends `DeviceLost` where it stands.
+    pub fn lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
+    }
+
+    /// A thread other than the dispatcher observed device loss (a fence signal reported it): latches it and wakes the
+    /// dispatcher, which publishes it ([`Shared::lose`]) and fails what it holds.
+    pub fn note_loss(&self) {
+        if !self.lost.swap(true, Ordering::AcqRel) {
+            self.post(|_| ());
+        }
+    }
+
+    /// Publishes device loss (spec 21 T1): latches it, then ends what every tracked queue still holds unsubmitted
+    /// (`DeviceLost`), so the markers behind those requests fire too.
+    pub fn lose(&self) {
+        self.lost.store(true, Ordering::Release);
+        self.flush_queues();
+    }
+
     /// Tracks a new queue for [`Shared::flush_queues`].
     pub fn track(&self, q: &Arc<QueueCore>) {
+        *self.alive.lock().unwrap_or_else(PoisonError::into_inner) += 1;
         let mut v = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
         v.retain(|w| w.strong_count() > 0);
         v.push(Arc::downgrade(q));
     }
 
-    /// After [`Shared::stop`]: submits what every queue still holds, so its requests end cancelled and its status
-    /// entries and signals fire in enqueue order.
+    /// A tracked queue finished its final release (its last markers are published).
+    pub fn untrack(&self) {
+        *self.alive.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        self.gone.notify_all();
+    }
+
+    /// After [`Shared::stop`] or loss: submits what every queue still holds, so its requests end (cancelled, or
+    /// `DeviceLost`) and its status entries and signals fire in enqueue order, and returns only once every marker
+    /// released so far is published, whichever thread publishes it: each outbox is drained ([`QueueCore::drain`]) and
+    /// a queue in its final release, which can no longer be reached here, is waited for. No lock is held while waiting.
     pub fn flush_queues(&self) {
-        let queues: Vec<Arc<QueueCore>> = self.queues.lock().unwrap_or_else(PoisonError::into_inner).iter().filter_map(Weak::upgrade).collect();
-        for q in queues {
-            q.submit();
+        loop {
+            let queues: Vec<Arc<QueueCore>> = self.queues.lock().unwrap_or_else(PoisonError::into_inner).iter().filter_map(Weak::upgrade).collect();
+            for q in &queues {
+                q.submit();
+                q.drain();
+            }
+            // The references held here keep `queues` alive, so any other queue still counted is releasing (or new).
+            let alive = self.alive.lock().unwrap_or_else(PoisonError::into_inner);
+            let settled = *alive <= queues.len();
+            if settled {
+                drop(alive);
+            } else {
+                drop(self.gone.wait_timeout(alive, Duration::from_millis(1)));
+            }
+            // Dropped with no lock held: this may be a queue's final release, which publishes and untracks.
+            drop(queues);
+            if settled {
+                return;
+            }
         }
     }
 
@@ -329,8 +385,11 @@ impl Shared {
             waker: Waker::Event(0),
             stats: Mutex::new(Stats::default()),
             stopped: AtomicBool::new(false),
+            lost: AtomicBool::new(false),
             staging: AtomicU64::new(0),
             queues: Mutex::new(Vec::new()),
+            alive: Mutex::new(0),
+            gone: Condvar::new(),
             #[cfg(feature = "fault-injection")]
             delay: Mutex::new(None),
         })
@@ -493,8 +552,11 @@ pub fn start(sink: Arc<dyn StreamSink>, mount: Arc<dyn Mount>) -> Result<(Arc<Sh
         waker: io.waker(),
         stats: Mutex::new(stats),
         stopped: AtomicBool::new(false),
+        lost: AtomicBool::new(false),
         staging: AtomicU64::new(0),
         queues: Mutex::new(Vec::new()),
+        alive: Mutex::new(0),
+        gone: Condvar::new(),
         #[cfg(feature = "fault-injection")]
         delay: Mutex::new(None),
     });
@@ -508,7 +570,7 @@ impl Engine {
     fn run(mut self) {
         loop {
             // Loss first: nothing posted this turn may start on a lost device.
-            if !self.lost && self.sh.sink.lost() {
+            if !self.lost && (self.sh.lost() || self.sh.sink.lost()) {
                 self.lose();
             }
             let ib = std::mem::take(&mut *self.sh.inbox());
@@ -560,7 +622,8 @@ impl Engine {
             let _ = reply.send(Err(InstallError::Installed));
         }
         self.pool.join();
-        // SAFETY: every lane batch retired (or the device is lost): the loop exits only then.
+        // SAFETY: every lane batch retired, or the device is lost (`VK_ERROR_DEVICE_LOST` only: after any other
+        // failure the loop keeps polling until the batches submitted earlier retired). The loop exits only then.
         unsafe { self.gpu.destroy() };
     }
 
@@ -583,10 +646,12 @@ impl Engine {
         self.jobs.insert(id, j);
     }
 
-    /// Latches device loss (spec 21 S8): every live request fails `DeviceLost`, whatever its state. A read or decode
-    /// in flight still owns its buffer, so it ends when its completion or worker returns.
+    /// Device loss (spec 21 S8, T1): published first, which ends what the queues hold unsubmitted; then every live
+    /// request here fails `DeviceLost`, whatever its state. A read or decode in flight still owns its buffer, so it
+    /// ends when its completion or worker returns.
     fn lose(&mut self) {
         self.lost = true;
+        self.sh.lose();
         let ids: Vec<u64> = self.jobs.keys().copied().collect();
         for id in ids {
             let Some(j) = self.jobs.get_mut(&id) else { continue };
@@ -847,6 +912,15 @@ impl Engine {
             return;
         }
         let points = self.gpu.flush();
+        {
+            let mut s = self.sh.stats();
+            (s.r.bytes_staged, s.r.ring_wraps, s.r.ring_full, s.r.submits) = (self.gpu.bytes_staged, self.gpu.ring_wraps, self.gpu.ring_full(), self.gpu.submits);
+        }
+        // A submit that met device loss: published before any request of the batches ends, so the status entries and
+        // fence signals behind them report the loss, never a refusal followed by a normal fence value.
+        if self.sh.sink.lost() || points.iter().any(|p| matches!(p, Some(Err(biscuit_gpu::SinkError::DeviceLost)))) {
+            return self.lose();
+        }
         let ids: Vec<u64> = self.jobs.iter().filter(|(_, j)| matches!(j.st, St::Recorded(..))).map(|(&id, _)| id).collect();
         for id in ids {
             let Some(j) = self.jobs.get_mut(&id) else { continue };
@@ -860,8 +934,6 @@ impl Engine {
                 None => self.end(id, Err(StorageError::Sink("lane batch missing"))),
             }
         }
-        let mut s = self.sh.stats();
-        (s.r.bytes_staged, s.r.ring_wraps, s.r.ring_full, s.r.submits) = (self.gpu.bytes_staged, self.gpu.ring_wraps, self.gpu.ring_full(), self.gpu.submits);
     }
 
     /// Polls lane points: completes or fails GPU requests and recycles their spans.

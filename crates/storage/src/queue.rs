@@ -14,6 +14,11 @@
 //! entry counts as live until its effect (status written, fence signalled) is published, so `Close` never returns
 //! ahead of one. The final release of a queue cancels what it still holds unsubmitted (`E_ABORT`) and publishes the
 //! markers behind those requests in enqueue order.
+//!
+//! Terminal states (spec 21 T1): a request ends once, and a marker is published once: a status entry is written; a
+//! signal is delivered, completes its fence as lost, or fails with a typed error record that leaves the fence alone.
+//! Once device loss is published ([`Shared::lost`]) nothing stays pending: what a queue holds, and what it is handed
+//! later, ends `DeviceLost` at once. [`QueueCore::drain`] is how uninstall waits for a publisher on another thread.
 
 use crate::StorageError;
 use crate::abi::*;
@@ -134,6 +139,8 @@ impl Drop for QueueCore {
         self.run(fired);
         // SAFETY: owned event handle.
         unsafe { CloseHandle(self.event.0) };
+        // Last: uninstall waits for this before it returns (the markers above are published).
+        self.shared.untrack();
     }
 }
 
@@ -168,6 +175,11 @@ impl QueueCore {
         let mut st = self.lock();
         while !st.closed && st.live >= usize::from(self.desc.1) {
             self.submit_locked(Some(self), &mut st);
+            // The submit may have ended requests of this queue at once (refused, cancelled by tag, runtime stopped or
+            // lost) and freed a slot: nothing would wake a wait for it.
+            if st.live < usize::from(self.desc.1) {
+                break;
+            }
             if st.outbox.is_empty() || st.publishing {
                 st = self.space.wait(st).unwrap_or_else(PoisonError::into_inner);
             } else {
@@ -186,18 +198,23 @@ impl QueueCore {
         }
         st.live += 1;
         st.pending.push(item);
-        // After uninstall nothing would submit it: it ends at once (a request cancelled, a marker in order).
-        if st.pending.len() >= self.half() || self.shared.stopped() {
+        // After uninstall or device loss nothing would submit it: it ends at once (a request cancelled or `DeviceLost`,
+        // a marker in order).
+        if st.pending.len() >= self.half() || self.shared.stopped() || self.shared.lost() {
             self.submit_locked(Some(self), &mut st);
         }
         drop(st);
         self.publish();
     }
 
-    /// Submits everything pending. Requests become jobs of `me` (with no queue handle, or after uninstall, they end
-    /// cancelled); the jobs are posted before the lock is released, so the dispatcher receives this queue's requests
-    /// and cancels in the order assigned here.
+    /// Submits everything pending. Requests become jobs of `me` (after device loss they end `DeviceLost`; with no queue
+    /// handle, or after uninstall, they end cancelled); the jobs are posted before the lock is released, so the
+    /// dispatcher receives this queue's requests and cancels in the order assigned here.
     fn submit_locked(&self, me: Option<&Arc<Self>>, st: &mut QState) {
+        // Read once: loss is published before the queues are swept, so a request that slips past this check as a job
+        // is failed by the dispatcher instead.
+        let end = if self.shared.lost() { StorageError::DeviceLost } else { StorageError::Cancelled };
+        let me = me.filter(|_| end == StorageError::Cancelled && !self.shared.stopped());
         let mut jobs = Vec::new();
         for item in std::mem::take(&mut st.pending) {
             let marker = match item {
@@ -205,9 +222,9 @@ impl QueueCore {
                     let (req, raw) = *p;
                     let seq = st.order.push_request();
                     match req {
-                        Ok(req) => match me.filter(|_| !self.shared.stopped()) {
+                        Ok(req) => match me {
                             Some(me) => jobs.push(crate::engine::Job::new(me.clone(), seq, req, raw)),
-                            None => self.finish_locked(st, seq, Err(StorageError::Cancelled), &raw.0, Some(&req_path(&req))),
+                            None => self.finish_locked(st, seq, Err(end), &raw.0, Some(&req_path(&req))),
                         },
                         Err(e) => self.finish_locked(st, seq, Err(e), &raw.0, None),
                     }
@@ -218,9 +235,9 @@ impl QueueCore {
             };
             st.order.push_marker(marker, &mut st.outbox);
         }
-        // The dispatcher exited between the check above and the post: these end cancelled here.
+        // The dispatcher exited between the check above and the post: these end here.
         for j in self.shared.post_jobs(jobs) {
-            self.finish_locked(st, j.seq(), Err(StorageError::Cancelled), j.raw(), j.path());
+            self.finish_locked(st, j.seq(), Err(end), j.raw(), j.path());
         }
     }
 
@@ -285,7 +302,24 @@ impl QueueCore {
         self.space.notify_all();
     }
 
+    /// Waits until the outbox is empty and no publisher is running: every marker released so far has taken effect,
+    /// whichever thread published it. The wait releases the queue lock; the publisher wakes it when it is done.
+    pub fn drain(&self) {
+        let mut st = self.lock();
+        while st.publishing || !st.outbox.is_empty() {
+            if st.publishing {
+                st = self.space.wait(st).unwrap_or_else(PoisonError::into_inner);
+            } else {
+                drop(st);
+                self.publish();
+                st = self.lock();
+            }
+        }
+    }
+
     /// Runs released markers: status entries are written, fences signalled through the sink. Never under the lock.
+    /// A signal the sink refuses is terminal too: it is counted and recorded (`RetrieveErrorRecord`, the error
+    /// event), and a refusal that reports device loss is published for the whole runtime.
     fn run(&self, fired: Vec<Fired>) {
         for f in fired {
             match f {
@@ -293,6 +327,9 @@ impl QueueCore {
                 Fired::Signal(fence, value, after) => {
                     // `fence` holds its reference through the sink call and releases it here.
                     if let Err(e) = self.shared.sink.fence(fence.raw(), value, after) {
+                        if e == biscuit_gpu::SinkError::DeviceLost {
+                            self.shared.note_loss();
+                        }
                         let e = StorageError::from(e);
                         self.shared.count(Some(e));
                         self.fail(e.hresult(), COMMAND_SIGNAL, Some(ErrorParams { signal: [fence.raw(), value] }));
@@ -576,15 +613,19 @@ unsafe extern "system" fn set_staging_size(this: *mut c_void, bytes: u32) -> Hre
 mod tests {
     use super::*;
     use biscuit_gpu::{Device, Lane, Place, SinkError, SinkWrite, StreamSink};
+    use crate::engine::Shared;
     use biscuit_mem::timeline::{Completed, Point};
     use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::time::Duration;
     use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 
-    /// Records fence signals; while `gate` is set, each signal reports entry and waits for a go.
+    /// Records fence signals; while `gate` is set, each signal reports entry and waits for a go (or for the go side
+    /// to hang up). `fail` is what every signal then returns.
     #[derive(Default)]
     struct Sink {
         signals: Mutex<Vec<u64>>,
         gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+        fail: Mutex<Option<SinkError>>,
     }
 
     impl StreamSink for Sink {
@@ -603,7 +644,7 @@ mod tests {
                 let _ = go.recv();
             }
             self.signals.lock().unwrap_or_else(PoisonError::into_inner).push(value);
-            Ok(())
+            self.fail.lock().unwrap_or_else(PoisonError::into_inner).map_or(Ok(()), Err)
         }
         fn completed(&self) -> Completed {
             Completed::default()
@@ -678,5 +719,132 @@ mod tests {
         assert_eq!(s.get(0), Some(0), "S_OK, complete");
         assert_eq!(q.lock().live, 0);
         assert_eq!(*sink.signals.lock().unwrap_or_else(PoisonError::into_inner), [1]);
+    }
+
+    fn gated(sink: &Sink) -> (Receiver<()>, Sender<()>) {
+        let ((entered_tx, entered), (go, go_rx)) = (channel(), channel());
+        *sink.gate.lock().unwrap_or_else(PoisonError::into_inner) = Some((entered_tx, go_rx));
+        (entered, go)
+    }
+
+    /// Published device loss reaches the entries queues hold below their auto-submit threshold, on every queue: each
+    /// request ends `DeviceLost`, the markers behind it fire, and a later entry ends the same way at once.
+    #[test]
+    fn loss_ends_unsubmitted_requests_and_markers_on_every_queue() {
+        let sink = Arc::new(Sink::default());
+        let sh = Shared::detached(sink.clone(), Arc::new(NoFiles));
+        let (Some(a), Some(b)) = (QueueCore::new(&sh, (0, 16, 0)), QueueCore::new(&sh, (0, 16, 0))) else { return };
+        let s = Arc::new(StatusCore::new(3));
+        assert!((0..3).all(|i| s.arm(i)));
+        a.enqueue(request());
+        a.enqueue(Item::Status(s.clone(), 0));
+        a.enqueue(signal(1));
+        b.enqueue(request());
+        b.enqueue(Item::Status(s.clone(), 1));
+        assert_eq!((a.lock().live, b.lock().live), (3, 2), "below the threshold: nothing was submitted");
+        // The lost sink completes a fence as lost and says so.
+        *sink.fail.lock().unwrap_or_else(PoisonError::into_inner) = Some(SinkError::DeviceLost);
+        sh.lose();
+        let lost = Some(u64::from(StorageError::DeviceLost.hresult() as u32));
+        assert_eq!((s.get(0), s.get(1)), (lost, lost), "both queues: the status entries report the lost requests");
+        assert_eq!((a.lock().live, b.lock().live), (0, 0));
+        assert_eq!(*sink.signals.lock().unwrap_or_else(PoisonError::into_inner), [1], "the signal went to the sink, after its request");
+        b.enqueue(request());
+        b.enqueue(Item::Status(s.clone(), 2));
+        assert_eq!(s.get(2), lost, "after the loss nothing stays pending");
+        assert_eq!(sh.report().errors[StorageError::DeviceLost.kind()], 4, "three requests and the signal");
+    }
+
+    /// A fence submit that fails with `VK_ERROR_OUT_OF_HOST_MEMORY` is a typed failure of that signal: it is not
+    /// device loss, and a request another queue holds stays live.
+    #[test]
+    fn an_out_of_memory_fence_submit_is_not_device_loss() {
+        let oom = SinkError::vk(ash::vk::Result::ERROR_OUT_OF_HOST_MEMORY);
+        assert_eq!(SinkError::vk(ash::vk::Result::ERROR_DEVICE_LOST), SinkError::DeviceLost);
+        assert_eq!(StorageError::from(oom), StorageError::Vulkan(ash::vk::Result::ERROR_OUT_OF_HOST_MEMORY.as_raw()));
+        let sink = Arc::new(Sink::default());
+        let sh = Shared::detached(sink.clone(), Arc::new(NoFiles));
+        let (Some(q), Some(other)) = (QueueCore::new(&sh, (0, 16, 0)), QueueCore::new(&sh, (0, 16, 0))) else { return };
+        other.enqueue(request());
+        *sink.fail.lock().unwrap_or_else(PoisonError::into_inner) = Some(oom);
+        q.enqueue(signal(9));
+        q.submit();
+        assert!(!sh.lost(), "only VK_ERROR_DEVICE_LOST is loss");
+        assert!(matches!(&*other.lock(), st if st.live == 1 && st.pending.len() == 1), "the other queue's request is untouched");
+        let st = q.lock();
+        assert_eq!((st.live, st.failures), (0, 1), "the signal is terminal: failed, recorded");
+        assert!(st.first.is_some_and(|f| f.0.hresult == E_FAIL && f.0.command_type == COMMAND_SIGNAL));
+        assert_eq!(sh.report().errors[StorageError::Vulkan(0).kind()], 1);
+    }
+
+    /// The uninstall flush returns only once every released marker is published: not while another thread is inside
+    /// the fence signal, and not while a queue's final release is.
+    #[test]
+    fn flush_waits_for_markers_another_thread_is_publishing() {
+        let sink = Arc::new(Sink::default());
+        let sh = Shared::detached(sink.clone(), Arc::new(NoFiles));
+        let Some(q) = QueueCore::new(&sh, (0, 16, 0)) else { return };
+        let (entered, go) = gated(&sink);
+        let flush = |sh: &Arc<Shared>| {
+            let (tx, rx) = channel();
+            let sh = sh.clone();
+            (std::thread::spawn(move || {
+                sh.flush_queues();
+                let _ = tx.send(());
+            }), rx)
+        };
+        // 1: another thread owns the outbox.
+        q.enqueue(signal(1));
+        let publisher = std::thread::spawn({
+            let q = q.clone();
+            move || q.submit()
+        });
+        assert!(entered.recv().is_ok(), "the signal is being published");
+        let (flusher, flushed) = flush(&sh);
+        assert!(flushed.recv_timeout(Duration::from_millis(100)).is_err(), "returned ahead of the publication");
+        assert!(go.send(()).is_ok());
+        assert!(flushed.recv_timeout(Duration::from_secs(10)).is_ok() && flusher.join().is_ok() && publisher.join().is_ok());
+        assert_eq!(*sink.signals.lock().unwrap_or_else(PoisonError::into_inner), [1]);
+        // 2: the queue is in its final release (no longer reachable), publishing what it held.
+        q.enqueue(signal(2));
+        let release = std::thread::spawn(move || drop(q));
+        assert!(entered.recv().is_ok(), "the final release is publishing");
+        let (flusher, flushed) = flush(&sh);
+        assert!(flushed.recv_timeout(Duration::from_millis(100)).is_err(), "returned ahead of the final release");
+        assert!(go.send(()).is_ok());
+        assert!(flushed.recv_timeout(Duration::from_secs(10)).is_ok() && flusher.join().is_ok() && release.join().is_ok());
+        assert_eq!(*sink.signals.lock().unwrap_or_else(PoisonError::into_inner), [1, 2]);
+    }
+
+    /// An enqueue into a full queue whose own submit ends a pending request (and so frees a slot) goes on at once
+    /// instead of sleeping until some other entry retires.
+    #[test]
+    fn full_queue_enqueue_rechecks_capacity_after_its_own_submit() {
+        let sink = Arc::new(Sink::default());
+        let Some(q) = QueueCore::new(&Shared::detached(sink.clone(), Arc::new(NoFiles)), (0, 4, 0)) else { return };
+        let (entered, go) = gated(&sink);
+        q.enqueue(signal(1));
+        let publisher = std::thread::spawn({
+            let q = q.clone();
+            move || q.submit()
+        });
+        assert!(entered.recv().is_ok(), "one entry is held live by its publication");
+        q.enqueue(signal(2));
+        q.enqueue(signal(3)); // auto-submit: both wait in the outbox behind the publisher
+        q.enqueue(request()); // pending, and the queue is full
+        assert!(matches!(&*q.lock(), st if st.live == 4 && st.pending.len() == 1));
+        // Its submit ends the request at once (no dispatcher): three entries are live, so there is room.
+        let (tx, through) = channel();
+        let enqueuer = std::thread::spawn({
+            let q = q.clone();
+            move || {
+                q.enqueue(signal(4));
+                let _ = tx.send(());
+            }
+        });
+        let passed = through.recv_timeout(Duration::from_secs(10)).is_ok();
+        drop(go); // the gate opens for every signal
+        assert!(publisher.join().is_ok() && enqueuer.join().is_ok());
+        assert!(passed, "slept on a full queue after its own submit freed a slot");
     }
 }

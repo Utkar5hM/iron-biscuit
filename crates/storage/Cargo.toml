@@ -21,6 +21,10 @@ windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem", "Win32
 # Test-only black-box oracle for the clean-room inflater (spec 23); never a runtime dependency.
 miniz_oxide = "0.8"
 
+[target.'cfg(windows)'.dev-dependencies]
+# Test-only: a named pipe gives the IoRing give-up test a read that stays in flight until it is cancelled.
+windows-sys = { workspace = true, features = ["Win32_System_Pipes"] }
+
 [features]
 # Planted-fault hooks for the gate harnesses (spec 21 §8; owner amendment: deterministic per-tag request delay); never
 # in production builds.

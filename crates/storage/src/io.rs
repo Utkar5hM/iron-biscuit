@@ -5,18 +5,26 @@
 //! looked up at run time, so a system without them falls back instead of failing to load.
 //!
 //! Both backends have one waker the queues and the codec pool use to interrupt [`Io::wait`]. Reads complete in any
-//! order; each carries the caller's key. A cancelled read completes with `ERROR_OPERATION_ABORTED`. A read built into
-//! the ring stays queued there until a `SubmitIoRing` succeeds: a failed submit is retried by every later call
-//! ([`Io::backlog`]), so a buffer is never released under a queued entry. Retries are bounded: once submits have
-//! failed [`MAX_SUBMIT_TRIES`] times over [`MAX_SUBMIT_STALL`], the ring takes no new read, waits for the reads it did
-//! submit to complete, is closed (so no entry can still name a buffer), completes every never-submitted read with the
-//! submit's error and is replaced by a new ring. If no new ring can be created, later reads fail at once.
+//! order; each carries the caller's key and completes exactly once. A cancelled read completes with
+//! `ERROR_OPERATION_ABORTED`.
+//!
+//! Ring reads (spec 21 T1; Microsoft Learn `SubmitIoRing`, `CloseIoRing`, `CancelIoEx` **[A]**). A read is *queued*
+//! (its entry is built) until a `SubmitIoRing` succeeds, then *submitted* until its completion is popped. A submit
+//! that fails leaves every entry in the submission queue [A], so nothing changes state and every later call retries
+//! it ([`Io::backlog`]). Only a popped completion ends a submitted read: its buffer may be written until then, also
+//! after `CloseIoRing`, which abandons queued entries but cancels nothing in flight [A]. Retries are bounded: once
+//! submits have failed [`MAX_SUBMIT_TRIES`] times over [`MAX_SUBMIT_STALL`] the ring is given up. It takes no new
+//! read; its submitted reads are cancelled with `CancelIoEx(file, NULL)`, which needs no submit and cancels every
+//! operation pending on the handle [A] (all of them are reads of this ring, and all of them end here); once their
+//! completions are popped the ring is closed, every queued read completes with the submit's error and a new ring is
+//! opened. If none can be created, later reads fail at once. A cancel is one entry per read, rebuilt later if the
+//! submission queue was full, so cancellation never depends on a submit that keeps failing.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     HIORING, IORING_BUFFER_REF, IORING_BUFFER_REF_0, IORING_CAPABILITIES, IORING_CQE, IORING_CREATE_FLAGS, IORING_FEATURE_SET_COMPLETION_EVENT,
     IORING_HANDLE_REF, IORING_HANDLE_REF_0, IORING_REF_RAW, IORING_VERSION, IORING_VERSION_1, ReadFile,
@@ -106,19 +114,28 @@ struct RingFns {
     close: CloseRing,
 }
 
+/// A read built into the ring whose completion was not popped yet.
+struct RingRead {
+    file: HANDLE,
+    /// A `SubmitIoRing` took its entry: the kernel may write its buffer until its completion is popped.
+    sent: bool,
+    /// A cancel was asked for (`Some`), and its entry is built (`Some(true)`).
+    cancel: Option<bool>,
+}
+
 /// The IoRing backend.
 pub struct RingIo {
     f: RingFns,
     ring: HIORING,
     done_event: HANDLE,
     wake_event: HANDLE,
-    files: HashMap<u64, HANDLE>,
-    /// Entries were built but their `SubmitIoRing` failed.
-    unsubmitted: bool,
-    /// Entries built and not yet taken by a submit, in build order: a read's key, or `None` for a cancel.
-    queued: VecDeque<Option<u64>>,
+    reads: HashMap<u64, RingRead>,
+    /// Entries (reads and cancels) built and not yet taken by a `SubmitIoRing`.
+    queued: u32,
     /// The current run of failed submits: when it began, how many, the last `HRESULT`.
     failing: Option<(Instant, u32, i32)>,
+    /// The ring is being given up: its submitted reads were cancelled by handle and are awaited.
+    abandoning: bool,
     /// Given up and not replaced: the Win32 code every later read fails with.
     dead: Option<u32>,
 }
@@ -188,7 +205,7 @@ impl RingIo {
         let f = RingFns { version: caps.MaxVersion, ..f };
         // SAFETY: plain calls: two auto-reset events.
         let (done_event, wake_event) = unsafe { (CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()), CreateEventW(std::ptr::null(), 0, 0, std::ptr::null())) };
-        let mut this = Self { f, ring: std::ptr::null_mut(), done_event, wake_event, files: HashMap::new(), unsubmitted: false, queued: VecDeque::new(), failing: None, dead: None };
+        let mut this = Self { f, ring: std::ptr::null_mut(), done_event, wake_event, reads: HashMap::new(), queued: 0, failing: None, abandoning: false, dead: None };
         if done_event.is_null() || wake_event.is_null() {
             return None; // `Drop` releases what was created
         }
@@ -216,52 +233,72 @@ impl RingIo {
         IORING_HANDLE_REF { Kind: IORING_REF_RAW, Handle: IORING_HANDLE_REF_0 { Handle: file } }
     }
 
-    /// Submits the entries built since the last successful submit; on failure the ones it did not take stay queued for
-    /// the next try, and the run of failures is counted.
+    /// Builds the cancel entry of every read that asked for one and has none yet (the submission queue was full).
+    /// A cancel never waits on an entry that cannot be built: see the fallback below.
+    fn build_cancels(&mut self) {
+        if self.ring.is_null() || self.abandoning {
+            return; // no read, or every submitted read is already cancelled by handle
+        }
+        for (&key, read) in self.reads.iter_mut().filter(|(_, r)| r.cancel == Some(false)) {
+            // SAFETY: live ring; the cancel entry names the read's own key.
+            if unsafe { (self.f.build_cancel)(self.ring, Self::handle(read.file), key as usize, CANCEL_KEY) } >= 0 {
+                self.queued += 1;
+            } else if self.queued > 0 {
+                return; // the submission queue may be full [A]: built after the next submit
+            } else {
+                // Refused with an empty queue (so every read is in flight): the handle is the other way to cancel.
+                // SAFETY: an open file handle (its read is in flight, so its job keeps the file open).
+                unsafe { CancelIoEx(read.file, std::ptr::null()) };
+            }
+            read.cancel = Some(true);
+        }
+    }
+
+    /// Submits the queued entries. [A] `SubmitIoRing`: after any error but a wait timeout (no wait is asked for here)
+    /// all entries remain in the submission queue, so a failure moves no read to submitted and only counts.
     fn flush(&mut self) {
-        if self.ring.is_null() {
+        if self.ring.is_null() || self.abandoning || self.queued == 0 {
             return;
         }
         let mut taken = 0u32;
-        // SAFETY: live ring; no wait; `taken` is writable.
+        // SAFETY: live ring; no wait; `taken` is writable (its value is not relied on).
         let hr = unsafe { (self.f.submit)(self.ring, 0, 0, &mut taken) };
         if hr >= 0 {
-            self.queued.clear();
-            self.failing = None;
-            self.unsubmitted = false;
+            self.reads.values_mut().for_each(|r| r.sent = true);
+            (self.queued, self.failing) = (0, None);
             return;
         }
-        // A failed submit may still have taken the first entries: those are in flight and complete normally.
-        self.queued.drain(..(taken as usize).min(self.queued.len()));
-        if self.queued.is_empty() {
-            (self.failing, self.unsubmitted) = (None, false);
-            return;
-        }
-        self.unsubmitted = true;
         let (since, tries, _) = self.failing.unwrap_or((Instant::now(), 0, hr));
         self.failing = Some((since, tries + 1, hr));
     }
 
-    /// Persistent submit failure: once no submitted read is left in flight, closes the ring (no entry can name a
-    /// buffer after that), completes every never-submitted read with the submit's error and opens a new ring.
+    /// Persistent submit failure. First: cancels the submitted reads through their file handles, the one path that
+    /// needs no submit. Then, once every one of them completed (their buffers are the kernel's until then): closes the
+    /// ring, which abandons the queued entries [A], completes those reads with the submit's error and opens a new ring.
     fn give_up(&mut self, done: &mut Vec<Done>) {
         let Some((since, tries, hr)) = self.failing else { return };
         if tries < MAX_SUBMIT_TRIES || since.elapsed() < MAX_SUBMIT_STALL {
             return;
         }
-        let unsent: Vec<u64> = self.queued.iter().flatten().copied().collect();
-        if self.files.keys().any(|k| !unsent.contains(k)) {
-            return; // a submitted read still owns its buffer: wait for its completion
+        if !self.abandoning {
+            self.abandoning = true;
+            let mut files: Vec<HANDLE> = self.reads.values().filter(|r| r.sent).map(|r| r.file).collect();
+            files.sort_unstable();
+            files.dedup();
+            for file in files {
+                // SAFETY: an open file handle (its read is in flight, so its job keeps the file open). A null
+                // OVERLAPPED cancels every operation of this process pending on it [A]: reads of this ring only.
+                unsafe { CancelIoEx(file, std::ptr::null()) };
+            }
         }
-        // SAFETY: the live ring, closed once; nothing in flight references a buffer (checked above).
+        if self.reads.values().any(|r| r.sent) {
+            return; // a submitted read owns its buffer until its completion is popped
+        }
+        // SAFETY: the live ring, closed once; no operation is in flight (checked above), so no buffer is written later.
         unsafe { (self.f.close)(self.ring) };
         let code = hr_code(hr);
-        for key in unsent {
-            self.files.remove(&key);
-            done.push(Done { key, result: Err(code) });
-        }
-        self.queued.clear();
-        (self.failing, self.unsubmitted) = (None, false);
+        done.extend(self.reads.drain().map(|(key, _)| Done { key, result: Err(code) }));
+        (self.queued, self.failing, self.abandoning) = (0, None, false);
         match self.open() {
             Some(ring) => self.ring = ring,
             None => (self.ring, self.dead) = (std::ptr::null_mut(), Some(code)),
@@ -313,9 +350,10 @@ impl Io {
         }
     }
 
-    /// Ring entries wait for a retried submit (or for the ring to be given up): wait no longer than a millisecond.
+    /// Ring entries wait to be built or for a retried submit, or the ring is being given up: wait no longer than a
+    /// millisecond.
     pub fn backlog(&self) -> bool {
-        matches!(self, Self::Ring(r) if r.unsubmitted)
+        matches!(self, Self::Ring(r) if r.queued > 0 || r.abandoning || r.reads.values().any(|x| x.cancel == Some(false)))
     }
 
     /// The waker of this backend.
@@ -326,9 +364,9 @@ impl Io {
         }
     }
 
-    /// Starts `r`. `Err(None)` when the backend is momentarily full (retry later); `Err(Some(code))` is a failure
-    /// before anything was queued. An immediate failure of the port backend is reported through `done` instead, and
-    /// a read built into the ring always completes (its submit is retried, [`Io::backlog`]).
+    /// Starts `r`. `Err(None)` when the backend is momentarily full or being replaced (retry later, bounded: a submit
+    /// is pending, [`Io::backlog`]); `Err(Some(code))` is a failure before anything was queued. An immediate failure
+    /// of the port backend is reported through `done` instead, and a read built into the ring always completes.
     ///
     /// # Safety
     /// `r.file` is an open overlapped file handle and `r.buf` stays valid and untouched until `r.key` completes.
@@ -338,18 +376,20 @@ impl Io {
                 if ring.ring.is_null() {
                     return Err(Some(ring.dead.unwrap_or(ERROR_READ_FAULT)));
                 }
-                if ring.failing.is_some_and(|(_, tries, _)| tries >= MAX_SUBMIT_TRIES) {
+                if ring.abandoning || ring.failing.is_some_and(|(_, tries, _)| tries >= MAX_SUBMIT_TRIES) {
                     return Err(None); // being given up: no new entry until it was replaced
                 }
                 let buf = IORING_BUFFER_REF { Kind: IORING_REF_RAW, Buffer: IORING_BUFFER_REF_0 { Address: r.buf.cast::<c_void>() } };
                 // SAFETY: caller contract; live ring.
                 let hr = unsafe { (ring.f.build_read)(ring.ring, RingIo::handle(r.file), buf, r.len, r.offset, r.key as usize, 0) };
                 if hr < 0 {
-                    return Err(None);
+                    // A full submission queue empties at the next submit, which is retried: any other refusal would
+                    // repeat for ever, so it fails the read.
+                    return Err((ring.queued == 0).then(|| hr_code(hr)));
                 }
                 // The entry is queued from here on: `buf` must outlive it, so a failed submit is retried, not reported.
-                ring.files.insert(r.key, r.file);
-                ring.queued.push_back(Some(r.key));
+                ring.reads.insert(r.key, RingRead { file: r.file, sent: false, cancel: None });
+                ring.queued += 1;
                 ring.flush();
                 Ok(())
             }
@@ -384,15 +424,11 @@ impl Io {
     pub fn cancel(&mut self, key: u64) {
         match self {
             Self::Ring(r) => {
-                if let Some(&file) = r.files.get(&key).filter(|_| !r.ring.is_null()) {
-                    // SAFETY: live ring; the cancel entry names the read's own key.
-                    if unsafe { (r.f.build_cancel)(r.ring, RingIo::handle(file), key as usize, CANCEL_KEY) } >= 0 {
-                        r.queued.push_back(None);
-                        r.unsubmitted = true;
-                    }
-                    if r.unsubmitted {
-                        r.flush();
-                    }
+                // One cancel entry per read, however often it is asked for.
+                if let Some(read) = r.reads.get_mut(&key).filter(|x| x.cancel.is_none()) {
+                    read.cancel = Some(false);
+                    r.build_cancels();
+                    r.flush();
                 }
             }
             Self::Port(p) => {
@@ -408,21 +444,23 @@ impl Io {
     pub fn wait(&mut self, ms: u32, done: &mut Vec<Done>) {
         match self {
             Self::Ring(r) => {
-                if r.unsubmitted {
-                    r.flush();
-                }
+                r.build_cancels();
+                r.flush();
                 let handles = [r.wake_event, r.done_event];
                 // SAFETY: live events.
                 unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, ms) };
                 let mut cqe = IORING_CQE::default();
                 // SAFETY: live ring; `cqe` is writable. `S_OK` means one entry was popped.
                 while !r.ring.is_null() && unsafe { (r.f.pop)(r.ring, &mut cqe) } == 0 {
-                    if cqe.UserData == CANCEL_KEY {
+                    let key = cqe.UserData as u64;
+                    // A completion is the end of its read, whatever was believed about its entry.
+                    if cqe.UserData == CANCEL_KEY || r.reads.remove(&key).is_none() {
                         continue;
                     }
-                    let key = cqe.UserData as u64;
-                    r.files.remove(&key);
-                    let result = if cqe.ResultCode < 0 { Err(hr_code(cqe.ResultCode)) } else { Ok(cqe.Information as u32) };
+                    let mut result = if cqe.ResultCode < 0 { Err(hr_code(cqe.ResultCode)) } else { Ok(cqe.Information as u32) };
+                    if let (true, Err(ERROR_OPERATION_ABORTED), Some((.., hr))) = (r.abandoning, result, r.failing) {
+                        result = Err(hr_code(hr)); // aborted by the give-up, not by its request: the ring's error
+                    }
                     done.push(Done { key, result });
                 }
                 r.give_up(done);
@@ -458,7 +496,8 @@ mod tests {
     use super::*;
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::IntoRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, PIPE_ACCESS_INBOUND};
+    use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE};
 
     /// Starts one 16-byte read and waits (bounded) for its result.
     fn read(io: &mut Io, file: HANDLE, port: &AtomicU64, offset: u64) -> Option<Result<u32, u32>> {
@@ -494,6 +533,55 @@ mod tests {
         std::fs::remove_file(&path)?;
         assert_eq!(first, (Some(Ok(16)), Some(Err(ERROR_HANDLE_EOF))));
         assert_eq!(reused, Some(Ok(16)), "handle value reused: {}", a == b);
+        Ok(())
+    }
+
+    /// `SubmitIoRing` of a ring that refuses every submit (`E_FAIL`).
+    unsafe extern "system" fn refuse_submit(_: HIORING, _: u32, _: u32, _: *mut u32) -> i32 {
+        0x8000_4005_u32 as i32
+    }
+
+    /// A ring whose submits keep failing is given up in bounded time: a read it had submitted (in flight on a pipe
+    /// nobody writes to, with a cancel that can no longer be submitted) is cancelled through its file handle and
+    /// completes, a read that was only queued ends with the ring's error, and the ring is replaced.
+    #[test]
+    fn ring_give_up_cancels_submitted_reads_by_handle() -> std::io::Result<()> {
+        let Some(ring) = RingIo::new() else { return Ok(()) }; // no IoRing on this system: nothing to check
+        let mut io = Io::Ring(ring);
+        let name = format!(r"\\.\pipe\biscuit-io-{}", std::process::id());
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: plain call with a NUL-terminated name; the handle is closed below.
+        let server = unsafe { CreateNamedPipeW(wide.as_ptr(), PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE, 1, 0, 0, 0, std::ptr::null()) };
+        if server == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        let client = std::fs::OpenOptions::new().write(true).open(&name)?;
+        // Leaked: a read still in flight when an assertion fails must not find its buffer gone.
+        let (held, unsent): (&mut [u8; 16], &mut [u8; 16]) = (Box::leak(Box::default()), Box::leak(Box::default()));
+        let (port, mut done) = (AtomicU64::new(0), Vec::new());
+        // SAFETY: an open overlapped handle and a buffer that is never freed.
+        let submitted = unsafe { io.start(Read { key: 1, file: server, port: &port, offset: 0, buf: held.as_mut_ptr(), len: 16 }, &mut done) };
+        io.wait(20, &mut done);
+        assert!(submitted.is_ok() && done.is_empty(), "the pipe read is submitted and stays in flight");
+        if let Io::Ring(r) = &mut io {
+            r.f.submit = refuse_submit;
+        }
+        // SAFETY: as above.
+        let queued = unsafe { io.start(Read { key: 2, file: server, port: &port, offset: 0, buf: unsent.as_mut_ptr(), len: 16 }, &mut done) };
+        io.cancel(1);
+        let limit = Instant::now() + Duration::from_secs(10);
+        while done.len() < 2 && Instant::now() < limit {
+            io.wait(1, &mut done);
+        }
+        let result = |key| done.iter().find(|d| d.key == key).map(|d| d.result);
+        let (first, second) = (result(1), result(2));
+        drop(client);
+        // SAFETY: owned handle, closed once.
+        unsafe { CloseHandle(server) };
+        assert!(queued.is_ok(), "a failing submit keeps the read queued");
+        assert_eq!(first, Some(Err(ERROR_READ_FAULT)), "the submitted read was cancelled by handle and completed");
+        assert_eq!(second, Some(Err(ERROR_READ_FAULT)), "the queued read ended with the ring's error");
+        assert!(matches!(&io, Io::Ring(r) if r.reads.is_empty() && r.queued == 0 && !r.abandoning && r.failing.is_none() && !r.ring.is_null()), "a new ring took over");
         Ok(())
     }
 }

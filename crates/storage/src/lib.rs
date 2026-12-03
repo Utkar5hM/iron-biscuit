@@ -9,7 +9,10 @@
 //! - `engine`: the dispatcher thread: file reads (`io`: IoRing, else overlapped `ReadFile`), CPU codecs on a pool of
 //!   at most four workers (`zlib`, the `IBE0` frame check), and the GPU lanes (`lanes`): lane T copies, lane C entropy
 //!   decode, detile and their copies, submitted through the [`StreamSink`] with no CPU wait.
-//! - No-hang (S8): every request has exactly one terminal transition (done, failed, cancelled) in bounded time.
+//! - No-hang (S8, T1): every request has exactly one terminal transition (done, failed, cancelled) in bounded time,
+//!   and every marker one publication. Device loss is only `VK_ERROR_DEVICE_LOST`: it is published once for the whole
+//!   runtime and ends every request on every queue. Any other failure ends the requests of the call that met it, and
+//!   work already submitted is drained before anything it uses is destroyed.
 //!
 //! The entropy hook is a generic, project-framed table decoder; it is not compatible with any proprietary texture
 //! codec and no such compatibility is claimed. Tables are uploaded at run time with [`set_table`].
@@ -78,13 +81,17 @@ pub enum StorageError {
     Mount(u32),
     /// The sink refused a destination or fence.
     Sink(&'static str),
-    /// The device was lost.
+    /// The device was lost (`VK_ERROR_DEVICE_LOST`, and nothing else).
     DeviceLost,
+    /// A Vulkan call of the sink failed with exactly this `VkResult`, which is not device loss.
+    Vulkan(i32),
 }
 
 /// Names of the error kinds, indexed by [`StorageError::kind`].
-pub const ERROR_KINDS: [&str; 13] =
-    ["corrupt_zlib", "corrupt_entropy", "corrupt_frame", "truncated", "size_mismatch", "unsupported", "no_tables", "too_large", "cancelled", "io", "mount", "sink", "device_lost"];
+pub const ERROR_KINDS: [&str; 14] = [
+    "corrupt_zlib", "corrupt_entropy", "corrupt_frame", "truncated", "size_mismatch", "unsupported", "no_tables", "too_large", "cancelled", "io", "mount", "sink", "device_lost",
+    "vulkan",
+];
 
 impl StorageError {
     /// Index into [`ERROR_KINDS`].
@@ -103,6 +110,7 @@ impl StorageError {
             Self::Mount(_) => 10,
             Self::Sink(_) => 11,
             Self::DeviceLost => 12,
+            Self::Vulkan(_) => 13,
         }
     }
 
@@ -113,7 +121,7 @@ impl StorageError {
             Self::Truncated => abi::E_DSTORAGE_END_OF_FILE,
             Self::SizeMismatch => abi::E_DSTORAGE_INVALID_DESTINATION_SIZE,
             Self::Unsupported | Self::Sink(_) => abi::E_INVALIDARG,
-            Self::NoTables | Self::DeviceLost => E_FAIL,
+            Self::NoTables | Self::DeviceLost | Self::Vulkan(_) => E_FAIL,
             Self::TooLarge => abi::E_DSTORAGE_REQUEST_TOO_LARGE,
             Self::Cancelled => abi::E_ABORT,
             Self::Io(c) | Self::Mount(c) => hresult_from_win32(c),
@@ -125,6 +133,7 @@ impl From<SinkError> for StorageError {
     fn from(e: SinkError) -> Self {
         match e {
             SinkError::Refused(why) => Self::Sink(why),
+            SinkError::Vulkan(r) => Self::Vulkan(r.as_raw()),
             SinkError::DeviceLost => Self::DeviceLost,
         }
     }
@@ -177,7 +186,8 @@ pub fn register(reg: &mut Registry, sink: Arc<dyn StreamSink>, mount: Arc<dyn Mo
 /// Stops the dispatcher (cancelling what has not reached the GPU, waiting for what has), frees its objects and
 /// returns the final report; `None` when nothing was installed. Entries a queue holds unsubmitted are submitted then
 /// (spec 21 C3): each request ends `E_ABORT`, each status entry and fence signal fires in enqueue order (a signal
-/// through the sink, still installed). An entry enqueued afterwards ends the same way at once.
+/// through the sink, still installed). Every marker released by then has been published when this returns, whichever
+/// thread published it (spec 21 T1). An entry enqueued afterwards ends the same way at once.
 pub fn uninstall() -> Option<Report> {
     let Installed { shared, thread } = RT.lock().unwrap_or_else(PoisonError::into_inner).take()?;
     shared.stop();
