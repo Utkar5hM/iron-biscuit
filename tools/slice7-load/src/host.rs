@@ -84,6 +84,9 @@ pub struct Log {
     pub records: Vec<(u64, u64)>,
     /// `(setup, draw loop, close)` ticks of every recorded list, in `records` order.
     pub parts: Vec<(u64, u64, u64)>,
+    /// Per frame, the DIRECT work: ticks from record start to submission, and the CPU ticks of the recording
+    /// threads' lists plus the submitting thread's own recording and `ExecuteCommandLists`.
+    pub direct: Vec<(u64, u64)>,
     /// Ticks of every frame, in order.
     pub frame_ticks: Vec<u64>,
     /// Ticks the guest's pipeline creations took (they return ready).
@@ -146,6 +149,10 @@ unsafe extern "system" fn note(key: u32, a: u64, b: u64) {
         N_RECORD => l.records.push((a, b)),
         N_RECORD_PARTS => l.parts.push((a >> 32, a & 0xFFFF_FFFF, b)),
         N_FRAME => l.frame_ticks.push(a),
+        N_DIRECT => {
+            let threads: u64 = l.records.iter().rev().take(THREADS as usize).map(|r| r.0).sum();
+            l.direct.push((a, b + threads));
+        }
         N_PREWARM => l.prewarm_ticks = a,
         N_SUBMIT => l.submits.push(a),
         N_PSO => l.pso_ticks = a,

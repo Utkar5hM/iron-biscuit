@@ -110,6 +110,8 @@ static STATE: Shared<State> = Shared::new(
     unsafe { core::mem::zeroed() },
 );
 static FRAME: AtomicU32 = AtomicU32::new(0);
+/// Draws each recording thread records per list (`FLAG_DRAWS_SHIFT`).
+static LIST_DRAWS: AtomicU32 = AtomicU32::new(DRAWS_PER_LIST);
 static QUIT: AtomicU32 = AtomicU32::new(0);
 static BROKEN: AtomicU32 = AtomicU32::new(0);
 
@@ -312,6 +314,7 @@ fn create_pipelines(s: &mut State) -> Result<(), Failed> {
 fn record_thread(s: &State, t: u32, frame: u32) -> Result<(), Failed> {
     let th = &s.threads[t as usize];
     let l = th.list;
+    let draws = LIST_DRAWS.load(SeqCst);
     if frame >= WARM {
         probe(true);
     }
@@ -324,8 +327,8 @@ fn record_thread(s: &State, t: u32, frame: u32) -> Result<(), Failed> {
     d3d::scissor(l, &[0, 0, RT as i32, RT as i32]);
     d3d::targets(l, s.rtv, s.dsv);
     let setup = qpc();
-    for k in 0..DRAWS_PER_LIST {
-        let d = t * DRAWS_PER_LIST + k;
+    for k in 0..draws {
+        let d = t * DRAWS_PER_LIST + k % DRAWS_PER_LIST;
         d3d::graphics_cbv(l, 0, s.up_va + 256 * u64::from(d));
         d3d::graphics_cbv(l, 1, s.shared_va + REGION + 4 * u64::from(color_word(d)));
         d3d::draw(l, 3);
@@ -338,7 +341,7 @@ fn record_thread(s: &State, t: u32, frame: u32) -> Result<(), Failed> {
     hr!(reset.0);
     hr!(reset.1);
     hr!(closed);
-    note(N_RECORD, ticks as u64, u64::from(DRAWS_PER_LIST));
+    note(N_RECORD, ticks as u64, u64::from(draws));
     let part = |a: i64, b: i64| (b - a) as u64 & 0xFFFF_FFFF;
     note(N_RECORD_PARTS, part(from, setup) << 32 | part(setup, looped), part(looped, end));
     Ok(())
@@ -480,6 +483,7 @@ fn compute_work(s: &State, v: u32, armed: bool, first: bool) -> Result<(), Faile
 
 fn direct_work(s: &State, frame: u32, value: u64) -> Result<(), Failed> {
     FRAME.store(frame, SeqCst);
+    let from = qpc();
     for t in &s.threads {
         ensure!(d3d::SetEvent(t.start) != 0);
     }
@@ -487,6 +491,7 @@ fn direct_work(s: &State, frame: u32, value: u64) -> Result<(), Failed> {
         ensure!(d3d::WaitForSingleObject(t.done, WAIT_MS) == 0);
     }
     ensure!(BROKEN.load(SeqCst) == 0);
+    let own = qpc();
 
     hr!(d3d::reset_allocator(s.alloc_direct));
     hr!(d3d::reset(s.prologue, s.alloc_direct));
@@ -510,6 +515,8 @@ fn direct_work(s: &State, frame: u32, value: u64) -> Result<(), Failed> {
 
     let t = &s.threads;
     submit(s.qd, &[s.prologue, t[3].list, t[2].list, t[1].list, t[0].list, e]);
+    let submitted = qpc();
+    note(N_DIRECT, (submitted - from) as u64, (submitted - own) as u64);
     hr!(d3d::signal(s.qd, s.fd, value));
     Ok(())
 }
@@ -665,6 +672,9 @@ pub fn run(h: &Host2) -> Result<(), Failed> {
         hr!(d3d::query(s.qd, &d3d::IID_PRESENT, &mut s.present));
     }
     flush_setup(s)?;
+    if h.flags >> FLAG_DRAWS_SHIFT != 0 {
+        LIST_DRAWS.store(h.flags >> FLAG_DRAWS_SHIFT, SeqCst);
+    }
     start_threads(s)?;
     let s = state();
     for frame in 0..h.frames {

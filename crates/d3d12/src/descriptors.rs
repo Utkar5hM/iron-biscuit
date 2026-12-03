@@ -153,11 +153,18 @@ impl Record {
 
     /// Publishes `d` (and its push-backend sampler) under the claim `s`.
     fn publish(&self, s: u64, d: Desc, sampler: u64) {
-        for (a, v) in self.w.iter().zip(encode(d)) {
+        let words = encode(d);
+        // A render target or depth view appears, changes or goes: lists stop trusting what they resolved before.
+        let target = |w: u64| matches!(w & 0xFF, 4 | 5);
+        let changed = target(self.w[0].load(Ordering::Relaxed)) || target(words[0]);
+        for (a, v) in self.w.iter().zip(words) {
             a.store(v, Ordering::Relaxed);
         }
         self.sampler.store(sampler, Ordering::Relaxed);
         self.seq.store(s + 2, Ordering::Release);
+        if changed {
+            crate::list::target_views_changed();
+        }
     }
 
     /// A consistent snapshot, with `also` evaluated inside the same read window; `None` while a writer of this index
@@ -182,6 +189,24 @@ impl Record {
     /// The view held now (a consistent snapshot; `None` while a writer of this index publishes).
     pub fn load(&self) -> Option<Desc> {
         self.read(|| ()).map(|s| s.desc)
+    }
+
+    /// The resource of the render target (`false`) or depth (`true`) view held now, `None` for any other view: the
+    /// same snapshot rule as [`Record::read`] over the two words such a view fills ([`encode`]), which lie on the
+    /// record's first cache line.
+    fn target(&self) -> Option<(bool, *const Res)> {
+        for _ in 0..READ_TRIES {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 & 1 == 0 {
+                let (kind, res) = (self.w[0].load(Ordering::Relaxed) & 0xFF, self.w[1].load(Ordering::Relaxed));
+                fence(Ordering::Acquire);
+                if self.seq.load(Ordering::Relaxed) == s1 {
+                    return matches!(kind, 4 | 5).then_some((kind == 5, res as *const Res));
+                }
+            }
+            std::hint::spin_loop();
+        }
+        None
     }
 }
 
@@ -219,6 +244,21 @@ impl Heap {
         let heap = unsafe { heap.as_ref()? };
         let index = (handle - heap.records.as_ptr() as u64) / u64::from(INCREMENT);
         (index < u64::from(heap.len)).then_some((heap, index as u32))
+    }
+
+    /// The resource of the render target (`false`) or depth (`true`) view at CPU handle `handle`, read as
+    /// `OMSetRenderTargets` and the clears read it: at the call. One cache line: the record names its heap (set at
+    /// creation, never cleared), which is all [`Heap::at`] could add for a handle inside that heap.
+    ///
+    /// # Safety
+    /// `handle` is 0 or a handle this frontend handed out from a heap that is still alive.
+    pub unsafe fn target(handle: u64) -> Option<(bool, *const Res)> {
+        if handle == 0 || handle % u64::from(INCREMENT) != 0 {
+            return None;
+        }
+        // SAFETY: caller contract: a live record.
+        let rec = unsafe { &*(handle as *const Record) };
+        (rec.heap.load(Ordering::Relaxed) != 0).then(|| rec.target()).flatten()
     }
 
     /// Record `index`.
@@ -594,6 +634,8 @@ pub fn create(rt: &Arc<Runtime>, desc: [u32; 4]) -> Result<*mut c_void, Hresult>
     for r in heap.body.records.iter() {
         r.heap.store(std::ptr::from_ref(&heap.body) as u64, Ordering::Relaxed);
     }
+    // Its handles may reuse the addresses of a released heap's: nothing resolved from those stays trusted.
+    crate::list::target_views_changed();
     if let Some(t) = slots {
         lock(&rt.owner).tables.push(t);
     }

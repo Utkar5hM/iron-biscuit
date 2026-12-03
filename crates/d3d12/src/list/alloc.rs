@@ -1,7 +1,10 @@
-//! `ID3D12CommandAllocator`: one command pool, its buffers, its reset generation and the points of its last
-//! executions (spec 19 D1).
+//! `ID3D12CommandAllocator`: a segment budget, one command pool with its buffers, its reset generation and the
+//! points of its last executions (spec 19 D1, spec 21 R6).
 //!
-//! `Reset` and the submission owner meet without a lock: `Reset` raises `resetting` and then reads `pins`; the owner
+//! A deferred list takes only budget: the owner encodes it into its own buffers and never reads the allocator, so
+//! `Reset` of an allocator whose lists all stayed deferred makes no Vulkan call and shares no cache line with the
+//! owner. A list that outgrew deferral records into this pool's buffers on its own thread; `Reset` then resets the
+//! pool, and meets the submission owner without a lock: `Reset` raises `resetting` and then reads `pins`; the owner
 //! raises `pins` and then reads `resetting` and `generation` (all `SeqCst`). Either `Reset` sees the pin and refuses
 //! (`E_FAIL`), or the owner sees the reset (flag or bumped generation) and refuses the list.
 
@@ -16,28 +19,34 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-/// Command buffers one allocator holds, allocated with it: every segment of every list recorded on it between two
-/// `Reset`s takes one, and one more is `E_OUTOFMEMORY` (never a grow on a recording thread).
+/// Segments one allocator grants between two `Reset`s, and the command buffers it holds for them, allocated with it:
+/// every segment of every list recorded on it takes one grant (and one buffer when its thread encodes it), and one
+/// more is `E_OUTOFMEMORY` (never a grow on a recording thread).
 pub const ALLOC_BUFFERS: u32 = 64;
 
-/// `ID3D12CommandAllocator`.
+/// `ID3D12CommandAllocator`. The line of its COM header holds everything a recording thread touches when its lists
+/// stay deferred (the first 40 bytes); what the owner writes for direct lists (`pins`, `last`) lies on later lines.
+#[repr(C)]
 pub struct Allocator {
-    /// The runtime.
-    pub rt: Arc<Runtime>,
-    /// List type.
-    pub kind: GuestQueue,
-    pool: vk::CommandPool,
     /// Held by the list recording on this allocator, and by `Reset`.
     pub(crate) recording: AtomicBool,
-    cbs: UnsafeCell<(Vec<vk::CommandBuffer>, Vec<vk::CommandBuffer>)>,
-    /// Last submitted value per queue id that executed one of its lists (owner writes).
-    pub last: [AtomicU64; MAX_QUEUES],
+    /// List type.
+    pub kind: GuestQueue,
+    /// Segments granted since the last `Reset`.
+    granted: AtomicU32,
     /// Bumped by every pool reset: a recording of an older generation names reset buffers.
     generation: AtomicU64,
+    /// The pool's buffers: taken since the last `Reset`, and free.
+    cbs: UnsafeCell<(Vec<vk::CommandBuffer>, Vec<vk::CommandBuffer>)>,
     /// Raised by `Reset` while it decides.
     resetting: AtomicBool,
     /// Executions the owner is submitting right now.
     pins: AtomicU32,
+    /// Last submitted value per queue id that executed one of its direct lists (owner writes).
+    pub last: [AtomicU64; MAX_QUEUES],
+    pool: vk::CommandPool,
+    /// The runtime.
+    pub rt: Arc<Runtime>,
 }
 
 // SAFETY: `cbs` is touched only by the thread that won `recording` (list recording) or by `Reset` while nobody
@@ -45,11 +54,21 @@ pub struct Allocator {
 unsafe impl Sync for Allocator {}
 
 impl Allocator {
-    /// A preallocated command buffer (reused after `Reset`), begun; `None` once all [`ALLOC_BUFFERS`] are taken. No
-    /// `ONE_TIME_SUBMIT`: a closed list may execute again once its previous execution completed ([A] PC).
+    /// Grants one segment; false once all [`ALLOC_BUFFERS`] are granted. Any thread replaying a list of this
+    /// allocator (its recording thread, or the owner for a deferred list).
+    pub(crate) fn grant(&self) -> bool {
+        // A load and a store, not an atomic add: the count is a bound on work, and the rare lost update (the owner
+        // replaying a deferred list's cut while another list records here) only loosens it by one.
+        let n = self.granted.load(Ordering::Relaxed);
+        self.granted.store(n.saturating_add(1), Ordering::Relaxed);
+        n < ALLOC_BUFFERS
+    }
+
+    /// A preallocated command buffer (reused after `Reset`), begun, for a granted segment; `None` when none is left.
+    /// No `ONE_TIME_SUBMIT`: a closed list may execute again once its previous execution completed ([A] PC).
     pub(crate) fn take(&self) -> Option<vk::CommandBuffer> {
         // SAFETY: the caller is the thread that holds `recording` (see the `Sync` note).
-        let (free, used) = unsafe { &mut *self.cbs.get() };
+        let (used, free) = unsafe { &mut *self.cbs.get() };
         let cb = free.pop()?;
         // Within capacity: `free` and `used` partition the `ALLOC_BUFFERS` buffers.
         used.push(cb);
@@ -91,9 +110,14 @@ impl Interface for Allocator {
     const NAME: &'static str = "ID3D12CommandAllocator";
     const TRAP: usize = 2;
     const IIDS: &'static [Guid] = child_iids!(IID_PAGEABLE, IID_COMMAND_ALLOCATOR);
+    #[inline]
     fn vtable() -> &'static [usize] {
         static V: OnceLock<Box<[usize]>> = OnceLock::new();
-        crate::com::build::<Self, 2>(&V, 9, &[(8, alloc_reset as *const () as usize)])
+        // `Reset` checks its `this` against this table: two loads once it is built.
+        match V.get() {
+            Some(v) => v,
+            None => crate::com::build::<Self, 2>(&V, 9, &[(8, alloc_reset as *const () as usize)]),
+        }
     }
     fn last_release(obj: Box<Com<Self>>) {
         let rt = obj.body.rt.clone();
@@ -109,12 +133,22 @@ impl Drop for Allocator {
     }
 }
 
+#[cfg_attr(windows, unsafe(link_section = ".text$brec"))]
 unsafe extern "system" fn alloc_reset(this: *mut c_void) -> Hresult {
     // SAFETY: COM contract.
     let Some(a) = (unsafe { Com::<Allocator>::from(this) }) else { return E_INVALIDARG };
     let a = &a.body;
     if a.recording.swap(true, Ordering::Acquire) {
         return E_FAIL;
+    }
+    // SAFETY: flag held.
+    if unsafe { &*a.cbs.get() }.0.is_empty() {
+        // No list encoded into this pool since the last `Reset`: nothing here is on the GPU or named by a list the
+        // owner may execute (an older generation's lists are refused by their generation), so there is no host
+        // object to reset and no owner to meet.
+        a.granted.store(0, Ordering::Relaxed);
+        a.recording.store(false, Ordering::Release);
+        return S_OK;
     }
     a.resetting.store(true, Ordering::SeqCst);
     let hr = if a.pins.load(Ordering::SeqCst) == 0 && a.idle() {
@@ -123,8 +157,9 @@ unsafe extern "system" fn alloc_reset(this: *mut c_void) -> Hresult {
         // SAFETY: no list records (flag held), nothing is being submitted (no pin) and every execution completed.
         let ok = unsafe { a.rt.dev.device.reset_command_pool(a.pool, vk::CommandPoolResetFlags::empty()) }.is_ok();
         // SAFETY: flag held.
-        let (free, used) = unsafe { &mut *a.cbs.get() };
+        let (used, free) = unsafe { &mut *a.cbs.get() };
         free.append(used);
+        a.granted.store(0, Ordering::Relaxed);
         if ok { S_OK } else { E_FAIL }
     } else {
         E_FAIL
@@ -152,7 +187,8 @@ pub fn create_allocator(rt: &Arc<Runtime>, kind: GuestQueue) -> Result<*mut c_vo
         kind,
         pool,
         recording: AtomicBool::new(false),
-        cbs: UnsafeCell::new((free, Vec::with_capacity(ALLOC_BUFFERS as usize))),
+        granted: AtomicU32::new(0),
+        cbs: UnsafeCell::new((Vec::with_capacity(ALLOC_BUFFERS as usize), free)),
         last: Default::default(),
         generation: AtomicU64::new(0),
         resetting: AtomicBool::new(false),

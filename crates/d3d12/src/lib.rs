@@ -204,17 +204,20 @@ pub fn uninstall() -> Option<Report> {
     let rt = RT.write().unwrap_or_else(PoisonError::into_inner).take()?;
     rt.watch.stop();
     let mut teardown = Teardown::default();
-    {
+    let encode = {
         let mut o = lock(&rt.owner);
         // SAFETY: every queue submit happens under the owner lock, held here.
         let _ = unsafe { rt.dev.device.device_wait_idle() };
         o.poll(&rt);
         o.drain(&rt);
         o.leaks(&mut teardown);
-    }
+        o.encode_report()
+    };
     // No owner applies binds any more: the engine is the Slice 6 one again.
     rt.xmem.detach_pool();
     let mut report = rt.stats.report();
+    let [r50, r99, r, e50, e99, e, n, merged, buffers] = encode;
+    (report.replay_ns, report.encode_ns, report.encodes, report.renders_merged, report.encode_buffers) = ([r50, r99, r], [e50, e99, e], n, merged, buffers);
     let (l1, c) = (rt.l1.stats(), rt.compiler.stats());
     (report.l1_memory, report.l1_disk, report.l1_lifted, report.pipelines_compiled) = (l1.memory, l1.disk, l1.lifted, c.compiled);
     report.l2_loaded_bytes = if let L2Status::Loaded(n) = c.l2 { n } else { 0 };

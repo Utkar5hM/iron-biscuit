@@ -160,6 +160,16 @@ fn telemetry(log: &host::Log, r: &Report, frames: u32, native: Option<Vec<f64>>,
         (percentile(&mut v, 50), percentile(&mut v, 99))
     };
     let (setup, draws, close) = (part(0), part(1), part(2));
+    // Spec 21 R1: the share of lists recorded within 250 ns per draw, and the median list as a whole (the clock ticks
+    // in units of 1e9 / qpf ns, so a short list's time is a small whole number of ticks).
+    let within = log.records.iter().filter(|&&(t, d)| ns(t) <= 250.0 * d.max(1) as f64).count();
+    let mut whole: Vec<f64> = log.records.iter().map(|&(t, _)| ns(t)).collect();
+    println!(
+        "telemetry: record per list p50 {:.0} ns (clock tick {:.0} ns); {:.1}% of lists within 250 ns/draw",
+        percentile(&mut whole, 50),
+        ns(1),
+        100.0 * within as f64 / log.records.len().max(1) as f64
+    );
     let mut frame: Vec<f64> = log.frame_ticks.iter().map(|&t| ns(t) / 1.0e6).collect();
     let cold_frame = frame.first().copied().unwrap_or(0.0);
     let cold_lists = (THREADS as usize).min(log.records.len());
@@ -179,6 +189,18 @@ fn telemetry(log: &host::Log, r: &Report, frames: u32, native: Option<Vec<f64>>,
         ns(log.prewarm_ticks) / 1.0e6,
         r.create_pso_wait_ns as f64 / 1.0e6
     );
+    // The whole DIRECT work of a frame, wherever its cost sits: record start (the recording threads are released) to
+    // the return of `ExecuteCommandLists` (the submission is in the driver), and the CPU time of every thread in it.
+    let pair = |f: fn(&(u64, u64)) -> u64| -> (f64, f64) {
+        let mut v: Vec<f64> = log.direct.iter().map(|d| ns(f(d)) / 1.0e3).collect();
+        (percentile(&mut v, 50), percentile(&mut v, 99))
+    };
+    let (wall, cpu) = (pair(|d| d.0), pair(|d| d.1));
+    let list_draws = log.records.last().map_or(0, |r| r.1);
+    println!(
+        "telemetry: DIRECT work per frame ({THREADS} lists of {list_draws} draws, a prologue and an epilogue list): record start to submission us p50 {:.1} p99 {:.1}; CPU of all threads (recording threads, the submitting thread's own two lists, ExecuteCommandLists) us p50 {:.1} p99 {:.1}",
+        wall.0, wall.1, cpu.0, cpu.1
+    );
     println!(
         "telemetry: skipped work: {} binds elided (state equal to the bound state), {} draws repeated (empty dirty mask), {} calls skipped, {} calls refused, {} lists refused; staged {} bytes ({} commands recorded)",
         r.binds_elided,
@@ -188,6 +210,20 @@ fn telemetry(log: &host::Log, r: &Report, frames: u32, native: Option<Vec<f64>>,
         r.lists_refused,
         r.staged_bytes,
         r.commands
+    );
+    // Spec 21 R6: what a deferred list's recording no longer pays is paid here, inside the submit times above.
+    let us = |n: u64| n as f64 / 1.0e3;
+    println!(
+        "telemetry: deferred lists at execute ({} submissions with lists): replay us p50 {:.1} p99 {:.1} mean {:.1}; host encode us p50 {:.1} p99 {:.1} mean {:.1}; {} rendering instances merged, {} command buffers beyond the submissions' own",
+        r.encodes,
+        us(r.replay_ns[0]),
+        us(r.replay_ns[1]),
+        us(r.replay_ns[2]) / r.encodes.max(1) as f64,
+        us(r.encode_ns[0]),
+        us(r.encode_ns[1]),
+        us(r.encode_ns[2]) / r.encodes.max(1) as f64,
+        r.renders_merged,
+        r.encode_buffers
     );
     let (f, ms) = (r.feedback, |n: u64| n as f64 / 1.0e6);
     println!(
@@ -277,7 +313,7 @@ fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8
     unsafe { image.process_attach() };
     let log = host::Log { expected, drop_publish: args.plant == Some(Plant::DropPublish), stop_on_wrong: args.plant.is_some(), ..host::Log::default() };
     host::begin(log, &xmem, win.as_ref());
-    let (mode, flags) = (if com { MODE2_COM_TRAP } else { MODE2_FRAMES }, if args.swapchain { FLAG_PRESENT } else { 0 });
+    let (mode, flags) = (if com { MODE2_COM_TRAP } else { MODE2_FRAMES }, (u32::from(args.swapchain) * FLAG_PRESENT) | (args.draws << FLAG_DRAWS_SHIFT));
     let table = host::table(mode, frames, flags);
     // SAFETY: the entry of a loaded `guest2` image has exactly the `Guest2Entry` signature; the table outlives the call.
     let code = unsafe {

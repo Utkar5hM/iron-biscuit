@@ -155,6 +155,19 @@ pub struct Report {
     pub build_ns: u64,
     /// See [`Report::build_ns`].
     pub max_build_ns: u64,
+    /// What the deferred lists cost `ExecuteCommandLists` (spec 21 R6), over the submissions with lists: the replay
+    /// of their calls (`[p50, p99, total]` nanoseconds), the host encoding (`[p50, p99, total]` nanoseconds), those
+    /// submissions, the rendering instances that continued the previous one, and the command buffers the owner began
+    /// beyond each submission's own.
+    pub replay_ns: [u64; 3],
+    /// See [`Report::replay_ns`].
+    pub encode_ns: [u64; 3],
+    /// See [`Report::replay_ns`].
+    pub encodes: u64,
+    /// See [`Report::replay_ns`].
+    pub renders_merged: u64,
+    /// See [`Report::replay_ns`].
+    pub encode_buffers: u64,
     /// What uninstall freed and what it found still referenced.
     pub teardown: Teardown,
 }

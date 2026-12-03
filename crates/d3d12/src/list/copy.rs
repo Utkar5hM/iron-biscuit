@@ -1,11 +1,15 @@
 //! Transfer commands of a command list: buffer copies, texture subresources to and from placed footprints, and clears.
+//! The recording calls append to the list's calls ([`super::ops`]); the functions the replay ([`super::bake`]) runs
+//! check them and emit host ops.
 
-use super::{List, Rec, add_ext, end_rendering, memory_barrier, record_uses, view, with};
-use crate::descriptors::Desc;
+use super::bake::{Rec, add_ext, end_rendering, memory_barrier, record_uses};
+use super::ops::{C_CLEAR_COLOR, C_CLEAR_DEPTH, C_COPY_BUFFER, C_COPY_TEXTURE, OP_COPY_BUFFER, OP_COPY_FOOTPRINT, OP_COPY_IMAGE, hi, lo, pair};
+use super::{List, front, log};
 use crate::com::{Com, E_INVALIDARG, E_OUTOFMEMORY, Hresult};
+use crate::descriptors::Heap;
 use crate::resource::{HEAP_READBACK, Res, Texture};
 use crate::rt::{HostRange, is_depth, texel_bytes};
-use ash::vk;
+use ash::vk::Handle;
 use biscuit_frame::track::Use;
 use std::ffi::c_void;
 
@@ -54,36 +58,34 @@ fn copy_use(rec: &mut Rec, s: &mut Scratch, r: &Res, h: HostRange, va: u64, len:
 }
 
 pub(super) unsafe extern "system" fn copy_buffer(this: *mut c_void, dst: *mut c_void, dst_off: u64, src: *mut c_void, src_off: u64, n: u64) {
-    let f = |l: &List, rec: &mut Rec| {
-        let mut run = || {
-            // SAFETY: COM contract.
-            let (Some(d), Some(sr)) = (unsafe { res(dst) }, unsafe { res(src) }) else { return Err(E_INVALIDARG) };
-            let ends = dst_off.checked_add(n).zip(src_off.checked_add(n));
-            if n == 0 || ends.is_none_or(|(a, b)| a > d.bytes || b > sr.bytes) {
-                return Err(E_INVALIDARG);
-            }
-            let (dva, sva) = (d.va + dst_off, sr.va + src_off);
-            let (dh, sh) = (l.rt.host(dva, n).ok_or(E_INVALIDARG)?, l.rt.host(sva, n).ok_or(E_INVALIDARG)?);
-            let mut s = Scratch::new();
-            copy_use(rec, &mut s, sr, sh, sva, n, false)?;
-            copy_use(rec, &mut s, d, dh, dva, n, true)?;
-            record_uses(l, rec, &s.uses[..s.n])?;
-            end_rendering(l, rec);
-            let region = vk::BufferCopy { src_offset: sh.offset, dst_offset: dh.offset, size: n };
-            // SAFETY: recording outside rendering; both ranges lie in live buffers.
-            unsafe { l.rt.dev.device.cmd_copy_buffer(rec.cb, sh.buffer, dh.buffer, &[region]) };
-            Ok(())
-        };
-        if let Err(hr) = run() {
-            rec.fail(hr);
-        }
-    };
     // SAFETY: COM contract.
-    unsafe { with(this, f) };
+    if let Some((l, f)) = unsafe { front(this) } {
+        log(l, f, C_COPY_BUFFER, 0, &[dst as u64, dst_off, src as u64, src_off, n]);
+    }
+}
+
+/// Replays `CopyBufferRegion` of `n` bytes.
+pub(super) fn buffer(l: &List, rec: &mut Rec, (dst, dst_off): (u64, u64), (src, src_off): (u64, u64), n: u64) -> Result<(), Hresult> {
+    // SAFETY: COM contract: resource pointers the guest keeps alive until the list completes (PC rule).
+    let (Some(d), Some(sr)) = (unsafe { res(dst as *mut c_void) }, unsafe { res(src as *mut c_void) }) else { return Err(E_INVALIDARG) };
+    let ends = dst_off.checked_add(n).zip(src_off.checked_add(n));
+    if n == 0 || ends.is_none_or(|(a, b)| a > d.bytes || b > sr.bytes) {
+        return Err(E_INVALIDARG);
+    }
+    let (dva, sva) = (d.va + dst_off, sr.va + src_off);
+    let (dh, sh) = (l.rt.host(dva, n).ok_or(E_INVALIDARG)?, l.rt.host(sva, n).ok_or(E_INVALIDARG)?);
+    let mut s = Scratch::new();
+    copy_use(rec, &mut s, sr, sh, sva, n, false)?;
+    copy_use(rec, &mut s, d, dh, dva, n, true)?;
+    record_uses(l, rec, &s.uses[..s.n])?;
+    end_rendering(rec);
+    rec.ops.put(OP_COPY_BUFFER, 0, &[sh.buffer.as_raw(), dh.buffer.as_raw(), sh.offset, dh.offset, n]);
+    Ok(())
 }
 
 /// `D3D12_TEXTURE_COPY_LOCATION` (48 bytes, x64).
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct CopyLocation {
     res: *mut c_void,
     ty: u32,
@@ -98,25 +100,43 @@ pub struct CopyLocation {
 
 const _: () = assert!(size_of::<CopyLocation>() == 48);
 
-pub(super) unsafe extern "system" fn copy_texture(this: *mut c_void, dst: *const CopyLocation, x: u32, y: u32, z: u32, src: *const CopyLocation, bx: *const [u32; 6]) {
-    let f = |l: &List, rec: &mut Rec| {
-        let mut run = || {
-            // SAFETY: COM contract: readable locations and an optional box.
-            let (Some(dl), Some(sl), bx) = (unsafe { dst.as_ref() }, unsafe { src.as_ref() }, unsafe { bx.as_ref() }) else { return Err(E_INVALIDARG) };
-            // SAFETY: COM contract.
-            let (Some(dr), Some(sr)) = (unsafe { res(dl.res) }, unsafe { res(sl.res) }) else { return Err(E_INVALIDARG) };
-            copy_texture_region(l, rec, (dl, dr), (x, y, z), (sl, sr), bx)
-        };
-        if let Err(hr) = run() {
-            rec.fail(hr);
-        }
-    };
-    // SAFETY: COM contract.
-    unsafe { with(this, f) };
+impl CopyLocation {
+    /// The location by value, as six words of a call.
+    fn words(&self) -> [u64; 6] {
+        [self.res as u64, u64::from(self.ty), self.offset, pair(self.format, self.width), pair(self.height, self.depth), u64::from(self.row_pitch)]
+    }
+
+    fn from_words(w: &[u64]) -> Option<Self> {
+        let &[res, ty, offset, a, b, row_pitch] = w else { return None };
+        Some(Self { res: res as *mut c_void, ty: ty as u32, offset, format: lo(a), width: hi(a), height: lo(b), depth: hi(b), row_pitch: row_pitch as u32 })
+    }
 }
 
-fn layers(mip: u32) -> vk::ImageSubresourceLayers {
-    vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: mip, base_array_layer: 0, layer_count: 1 }
+pub(super) unsafe extern "system" fn copy_texture(this: *mut c_void, dst: *const CopyLocation, x: u32, y: u32, z: u32, src: *const CopyLocation, bx: *const [u32; 6]) {
+    // SAFETY: COM contract.
+    let Some((l, f)) = (unsafe { front(this) }) else { return };
+    // SAFETY: COM contract: readable locations and an optional box, copied here (they are the caller's to reuse).
+    let (Some(d), Some(s), bx) = (unsafe { dst.as_ref() }, unsafe { src.as_ref() }, unsafe { bx.as_ref() }) else { return f.fail(E_INVALIDARG) };
+    let mut p = [0; 17];
+    p[..6].copy_from_slice(&d.words());
+    p[6..12].copy_from_slice(&s.words());
+    (p[12], p[13]) = (pair(x, y), u64::from(z));
+    if let Some(b) = bx {
+        p[14..].copy_from_slice(&[pair(b[0], b[1]), pair(b[2], b[3]), pair(b[4], b[5])]);
+    }
+    log(l, f, C_COPY_TEXTURE, u32::from(bx.is_some()), &p[..if bx.is_some() { 17 } else { 14 }]);
+}
+
+/// Replays `CopyTextureRegion`.
+pub(super) fn texture(l: &List, rec: &mut Rec, arg: u32, p: &[u64]) -> Result<(), Hresult> {
+    if p.len() != if arg != 0 { 17 } else { 14 } {
+        return Err(E_INVALIDARG);
+    }
+    let (dl, sl) = (CopyLocation::from_words(&p[..6]).ok_or(E_INVALIDARG)?, CopyLocation::from_words(&p[6..12]).ok_or(E_INVALIDARG)?);
+    let bx = (arg != 0).then(|| [lo(p[14]), hi(p[14]), lo(p[15]), hi(p[15]), lo(p[16]), hi(p[16])]);
+    // SAFETY: COM contract: resource pointers the guest keeps alive until the list completes (PC rule).
+    let (Some(dr), Some(sr)) = (unsafe { res(dl.res) }, unsafe { res(sl.res) }) else { return Err(E_INVALIDARG) };
+    copy_texture_region(l, rec, (&dl, dr), (lo(p[12]), hi(p[12]), p[13] as u32), (&sl, sr), bx.as_ref())
 }
 
 /// `D3D12_TEXTURE_DATA_PITCH_ALIGNMENT` and `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT` **[A]**.
@@ -190,7 +210,6 @@ fn footprint_range(l: &List, r: &Res, fp: &CopyLocation, texel: u32, (x, y): (u3
 }
 
 fn copy_texture_region(l: &List, rec: &mut Rec, dst: (&CopyLocation, &Res), at: (u32, u32, u32), src: (&CopyLocation, &Res), bx: Option<&[u32; 6]>) -> Result<(), Hresult> {
-    let d = &l.rt.dev.device;
     let (dloc, sloc) = (Loc::new(dst.0, dst.1)?, Loc::new(src.0, src.1)?);
     // 2D only: destination z 0, box front 0 and back 1, right >= left and bottom >= top.
     if at.2 != 0 || bx.is_some_and(|b| b[2] != 0 || b[5] != 1 || b[3] < b[0] || b[4] < b[1]) {
@@ -202,9 +221,10 @@ fn copy_texture_region(l: &List, rec: &mut Rec, dst: (&CopyLocation, &Res), at: 
     if !(fits(sx, w, sw) && fits(sy, h, sh) && fits(dx, w, dw) && fits(dy, h, dh)) {
         return Err(E_INVALIDARG);
     }
-    let off = |x: u32, y: u32| Some(vk::Offset3D { x: i32::try_from(x).ok()?, y: i32::try_from(y).ok()?, z: 0 });
+    // Offsets are signed in Vulkan: each must fit an `i32`.
+    let off = |x: u32, y: u32| (i32::try_from(x).is_ok() && i32::try_from(y).is_ok()).then(|| pair(x, y));
     let (Some(src_off), Some(dst_off)) = (off(sx, sy), off(dx, dy)) else { return Err(E_INVALIDARG) };
-    let extent = vk::Extent3D { width: w, height: h, depth: 1 };
+    let extent = pair(w, h);
     let mut s = Scratch::new();
     match (&dloc, &sloc) {
         // A buffer footprint into a texture subresource, or back: the formats are the same.
@@ -223,24 +243,11 @@ fn copy_texture_region(l: &List, rec: &mut Rec, dst: (&CopyLocation, &Res), at: 
                 return Err(E_OUTOFMEMORY);
             }
             record_uses(l, rec, &s.uses[..s.n])?;
-            end_rendering(l, rec);
-            let region = vk::BufferImageCopy {
-                buffer_offset: host.offset,
-                buffer_row_length: fp.row_pitch / texel,
-                buffer_image_height: 0,
-                image_subresource: layers(*mip),
-                image_offset: img_off,
-                image_extent: extent,
-            };
-            // SAFETY: recording outside rendering; images stay in `GENERAL`; the region lies in the subresource and
-            // the buffer range lies in one live placement (both checked above).
-            unsafe {
-                if upload {
-                    d.cmd_copy_buffer_to_image(rec.cb, host.buffer, t.image.image, vk::ImageLayout::GENERAL, &[region]);
-                } else {
-                    d.cmd_copy_image_to_buffer(rec.cb, t.image.image, vk::ImageLayout::GENERAL, host.buffer, &[region]);
-                }
-            }
+            end_rendering(rec);
+            // Images stay in `GENERAL`; the region lies in the subresource and the buffer range lies in one live
+            // placement (both checked above).
+            let p = [host.buffer.as_raw(), t.image.image.as_raw(), host.offset, pair(fp.row_pitch / texel, *mip), img_off, extent];
+            rec.ops.put(OP_COPY_FOOTPRINT, u32::from(!upload), &p);
         }
         (Loc::Tex(dr, td, dm, _), Loc::Tex(sr, ts, sm, _)) => {
             if dr.desc.format != sr.desc.format {
@@ -253,70 +260,53 @@ fn copy_texture_region(l: &List, rec: &mut Rec, dst: (&CopyLocation, &Res), at: 
                 return Err(E_OUTOFMEMORY);
             }
             record_uses(l, rec, &s.uses[..s.n])?;
-            end_rendering(l, rec);
-            let region =
-                vk::ImageCopy { src_subresource: layers(*sm), src_offset: src_off, dst_subresource: layers(*dm), dst_offset: dst_off, extent };
-            // SAFETY: recording outside rendering; both images live and in `GENERAL`; both regions checked in range.
-            unsafe { d.cmd_copy_image(rec.cb, ts.image.image, vk::ImageLayout::GENERAL, td.image.image, vk::ImageLayout::GENERAL, &[region]) };
+            end_rendering(rec);
+            // Both images live and in `GENERAL`; both regions checked in range.
+            rec.ops.put(OP_COPY_IMAGE, 0, &[ts.image.image.as_raw(), td.image.image.as_raw(), pair(*sm, *dm), src_off, dst_off, extent]);
         }
         _ => return Err(E_INVALIDARG),
     }
     Ok(())
 }
 
-/// A clear of a whole image (rectangles refused), then a global barrier.
-fn clear(l: &List, rec: &mut Rec, handle: u64, rects: u32, f: impl FnOnce(&ash::Device, vk::CommandBuffer, &Res) -> bool) {
-    // SAFETY: a handle of a live heap (COM contract).
-    let r = match unsafe { view(handle) } {
-        Some(Desc::Rtv(r) | Desc::Dsv(r)) if rects == 0 => r,
-        _ => return rec.fail(E_INVALIDARG),
-    };
-    // SAFETY: views point at live resources.
-    let Some(res) = (unsafe { r.as_ref() }) else { return rec.fail(E_INVALIDARG) };
-    if !add_ext(&mut rec.ext, r, true) {
-        return rec.fail(E_OUTOFMEMORY);
-    }
-    end_rendering(l, rec);
-    if !f(&l.rt.dev.device, rec.cb, res) {
-        return rec.fail(E_INVALIDARG);
-    }
-    memory_barrier(l, rec.cb);
+/// The resource behind the view at `handle` of a whole-image clear (rectangles refused), read when the clear is
+/// called ([A] PC: the view is the caller's to rewrite afterwards).
+///
+/// # Safety
+/// `handle` is a handle of a live heap (COM contract).
+unsafe fn target(handle: u64, rects: u32) -> Option<*const Res> {
+    // SAFETY: caller contract.
+    unsafe { Heap::target(handle) }.filter(|_| rects == 0).map(|t| t.1)
 }
 
 pub(super) unsafe extern "system" fn clear_color(this: *mut c_void, handle: u64, color: *const [f32; 4], rects: u32, _r: *const c_void) {
-    let f = |l: &List, rec: &mut Rec| {
-        // SAFETY: a readable color (COM contract).
-        let Some(&c) = (unsafe { color.as_ref() }) else { return rec.fail(E_INVALIDARG) };
-        clear(l, rec, handle, rects, |d, cb, r| {
-            let Some(t) = r.texture() else { return false };
-            let range = t.image.subresource_range(0, 1);
-            // SAFETY: recording outside rendering; the image is in `GENERAL` with `TRANSFER_DST` usage.
-            unsafe { d.cmd_clear_color_image(cb, t.image.image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: c }, &[range]) };
-            true
-        });
-    };
     // SAFETY: COM contract.
-    unsafe { with(this, f) };
+    let Some((l, f)) = (unsafe { front(this) }) else { return };
+    // SAFETY: a readable color and a handle of a live heap (COM contract).
+    let (Some(c), Some(r)) = (unsafe { color.as_ref() }, unsafe { target(handle, rects) }) else { return f.fail(E_INVALIDARG) };
+    let c = c.map(f32::to_bits);
+    log(l, f, C_CLEAR_COLOR, 0, &[r as u64, pair(c[0], c[1]), pair(c[2], c[3])]);
 }
 
 pub(super) unsafe extern "system" fn clear_depth(this: *mut c_void, handle: u64, flags: u32, depth: f32, stencil: u8, rects: u32, _r: *const c_void) {
-    let f = |l: &List, rec: &mut Rec| {
-        clear(l, rec, handle, rects, |d, cb, r| {
-            let Some(t) = r.texture() else { return false };
-            let mut aspect = vk::ImageAspectFlags::empty();
-            if flags & 1 != 0 {
-                aspect |= vk::ImageAspectFlags::DEPTH;
-            }
-            if aspect.is_empty() {
-                return false;
-            }
-            let range = vk::ImageSubresourceRange { aspect_mask: aspect, ..t.image.subresource_range(0, 1) };
-            let v = vk::ClearDepthStencilValue { depth, stencil: u32::from(stencil) };
-            // SAFETY: recording outside rendering; a depth image in `GENERAL` with `TRANSFER_DST` usage.
-            unsafe { d.cmd_clear_depth_stencil_image(cb, t.image.image, vk::ImageLayout::GENERAL, &v, &[range]) };
-            true
-        });
-    };
     // SAFETY: COM contract.
-    unsafe { with(this, f) };
+    let Some((l, f)) = (unsafe { front(this) }) else { return };
+    // SAFETY: a handle of a live heap (COM contract).
+    let Some(r) = (unsafe { target(handle, rects) }) else { return f.fail(E_INVALIDARG) };
+    log(l, f, C_CLEAR_DEPTH, flags, &[r as u64, pair(depth.to_bits(), u32::from(stencil))]);
+}
+
+/// Replays a clear of the whole image of `r`, then a global barrier. `f` emits the clear of the texture.
+pub(super) fn clear(rec: &mut Rec, r: *const Res, f: impl FnOnce(&mut Rec, &Texture) -> bool) -> Result<(), Hresult> {
+    // SAFETY: views point at resources the guest keeps alive until the list completes (PC rule).
+    let t = unsafe { r.as_ref() }.and_then(Res::texture).ok_or(E_INVALIDARG)?;
+    if !add_ext(&mut rec.ext, r, true) {
+        return Err(E_OUTOFMEMORY);
+    }
+    end_rendering(rec);
+    if !f(rec, t) {
+        return Err(E_INVALIDARG);
+    }
+    memory_barrier(rec);
+    Ok(())
 }

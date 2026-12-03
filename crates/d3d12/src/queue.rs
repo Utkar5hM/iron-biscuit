@@ -9,6 +9,7 @@ use crate::com::{
     child_iids, query_interface,
 };
 use crate::descriptors::Heap;
+use crate::list::ops::Stream;
 use crate::list::{Allocator, List, Rec};
 use crate::resource::{Place, Res, ResKind, Texture};
 use crate::rt::{Config, Runtime, Section, Stats, Teardown, lock};
@@ -50,6 +51,8 @@ pub const BIND_Q: QueueId = match QueueId::new(7) {
 const RING_BYTES: u64 = 8 << 20;
 /// Longest upload run.
 const MAX_RUN: u32 = 64;
+/// Encode times kept for the report's percentiles.
+const ENCODE_SAMPLES: usize = 1 << 16;
 /// Longest present acquire (a bounded CPU wait taken with the owner unlocked; a timeout drops the frame).
 const ACQUIRE_NS: u64 = 1_000_000_000;
 
@@ -179,8 +182,17 @@ pub struct Owner {
     swapchain: Option<Swapchain>,
     first_page: u32,
     up: RecordList,
+    /// The command buffers of one submission's lists in order, those of them the owner began, and which take the
+    /// alias barrier.
     segs: Vec<vk::CommandBuffer>,
+    owned: Vec<vk::CommandBuffer>,
+    before: Vec<u32>,
     barriers: Vec<u32>,
+    /// What the deferred lists cost the submission path (spec 21 R6): nanoseconds of replay and of encoding per
+    /// submission with lists (the first `ENCODE_SAMPLES`), and over all of them the sums, the submissions, the
+    /// rendering instances merged and the command buffers begun.
+    times: [Vec<u32>; 2],
+    encode: [u64; 5],
     /// Latest acquire per queue, used to seed waits on new or reused queues of its family.
     acquires: RetireAt,
     /// A Vulkan failure left state that cannot be undone ([`Stats::fatal`]): all GPU work is refused.
@@ -283,7 +295,11 @@ impl Owner {
             first_page: first.number(),
             up: RecordList::new(),
             segs: Vec::new(),
+            owned: Vec::new(),
+            before: Vec::new(),
             barriers: Vec::new(),
+            times: [Vec::with_capacity(ENCODE_SAMPLES), Vec::with_capacity(ENCODE_SAMPLES)],
+            encode: [0; 5],
             acquires: RetireAt::NOW,
             broken: false,
         })
@@ -517,38 +533,39 @@ impl Owner {
     }
 
     /// `ExecuteCommandLists` on queue `qi` (spec 19 C6, D5). Every list either runs whole or is refused whole, and
-    /// every refusal is counted. A list is refused when it is not closed cleanly, is of another type, appears twice in
-    /// the call, still runs from an earlier execution, or names buffers its allocator's `Reset` recycled.
+    /// every refusal is counted. A list is refused when it is not closed cleanly, holds a refused call, is of another
+    /// type, appears twice in the call, still runs from an earlier execution, or names buffers its allocator's
+    /// `Reset` recycled.
     pub fn execute(&mut self, rt: &Runtime, qi: usize, lists: &[&List]) {
         let _submit = Section::enter(Section::SUBMIT, &rt.stats);
         self.poll(rt);
         let mut pinned: Vec<&Allocator> = Vec::with_capacity(lists.len());
-        let mut cand: Vec<(&List, &Rec)> = Vec::with_capacity(lists.len());
+        let mut cand: Vec<&List> = Vec::with_capacity(lists.len());
         if let Some(q) = self.queues.get(qi).filter(|_| !self.broken) {
             for (i, &l) in lists.iter().enumerate() {
                 if lists[..i].iter().any(|&p| std::ptr::eq(p, l)) {
                     continue;
                 }
                 // SAFETY: owner lock held; every claim is ended below.
-                let Some(r) = (unsafe { l.claim() }) else { continue };
+                let Some(f) = (unsafe { l.claim() }) else { continue };
                 let last = l.last_exec();
-                let a = (r.closed && r.error == S_OK && l.kind == q.kind && last.value <= self.done.get(last.queue))
-                    .then(|| r.allocator())
-                    .flatten()
-                    .filter(|a| a.pin(r.generation));
-                let Some(a) = a else {
+                let ok = f.error == S_OK && l.kind == q.kind && last.value <= self.done.get(last.queue);
+                // A direct list names command buffers of its allocator: pinned against that allocator's `Reset`. A
+                // deferred list names nothing of it (the owner never reads its allocator).
+                let pin = (ok && f.direct).then(|| f.allocator().filter(|a| a.pin(f.generation))).flatten();
+                if !ok || (f.direct && pin.is_none()) {
                     l.unclaim();
                     continue;
-                };
-                pinned.push(a);
-                cand.push((l, r));
+                }
+                pinned.extend(pin);
+                cand.push(l);
             }
         }
         let executed = if cand.is_empty() { 0 } else { self.submit_lists(rt, qi, &cand) };
         for a in pinned {
             a.unpin();
         }
-        for (l, _) in cand {
+        for l in cand {
             l.unclaim();
         }
         for _ in executed..lists.len() {
@@ -558,7 +575,7 @@ impl Owner {
 
     /// Steps 2 to 6 of D5 for the candidate lists; returns how many were submitted. Every command buffer is recorded
     /// and ended before the first release half is submitted, so a refusal before that leaves no trace on the GPU.
-    fn submit_lists(&mut self, rt: &Runtime, qi: usize, cand: &[(&List, &Rec)]) -> usize {
+    fn submit_lists(&mut self, rt: &Runtime, qi: usize, lists: &[&List]) -> usize {
         let (qid, family) = (self.queues[qi].id, self.queues[qi].family);
         // Step 2: binds in order. One that cannot apply stays queued with every later one, and the lists that touch
         // `W` wait for a later boundary (refused): they would read the old mapping.
@@ -584,6 +601,12 @@ impl Owner {
             regions.push(vk::BufferCopy::default().src_offset(span.offset).dst_offset(dst).size(len));
         }
         blocked |= regions.len() < b.uploads().len();
+        // The recordings. A deferred list is replayed here (spec 21 R6): after this boundary's binds, so its alias
+        // tags and placements are the ones this submission runs with. A refused call refuses its list (C6).
+        let from = std::time::Instant::now();
+        // SAFETY: every list is claimed by `execute` until this returns, and each appears once.
+        let cand: Vec<(&List, &Rec)> = lists.iter().map(|&l| (l, unsafe { l.recording() })).collect();
+        let replay_ns = from.elapsed().as_nanos() as u64;
         let touches_w = |r: &Rec| r.rl.runs() > 0;
         // Step 3: merge, refusing lists whose barrier lands inside a segment (D3) and merging again without them.
         // `stale` stamps descriptor slots with `seq` (I9), so the attempt consumes it whatever happens next: a stamp
@@ -591,7 +614,7 @@ impl Owner {
         // pinning its slots until some later accepted submission happens to reuse the number.
         let seq = self.seq + 1;
         self.seq = seq;
-        let mut keep: Vec<usize> = (0..cand.len()).filter(|&i| !(blocked && touches_w(cand[i].1))).collect();
+        let mut keep: Vec<usize> = (0..cand.len()).filter(|&i| cand[i].1.error == S_OK && !(blocked && touches_w(cand[i].1))).collect();
         let batch = loop {
             let mut rls: Vec<&RecordList> = Vec::with_capacity(keep.len() + 1);
             rls.push(&self.up);
@@ -611,7 +634,7 @@ impl Owner {
             let mut drop_list = None;
             let mut base = vec![0u32; keep.len() + 1];
             for (k, &i) in keep.iter().enumerate() {
-                base[k + 1] = base[k] + if merge.refused(k as u32 + 1) { 0 } else { cand[i].1.segs.len() as u32 };
+                base[k + 1] = base[k] + if merge.refused(k as u32 + 1) { 0 } else { cand[i].1.heads.len() as u32 };
             }
             for s in &merge.syncs {
                 if s.list == 0 || merge.refused(s.list) || s.result != Ok(DrawSync { barrier: true }) {
@@ -719,17 +742,43 @@ impl Owner {
                 }
             }
         }
-        // SAFETY: `pre` was begun by `cb`.
-        let Some(pre) = pre.filter(|&pre| unsafe { d.end_command_buffer(pre) }.is_ok() || { q.spare.push(pre); false }) else {
+        // The lists (spec 21 R6): the deferred ones are encoded here from their host ops, after `pre`'s own commands in
+        // `pre` itself or, when a segment takes the alias barrier, in buffers of their own (`pre`, lists, barrier,
+        // lists: the order `submit_segments` builds); a direct list's buffers go in as they are. Timed: this is the
+        // driver cost a deferred list's recording does not pay.
+        let from = std::time::Instant::now();
+        self.segs.clear();
+        self.before.clear();
+        let streams = accepted.iter().map(|(_, r)| if r.cbs.is_empty() { Stream::Deferred(&r.ops) } else { Stream::Encoded(&r.cbs) });
+        let fold = pre.filter(|_| self.barriers.is_empty()).unwrap_or_default();
+        let out = (&mut self.segs, &mut self.owned, &mut self.before);
+        let merged = pre.and_then(|_| crate::list::ops::encode(rt, fold, streams, &self.barriers, || q.cb(d), out));
+        // SAFETY: `pre` was begun by `cb` and the encoder left it outside rendering.
+        let ended = pre.filter(|&pre| merged.is_some() && unsafe { d.end_command_buffer(pre) }.is_ok());
+        let (Some(pre), Some(merged)) = (ended, merged) else {
+            q.spare.extend(pre);
+            q.spare.append(&mut self.owned);
             give_back(&mut self.queues, &rel);
             abandon_ring(&mut self.ring, &self.done);
             return 0;
         };
+        if !accepted.is_empty() {
+            let ns = [replay_ns, from.elapsed().as_nanos() as u64];
+            for (samples, ns) in self.times.iter_mut().zip(ns) {
+                if samples.len() < ENCODE_SAMPLES {
+                    samples.push(ns.min(u64::from(u32::MAX)) as u32);
+                }
+            }
+            for (total, n) in self.encode.iter_mut().zip([ns[0], ns[1], 1, merged, self.owned.len() as u64]) {
+                *total += n;
+            }
+        }
         // Step 4: release halves. A failure after the first leaves ownership split between families: fatal.
         let released = match submit_releases(&mut self.queues, &rel) {
             Ok(r) => r,
             Err(sent) => {
                 self.queues[qi].spare.push(pre);
+                self.queues[qi].spare.append(&mut self.owned);
                 if sent > 0 {
                     self.fail(rt);
                 }
@@ -738,16 +787,13 @@ impl Owner {
             }
         };
         // Step 5.
-        self.segs.clear();
-        for (_, r) in &accepted {
-            self.segs.extend_from_slice(&r.segs);
-        }
         let q = &mut self.queues[qi];
         let point = Point { queue: qid, value: q.tl.peek_next() };
         let all = waits.merge(released).merge(q.waits);
         // SAFETY: every buffer ended outside rendering, allocated for this queue's family; timelines are registered.
-        if unsafe { q.sub.submit_segments(&[pre], &self.segs, &self.barriers, &all, &[], point) }.is_err() {
+        if unsafe { q.sub.submit_segments(&[pre], &self.segs, &self.before, &all, &[], point) }.is_err() {
             q.spare.push(pre);
+            q.spare.append(&mut self.owned);
             drop(batch);
             abandon_ring(&mut self.ring, &self.done);
             if !xf.is_empty() {
@@ -760,6 +806,9 @@ impl Owner {
         q.last = point;
         q.waits = RetireAt::NOW;
         q.retire(pre, point);
+        for cb in self.owned.drain(..) {
+            q.retire(cb, point);
+        }
         self.ring.close(RetireAt::NOW.after(point));
         batch.finish(point, &mut self.table);
         for p in &host_writes {
@@ -778,7 +827,8 @@ impl Owner {
         }
         b.ack_uploads(regions.len());
         for (l, r) in &accepted {
-            if let Some(a) = r.allocator() {
+            // Only a direct list ran buffers of its allocator.
+            if let Some(a) = r.allocator().filter(|_| !r.cbs.is_empty()) {
                 a.last[qid.index()].fetch_max(point.value, Ordering::AcqRel);
             }
             l.executed(point);
@@ -1025,6 +1075,19 @@ impl Owner {
         }
         let _ = sc.present(&mut self.queues[qi].sub, frame);
         E_FAIL
+    }
+
+    /// What the deferred lists cost the submission path (spec 21 R6), over the submissions with lists: replay
+    /// `[p50, p99, total]` nanoseconds, encode `[p50, p99, total]` nanoseconds, then those submissions, the rendering
+    /// instances merged and the command buffers begun beyond `pre`.
+    pub fn encode_report(&mut self) -> [u64; 9] {
+        let [replay, encode] = &mut self.times;
+        let at = |v: &mut Vec<u32>, p: usize| {
+            v.sort_unstable();
+            v.get((v.len() * p).div_ceil(100).saturating_sub(1)).map_or(0, |&v| u64::from(v))
+        };
+        let [replay_total, encode_total, n, merged, cbs] = self.encode;
+        [at(replay, 50), at(replay, 99), replay_total, at(encode, 50), at(encode, 99), encode_total, n, merged, cbs]
     }
 
     /// Leaks per class after the GPU idled and the graveyard drained (uninstall).
