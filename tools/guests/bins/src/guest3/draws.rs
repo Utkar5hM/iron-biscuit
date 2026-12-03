@@ -219,15 +219,18 @@ impl Recorder {
         Ok(())
     }
 
-    /// Stops the recording thread and closes its handles.
+    /// Stops the recording thread and closes its handles. A thread that does not join may still run guest code: its
+    /// handles and everything it records with stay as they are, and the entry reports [`RESULT_STRANDED`].
     pub fn stop(self) -> Result<(), Failed> {
         QUIT.store(1, SeqCst);
         d3d::SetEvent(self.start);
-        let joined = d3d::WaitForSingleObject(self.thread, WAIT_MS) == 0;
+        if d3d::WaitForSingleObject(self.thread, WAIT_MS) != 0 {
+            crate::STRANDED.store(1, SeqCst);
+            ensure!(false);
+        }
         for h in [self.thread, self.start, self.done] {
             d3d::CloseHandle(h);
         }
-        ensure!(joined);
         Ok(())
     }
 }
