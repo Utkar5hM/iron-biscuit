@@ -127,6 +127,11 @@ impl BoundBuffer {
         Self::create(dev, bytes, memory_type, usage(), families)
     }
 
+    /// As [`BoundBuffer::with_usage`], `CONCURRENT` over `families` when it names two or more.
+    pub fn shared_usage(dev: &Device, bytes: u64, memory_type: u32, usage: vk::BufferUsageFlags, families: &[u32]) -> Result<Self> {
+        Self::create(dev, bytes, memory_type, usage, families)
+    }
+
     fn create(dev: &Device, bytes: u64, memory_type: u32, usage: vk::BufferUsageFlags, families: &[u32]) -> Result<Self> {
         if memory_type >= dev.memory.memory_type_count || memory_type >= 32 {
             return Err(Error::Invalid("memory type index out of range"));

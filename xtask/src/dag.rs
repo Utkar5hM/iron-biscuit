@@ -12,6 +12,7 @@
 //! - `biscuit-loader`: no workspace crate; `biscuit-os`: only `biscuit-mem` and `biscuit-loader`;
 //!   `biscuit-svc`: only `biscuit-os` (spec 17 §1);
 //! - `biscuit-d3d12`: only `biscuit-mem`, `biscuit-frame`, `biscuit-gpu`, `biscuit-lift`, and `biscuit-os` (spec 19 §1);
+//! - `biscuit-storage`: only `biscuit-mem`, `biscuit-stream`, `biscuit-gpu` and `biscuit-os` (spec 21 §1);
 //! - no crate in `crates/` depends on `biscuit-bind`, on anything under `tools/`, or on `xtask`.
 //!
 //! Crates not listed above (future upper crates) get only the last rule.
@@ -31,6 +32,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("biscuit-os", &["biscuit-mem", "biscuit-loader"]),
     ("biscuit-svc", &["biscuit-os"]),
     ("biscuit-d3d12", &["biscuit-mem", "biscuit-frame", "biscuit-gpu", "biscuit-lift", "biscuit-os"]),
+    ("biscuit-storage", &["biscuit-mem", "biscuit-stream", "biscuit-gpu", "biscuit-os"]),
 ];
 
 /// One dependency entry: its key, its effective package name and its `path`, when it has one.
@@ -303,6 +305,15 @@ mod tests {
         assert!(check(&crate_with("biscuit-d3d12", &allowed)).is_empty());
         for forbidden in ["biscuit-svc", "biscuit-loader", "biscuit-stream"] {
             assert_eq!(check(&crate_with("biscuit-d3d12", &[forbidden])).len(), 1, "{forbidden}");
+        }
+    }
+
+    #[test]
+    fn storage_row() {
+        let allowed = ["biscuit-mem", "biscuit-stream", "biscuit-gpu", "biscuit-os"];
+        assert!(check(&crate_with("biscuit-storage", &allowed)).is_empty());
+        for forbidden in ["biscuit-d3d12", "biscuit-frame", "biscuit-lift", "biscuit-loader", "biscuit-svc"] {
+            assert_eq!(check(&crate_with("biscuit-storage", &[forbidden])).len(), 1, "{forbidden}");
         }
     }
 }
