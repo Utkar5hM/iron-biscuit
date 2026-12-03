@@ -12,14 +12,14 @@
 //! (compare-and-swap, never a wait); a violation is `E_INVALIDARG` / counted, not undefined behaviour.
 
 use crate::com::{
-    Com, E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, Guid, Hresult, IID_COMMAND_ALLOCATOR, IID_COMMAND_LIST, IID_GRAPHICS_COMMAND_LIST, IID_PAGEABLE, Interface, S_OK,
+    Com, E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, Guid, Hresult, IID_COMMAND_LIST, IID_GRAPHICS_COMMAND_LIST, Interface, S_OK,
     child_iids,
 };
 use crate::descriptors::{Desc, Heap, INCREMENT, TYPE_SAMPLER};
 use crate::pso::{Pso, RootData, Targets, Used};
 use crate::queue::{Grave, bury};
 use crate::rootsig::VERTEX_SLOTS;
-use crate::rt::{Descriptors, HostRange, Runtime, Stats, is_depth, texel_bytes};
+use crate::rt::{Descriptors, HostRange, Runtime, Section, Stats, is_depth, texel_bytes};
 use crate::resource::{HEAP_READBACK, Res, Texture};
 use ash::vk;
 use biscuit_frame::record::{RecordCaps, RecordList};
@@ -28,11 +28,14 @@ use biscuit_gpu::constants::PushTarget;
 use biscuit_gpu::heap::root::{RootParam, RootSlot};
 use biscuit_gpu::heap::{MAX_PUSH_WRITES, PushInfo, PushWrite};
 use biscuit_gpu::{DescKind, GuestQueue, PipelineState};
-use biscuit_mem::timeline::{MAX_QUEUES, Point, QueueId};
+use biscuit_mem::timeline::{Point, QueueId};
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+
+mod alloc;
+pub use alloc::{Allocator, create_allocator};
 
 /// Most image and `H` uses one list records (beyond them the list is `E_OUTOFMEMORY`).
 pub const MAX_EXT: usize = 512;
@@ -46,110 +49,6 @@ pub struct Ext {
     pub res: *const Res,
     /// Written.
     pub write: bool,
-}
-
-/// `ID3D12CommandAllocator`: one command pool, its buffers, and the points of its last executions.
-pub struct Allocator {
-    /// The runtime.
-    pub rt: Arc<Runtime>,
-    /// List type.
-    pub kind: GuestQueue,
-    pool: vk::CommandPool,
-    recording: AtomicBool,
-    cbs: UnsafeCell<(Vec<vk::CommandBuffer>, Vec<vk::CommandBuffer>)>,
-    /// Last submitted value per queue id that executed one of its lists (owner writes).
-    pub last: [AtomicU64; MAX_QUEUES],
-}
-
-// SAFETY: `cbs` is touched only by the thread that won `recording` (list recording) or by `Reset` while nobody
-// records (checked with the same flag); everything else is immutable or atomic.
-unsafe impl Sync for Allocator {}
-
-impl Allocator {
-    /// A command buffer from the pool (reused after `Reset`), begun.
-    fn take(&self) -> Option<vk::CommandBuffer> {
-        // SAFETY: the caller is the thread that holds `recording` (see the `Sync` note).
-        let (free, used) = unsafe { &mut *self.cbs.get() };
-        let cb = match free.pop() {
-            Some(cb) => cb,
-            None => {
-                let info = vk::CommandBufferAllocateInfo::default().command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1);
-                // SAFETY: the pool is live and externally synchronized by the `recording` flag.
-                unsafe { self.rt.dev.device.allocate_command_buffers(&info) }.ok()?.pop()?
-            }
-        };
-        used.push(cb);
-        let begin = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        // SAFETY: a buffer of this pool in the initial state (fresh or after a pool reset).
-        unsafe { self.rt.dev.device.begin_command_buffer(cb, &begin) }.ok()?;
-        Some(cb)
-    }
-
-    fn idle(&self) -> bool {
-        (0..MAX_QUEUES as u8).all(|q| {
-            let value = self.last[q as usize].load(Ordering::Acquire);
-            QueueId::new(q).is_none_or(|queue| self.rt.completed(Point { queue, value }))
-        })
-    }
-}
-
-impl Interface for Allocator {
-    const NAME: &'static str = "ID3D12CommandAllocator";
-    const TRAP: usize = 2;
-    const IIDS: &'static [Guid] = child_iids!(IID_PAGEABLE, IID_COMMAND_ALLOCATOR);
-    fn vtable() -> &'static [usize] {
-        static V: OnceLock<Box<[usize]>> = OnceLock::new();
-        crate::com::build::<Self, 2>(&V, 9, &[(8, alloc_reset as *const () as usize)])
-    }
-    fn last_release(obj: Box<Com<Self>>) {
-        let rt = obj.body.rt.clone();
-        bury(&rt, Grave::Allocator(obj));
-    }
-}
-
-impl Drop for Allocator {
-    fn drop(&mut self) {
-        // The graveyard drops it once every execution retired.
-        // SAFETY: no buffer of the pool is pending or recording.
-        unsafe { self.rt.dev.device.destroy_command_pool(self.pool, None) };
-    }
-}
-
-unsafe extern "system" fn alloc_reset(this: *mut c_void) -> Hresult {
-    // SAFETY: COM contract.
-    let Some(a) = (unsafe { Com::<Allocator>::from(this) }) else { return E_INVALIDARG };
-    let a = &a.body;
-    if a.recording.swap(true, Ordering::Acquire) {
-        return E_FAIL;
-    }
-    let hr = if a.idle() {
-        // SAFETY: no list records (flag held) and every execution completed: no buffer is pending.
-        let ok = unsafe { a.rt.dev.device.reset_command_pool(a.pool, vk::CommandPoolResetFlags::empty()) }.is_ok();
-        // SAFETY: flag held.
-        let (free, used) = unsafe { &mut *a.cbs.get() };
-        free.append(used);
-        if ok { S_OK } else { E_FAIL }
-    } else {
-        E_FAIL
-    };
-    a.recording.store(false, Ordering::Release);
-    hr
-}
-
-/// `CreateCommandAllocator` body.
-pub fn create_allocator(rt: &Arc<Runtime>, kind: GuestQueue) -> Result<*mut c_void, Hresult> {
-    let family = rt.dev.guest_queue(kind).family;
-    let info = vk::CommandPoolCreateInfo::default().queue_family_index(family);
-    // SAFETY: valid create info; destroyed by `Drop`.
-    let pool = unsafe { rt.dev.device.create_command_pool(&info, None) }.map_err(|_| E_OUTOFMEMORY)?;
-    Ok(Com::create(Allocator {
-        rt: rt.clone(),
-        kind,
-        pool,
-        recording: AtomicBool::new(false),
-        cbs: UnsafeCell::new((Vec::new(), Vec::new())),
-        last: Default::default(),
-    }))
 }
 
 /// Root arguments of one bind point.
@@ -186,6 +85,8 @@ pub struct Rec {
     pub error: Hresult,
     /// `Close` succeeded.
     pub closed: bool,
+    /// The allocator's generation when recording began (a later allocator `Reset` refuses the list).
+    pub generation: u64,
     cb: vk::CommandBuffer,
     rendering: bool,
     gfx: Bind,
@@ -217,6 +118,7 @@ impl Rec {
             n_heaps: 0,
             error: S_OK,
             closed: false,
+            generation: 0,
             cb: vk::CommandBuffer::null(),
             rendering: false,
             gfx: Bind::new(),
@@ -295,6 +197,8 @@ pub struct List {
     pub kind: GuestQueue,
     busy: AtomicBool,
     rec: UnsafeCell<Rec>,
+    /// The latest execution of the current recording, packed `queue << 56 | value` (0: none).
+    exec: AtomicU64,
 }
 
 // SAFETY: `rec` is reached only by the thread that wins `busy` (recording calls) or by the owner under its lock while
@@ -312,6 +216,17 @@ impl List {
     pub unsafe fn rec(&self) -> Option<&Rec> {
         // SAFETY: caller contract, checked with `busy`.
         (!self.busy.load(Ordering::Acquire)).then(|| unsafe { &*self.rec.get() })
+    }
+
+    /// Owner: the point of the current recording's latest execution (value 0: never executed).
+    pub fn last_exec(&self) -> Point {
+        let v = self.exec.load(Ordering::Acquire);
+        Point { queue: QueueId::new((v >> 56) as u8).unwrap_or(QueueId::MAIN), value: v & ((1 << 56) - 1) }
+    }
+
+    /// Owner: records that the current recording was submitted at `p`.
+    pub fn executed(&self, p: Point) {
+        self.exec.store(u64::from(p.queue.index() as u8) << 56 | p.value, Ordering::Release);
     }
 }
 
@@ -379,7 +294,10 @@ unsafe fn with(this: *mut c_void, f: impl FnOnce(&List, &mut Rec)) {
     // SAFETY: `busy` gives this thread exclusive access.
     let rec = unsafe { &mut *l.rec.get() };
     if !rec.closed && rec.error == S_OK && !rec.cb.is_null_handle() {
+        let _recording = Section::enter(Section::RECORD, &l.rt.stats);
         f(l, rec);
+    } else {
+        Stats::bump(&l.rt.stats.calls_skipped);
     }
     l.busy.store(false, Ordering::Release);
 }
@@ -408,6 +326,8 @@ fn begin(l: &List, rec: &mut Rec, alloc: *mut c_void, pso: *mut c_void) -> Hresu
     }
     a.add_ref();
     rec.alloc = std::ptr::from_ref(a);
+    rec.generation = a.body.generation();
+    l.exec.store(0, Ordering::Release);
     // SAFETY: COM contract: null or a pipeline pointer.
     rec.pso = unsafe { Com::<Pso>::from(pso) }.map_or(std::ptr::null(), std::ptr::from_ref);
     match a.body.take() {
@@ -424,7 +344,7 @@ fn begin(l: &List, rec: &mut Rec, alloc: *mut c_void, pso: *mut c_void) -> Hresu
 
 /// `CreateCommandList` body: a list in the recording state.
 pub fn create_list(rt: &Arc<Runtime>, kind: GuestQueue, alloc: *mut c_void, pso: *mut c_void) -> Result<*mut c_void, Hresult> {
-    let obj = Com::create(List { rt: rt.clone(), kind, busy: AtomicBool::new(false), rec: UnsafeCell::new(Rec::new()) });
+    let obj = Com::create(List { rt: rt.clone(), kind, busy: AtomicBool::new(false), rec: UnsafeCell::new(Rec::new()), exec: AtomicU64::new(0) });
     // SAFETY: just created, not shared yet.
     let Some(l) = (unsafe { Com::<List>::from(obj) }) else { return Err(E_INVALIDARG) };
     // SAFETY: not shared yet: this thread has exclusive access.
@@ -626,6 +546,7 @@ fn resolve(l: &List, rec: &mut Rec, compute: bool, s: &mut Scratch) -> Result<Bo
     let mut state = rt.compiler.poll(pso.id);
     if state == PipelineState::Pending {
         Stats::bump(&rt.stats.record_pso_waits);
+        crate::rt::cpu_wait();
         state = rt.compiler.wait(pso.id);
     }
     let PipelineState::Ready(pipeline) = state else { return Err(E_INVALIDARG) };

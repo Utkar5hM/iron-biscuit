@@ -11,7 +11,7 @@ use crate::com::{
 use crate::descriptors::Heap;
 use crate::list::{Allocator, List, Rec};
 use crate::resource::{Place, Res, ResKind, Texture};
-use crate::rt::{Config, Runtime, Stats, lock};
+use crate::rt::{Config, Runtime, Section, Stats, Teardown, lock};
 use crate::sync::{Fence, Reach};
 use ash::vk;
 use ash::vk::Handle;
@@ -19,11 +19,12 @@ use biscuit_frame::family::{FamilyMap, Owned, Transfer};
 use biscuit_frame::record::RecordList;
 use biscuit_frame::slots::GuestSlotTable;
 use biscuit_frame::track::{DrawSync, MergeOut, SlotWriters, Use};
+use biscuit_gpu::swapchain::Frame;
 use biscuit_gpu::{Acquire, BoundBuffer, Device, GuestQueue, Qfot, QfotRange, Slab, SparseBinder, SparseWindow, Submitter, Swapchain, Timeline};
 use biscuit_mem::page::{GuestPage, PAGE_SHIFT, PAGE_SIZE, PageTable};
 use biscuit_mem::pool::PagePool;
 use biscuit_mem::remap::{Remap, RemapError, RemapOp, Target};
-use biscuit_mem::ring::{Ring, RingError};
+use biscuit_mem::ring::Ring;
 use biscuit_mem::timeline::{Completed, Point, QueueId, RetireAt};
 use biscuit_os::Xmem;
 use std::collections::VecDeque;
@@ -42,13 +43,23 @@ pub const BIND_Q: QueueId = match QueueId::new(7) {
 const RING_BYTES: u64 = 8 << 20;
 /// Longest upload run.
 const MAX_RUN: u32 = 64;
-/// Longest present acquire (the only bounded CPU wait of the owner; a timeout drops the frame).
+/// Longest present acquire (a bounded CPU wait taken with the owner unlocked; a timeout drops the frame).
 const ACQUIRE_NS: u64 = 1_000_000_000;
 
 type S2 = vk::PipelineStageFlags2;
 type A2 = vk::AccessFlags2;
 const SRC: (S2, A2) = (S2::ALL_COMMANDS, A2::MEMORY_WRITE);
 const DST: (S2, A2) = (S2::ALL_COMMANDS, A2::from_raw(A2::MEMORY_READ.as_raw() | A2::MEMORY_WRITE.as_raw()));
+
+/// The outcome of one bind batch at a boundary.
+enum Applied {
+    /// Published (or nothing to change).
+    Done,
+    /// Nothing changed; it stays queued.
+    Deferred,
+    /// Enqueued on the GPU but not published: the runtime cannot continue.
+    Fatal,
+}
 
 /// An object whose last guest reference went away: freed once every submission made before that retired.
 pub enum Grave {
@@ -62,6 +73,8 @@ pub enum Grave {
     Allocator(Box<Com<Allocator>>),
     /// A command list.
     List(Box<Com<List>>),
+    /// A command queue: its slot becomes reusable by a queue of the same type.
+    Queue(Box<Com<Queue>>),
 }
 
 /// Hands `grave` to the owner (any thread; the owner sweeps it at its next poll). Never takes the owner lock.
@@ -86,6 +99,8 @@ pub struct GuestQ {
     pending: VecDeque<(u64, vk::CommandBuffer)>,
     /// GPU waits for the next submission (queue `Wait`).
     pub waits: RetireAt,
+    /// Its `ID3D12CommandQueue` was released: a new queue of the same type takes this slot and its timeline.
+    released: bool,
 }
 
 impl GuestQ {
@@ -159,6 +174,8 @@ pub struct Owner {
     up: RecordList,
     segs: Vec<vk::CommandBuffer>,
     barriers: Vec<u32>,
+    /// A Vulkan failure left state that cannot be undone ([`Stats::fatal`]): all GPU work is refused.
+    broken: bool,
 }
 
 // SAFETY: every raw pointer reachable from the owner (graves, tables) is only touched under the owner mutex.
@@ -219,6 +236,7 @@ impl Owner {
             up: RecordList::new(),
             segs: Vec::new(),
             barriers: Vec::new(),
+            broken: false,
         })
     }
 
@@ -237,7 +255,15 @@ impl Owner {
     }
 
     /// Adds a guest queue of `kind`; returns its index. `E_OUTOFMEMORY` past [`MAX_GUEST_QUEUES`].
+    /// A released slot of the same type is reused (its timeline keeps counting, so fence points stay ordered); a
+    /// released slot of another type is not, since its submitter and family differ (refusal seam).
     pub fn add_queue(&mut self, rt: &Runtime, kind: GuestQueue) -> Result<usize, Hresult> {
+        if let Some(i) = self.queues.iter().position(|q| q.released && q.kind == kind) {
+            let q = &mut self.queues[i];
+            q.released = false;
+            q.waits = RetireAt::NOW;
+            return Ok(i);
+        }
         let i = self.queues.len();
         if i == MAX_GUEST_QUEUES {
             return Err(E_OUTOFMEMORY);
@@ -271,6 +297,7 @@ impl Owner {
             spare: Vec::new(),
             pending: VecDeque::new(),
             waits: RetireAt::NOW,
+            released: false,
         });
         Ok(i)
     }
@@ -343,6 +370,11 @@ impl Owner {
             Grave::Place(p) => drop(p),
             Grave::Allocator(a) => drop(a),
             Grave::List(l) => drop(l),
+            Grave::Queue(q) => {
+                if let Some(g) = self.queues.get_mut(q.body.index) {
+                    g.released = true;
+                }
+            }
         }
     }
 
@@ -361,8 +393,9 @@ impl Owner {
     }
 
     /// One bind batch through `stage -> seal -> enqueue -> publish`, folding alias changes into the recorders' view
-    /// (F3). False when it must wait for a later boundary (pages in flight, pool exhausted, bind refused).
-    fn apply(&mut self, rt: &Runtime, ops: &[RemapOp]) -> bool {
+    /// (F3). `Deferred` changed nothing and waits for a later boundary (pages in flight, pool exhausted, bind refused);
+    /// `Fatal` reached the GPU but could not become the table's truth.
+    fn apply(&mut self, rt: &Runtime, ops: &[RemapOp]) -> Applied {
         for op in ops {
             if let Target::AliasOf(src) = op.to {
                 self.writers.refresh(&mut self.table, src);
@@ -370,21 +403,20 @@ impl Owner {
         }
         let tx = match self.remap.stage(ops, &mut self.pool, &self.table) {
             Ok(tx) => tx,
-            Err(RemapError::NoChange) => return true,
-            Err(_) => return false,
+            Err(RemapError::NoChange) => return Applied::Done,
+            Err(_) => return Applied::Deferred,
         };
+        let abort = |o: &mut Self| if o.remap.abort(tx, &mut o.pool, &mut o.table).is_ok() { Applied::Deferred } else { Applied::Fatal };
         if self.remap.seal(tx, &mut self.table).is_err() {
-            let _ = self.remap.abort(tx, &mut self.pool, &mut self.table);
-            return false;
+            return abort(self);
         }
         let signal = Point { queue: BIND_Q, value: self.bind_tl.peek_next() };
         if self.remap.enqueue(tx, &mut self.binder, signal).is_err() {
-            let _ = self.remap.abort(tx, &mut self.pool, &mut self.table);
-            return false;
+            return abort(self);
         }
         self.bind_tl.next_value();
         if self.remap.publish(tx, &mut self.table, &mut self.pool).is_err() {
-            return false;
+            return Applied::Fatal;
         }
         for op in ops {
             match op.to {
@@ -396,61 +428,115 @@ impl Owner {
                 _ => {}
             }
         }
-        true
+        Applied::Done
     }
 
-    /// `ExecuteCommandLists` on queue `qi` (spec 19 D5). Refused lists are skipped whole and counted.
+    /// `ExecuteCommandLists` on queue `qi` (spec 19 C6, D5). Every list either runs whole or is refused whole, and
+    /// every refusal is counted. A list is refused when it is not closed cleanly, is of another type, appears twice in
+    /// the call, still runs from an earlier execution, or names buffers its allocator's `Reset` recycled.
     pub fn execute(&mut self, rt: &Runtime, qi: usize, lists: &[&List]) {
+        let _submit = Section::enter(Section::SUBMIT, &rt.stats);
         self.poll(rt);
-        let Some(q) = self.queues.get(qi) else { return };
-        let (kind, qid, family) = (q.kind, q.id, q.family);
-        let mut recs: Vec<&Rec> = Vec::with_capacity(lists.len());
-        for l in lists {
-            // SAFETY: owner lock held; the guest does not record into a list it executes (PC rule).
-            match unsafe { l.rec() } {
-                Some(r) if r.closed && r.error == S_OK && l.kind == kind => recs.push(r),
-                _ => Stats::bump(&rt.stats.lists_refused),
+        let mut pinned: Vec<&Allocator> = Vec::with_capacity(lists.len());
+        let mut cand: Vec<(&List, &Rec)> = Vec::with_capacity(lists.len());
+        if let Some(q) = self.queues.get(qi).filter(|_| !self.broken) {
+            for (i, &l) in lists.iter().enumerate() {
+                if lists[..i].iter().any(|&p| std::ptr::eq(p, l)) {
+                    continue;
+                }
+                // SAFETY: owner lock held; the guest does not record into a list it executes (PC rule).
+                let Some(r) = (unsafe { l.rec() }).filter(|r| r.closed && r.error == S_OK && l.kind == q.kind) else { continue };
+                let last = l.last_exec();
+                if last.value > self.done.get(last.queue) {
+                    continue;
+                }
+                let Some(a) = r.allocator().filter(|a| a.pin(r.generation)) else { continue };
+                pinned.push(a);
+                cand.push((l, r));
             }
         }
-        // Step 2: binds, then the published uploads as the batch's first (synthetic) list of write uses.
+        let executed = if cand.is_empty() { 0 } else { self.submit_lists(rt, qi, &cand) };
+        for a in pinned {
+            a.unpin();
+        }
+        for _ in executed..lists.len() {
+            Stats::bump(&rt.stats.lists_refused);
+        }
+    }
+
+    /// Steps 2 to 6 of D5 for the candidate lists; returns how many were submitted. Every command buffer is recorded
+    /// and ended before the first release half is submitted, so a refusal before that leaves no trace on the GPU.
+    fn submit_lists(&mut self, rt: &Runtime, qi: usize, cand: &[(&List, &Rec)]) -> usize {
+        let (qid, family) = (self.queues[qi].id, self.queues[qi].family);
+        // Step 2: binds in order. One that cannot apply stays queued with every later one, and the lists that touch
+        // `W` wait for a later boundary (refused): they would read the old mapping.
         let mut b = rt.xmem.boundary(MAX_RUN);
+        let mut blocked = false;
         for i in 0..b.binds().len() {
-            if !self.apply(rt, &b.binds()[i]) {
-                break;
+            match self.apply(rt, &b.binds()[i]) {
+                Applied::Done => b.ack_binds(1),
+                Applied::Deferred => {
+                    blocked = true;
+                    break;
+                }
+                Applied::Fatal => {
+                    // Enqueued on the GPU but not published: never re-enqueue it.
+                    b.ack_binds(1);
+                    self.fail(rt);
+                    return 0;
+                }
             }
-            b.ack_binds(1);
         }
+        // Published uploads: ring space, bytes and the synthetic list of write uses, before any merge. An upload
+        // that does not fit stays published for a later boundary and blocks `W` lists like a deferred bind. Behind a
+        // deferred bind none is copied: it could land in a slot that bind is about to replace.
         self.up.clear();
-        let mut n_up = 0;
-        for u in b.uploads() {
+        let mut regions: Vec<vk::BufferCopy> = Vec::with_capacity(b.uploads().len());
+        for u in b.uploads().iter().filter(|_| !blocked) {
+            let len = u64::from(u.pages) * PAGE_SIZE;
+            let Ok(span) = self.ring.reserve(len, 256) else { break };
+            // SAFETY: `u.src` is readable for `len` bytes while the boundary lives.
+            let bytes = unsafe { std::slice::from_raw_parts(u.src, len as usize) };
             let va = u64::from(u.page.number()) << PAGE_SHIFT;
-            if self.up.record(&[Use::write(va, u64::from(u.pages) * PAGE_SIZE)], &rt.aliases).is_err() {
+            // SAFETY: the span lies in the mapped ring; earlier GPU reads of it retired (ring contract).
+            if unsafe { self.ring_mem.write(span.offset, bytes) }.is_err() || self.up.record(&[Use::write(va, len)], &rt.aliases).is_err() {
                 break;
             }
-            n_up += 1;
+            let dst = (u64::from(u.page.number()) - u64::from(self.first_page)) * PAGE_SIZE;
+            regions.push(vk::BufferCopy::default().src_offset(span.offset).dst_offset(dst).size(len));
         }
+        blocked |= regions.len() < b.uploads().len();
+        let touches_w = |r: &Rec| r.rl.runs() > 0;
         // Step 3: merge, refusing lists whose barrier lands inside a segment (D3) and merging again without them.
         let seq = self.seq + 1;
-        let mut keep: Vec<usize> = (0..recs.len()).collect();
+        let mut keep: Vec<usize> = (0..cand.len()).filter(|&i| !(blocked && touches_w(cand[i].1))).collect();
         let batch = loop {
             let mut rls: Vec<&RecordList> = Vec::with_capacity(keep.len() + 1);
             rls.push(&self.up);
-            rls.extend(keep.iter().map(|&i| &recs[i].rl));
-            let stale = |li: u32, _: &RecordList| li > 0 && keep.get(li as usize - 1).is_some_and(|&i| stale(recs[i], seq));
+            rls.extend(keep.iter().map(|&i| &cand[i].1.rl));
+            let stale = |li: u32, _: &RecordList| li > 0 && keep.get(li as usize - 1).is_some_and(|&i| stale(cand[i].1, seq));
             let batch = self.writers.merge_recorded(qid, family as u8, &rls, &self.table, &self.remap, &rt.aliases, &self.families, stale, &mut self.merge);
             let merge = &self.merge;
+            if merge.refused(0) && !regions.is_empty() {
+                // The uploads cannot run now: they stay published, and the `W` lists go with them.
+                drop(batch);
+                regions.clear();
+                self.up.clear();
+                keep.retain(|&i| !touches_w(cand[i].1));
+                continue;
+            }
             self.barriers.clear();
             let mut drop_list = None;
             let mut base = vec![0u32; keep.len() + 1];
             for (k, &i) in keep.iter().enumerate() {
-                base[k + 1] = base[k] + if merge.refused(k as u32 + 1) { 0 } else { recs[i].segs.len() as u32 };
+                base[k + 1] = base[k] + if merge.refused(k as u32 + 1) { 0 } else { cand[i].1.segs.len() as u32 };
             }
             for s in &merge.syncs {
                 if s.list == 0 || merge.refused(s.list) || s.result != Ok(DrawSync { barrier: true }) {
                     continue;
                 }
                 let k = s.list as usize - 1;
-                match recs[keep[k]].heads.iter().position(|&h| h == s.command) {
+                match cand[keep[k]].1.heads.iter().position(|&h| h == s.command) {
                     Some(seg) => self.barriers.push(base[k] + seg as u32),
                     None => {
                         drop_list = Some(k);
@@ -462,7 +548,6 @@ impl Owner {
                 Some(k) => {
                     drop(batch);
                     keep.remove(k);
-                    Stats::bump(&rt.stats.lists_refused);
                 }
                 None => break batch,
             }
@@ -470,22 +555,19 @@ impl Owner {
         self.barriers.sort_unstable();
         self.barriers.dedup();
         let merge = &self.merge;
-        let accepted: Vec<&Rec> = keep.iter().enumerate().filter(|&(k, _)| !merge.refused(k as u32 + 1)).map(|(_, &i)| recs[i]).collect();
-        for _ in accepted.len()..keep.len() {
-            Stats::bump(&rt.stats.lists_refused);
-        }
-        if merge.refused(0) {
-            n_up = 0;
-        }
-        if accepted.is_empty() && n_up == 0 {
-            return;
+        let accepted: Vec<(&List, &Rec)> = keep.iter().enumerate().filter(|&(k, _)| !merge.refused(k as u32 + 1)).map(|(_, &i)| cand[i]).collect();
+        if accepted.is_empty() && regions.is_empty() {
+            abandon_ring(&mut self.ring, &self.done);
+            return 0;
         }
         let mut waits = batch.wait(&self.remap);
         // Images: first use initializes the layout; another family's image needs a transfer. `H` writes (READBACK
         // destinations): the placement's last writes on any queue.
         let mut imgs: Vec<&Texture> = Vec::new();
         let mut host_writes: Vec<&Place> = Vec::new();
-        for r in &accepted {
+        let mut readbacks = 0;
+        for (_, r) in &accepted {
+            let mut reads_back = false;
             for e in &r.ext {
                 // SAFETY: resources a list touches are kept alive by the guest until the list completes (PC rule).
                 let Some(res) = (unsafe { e.res.as_ref() }) else { continue };
@@ -494,12 +576,14 @@ impl Owner {
                         imgs.push(t);
                     }
                 } else if let Some(p) = res.place.as_deref().filter(|p| e.write && p.host.is_some()) {
+                    reads_back = true;
                     if !host_writes.iter().any(|x| std::ptr::eq(*x, p)) {
                         waits = waits.merge(p.written());
                         host_writes.push(p);
                     }
                 }
             }
+            readbacks += usize::from(reads_back);
         }
         let mut xf: Vec<(u8, Qfot, RetireAt)> = Vec::new();
         for t in &merge.transfers {
@@ -507,6 +591,7 @@ impl Owner {
                 xf.push(x);
             }
         }
+        let mut xf_imgs: Vec<u32> = Vec::new();
         for t in &imgs {
             let users = self.img_users.get(t.id as usize).copied().unwrap_or(RetireAt::NOW);
             waits = waits.merge(users);
@@ -514,82 +599,78 @@ impl Owner {
                 if let Ok(Some(tr)) = self.families.image_transfer(t.id, family as u8, users) {
                     if let Ok(qf) = Qfot::new(image_range(t), u32::from(tr.from), family) {
                         xf.push((tr.from, qf, users));
+                        xf_imgs.push(t.id);
                     }
                 }
             }
         }
-        // Step 4: release halves on a queue of each source family.
-        let Some(released) = release(&mut self.queues, rt, &xf) else {
-            Stats::bump(&rt.stats.lists_refused);
-            return;
-        };
-        waits = waits.merge(released);
-        let q = &mut self.queues[qi];
+        // Preflight: release halves, then `pre` (acquire halves, first-use layouts, the alias barrier, the uploads).
         let d = &rt.dev.device;
-        let Some(pre) = q.cb(d) else { return };
-        for (_, qf, _) in &xf {
-            // SAFETY: `pre` is for a queue of the destination family; the release was submitted and is waited.
-            unsafe { qf.acquire(&rt.dev, pre, DST) };
-        }
-        for t in imgs.iter().filter(|t| !t.initialized.load(Ordering::Acquire)) {
-            init_image(d, pre, t);
-        }
-        // SAFETY: `pre` is recording, outside rendering.
-        unsafe { biscuit_gpu::alias_barrier(d, pre) };
-        let mut copied = 0;
-        let mut regions: Vec<vk::BufferCopy> = Vec::with_capacity(n_up);
-        for u in &b.uploads()[..n_up] {
-            let len = u64::from(u.pages) * PAGE_SIZE;
-            let span = match self.ring.reserve(len, 256) {
-                Ok(s) => s,
-                Err(RingError::Full(_) | RingError::FullOpen) => break,
-                Err(_) => break,
-            };
-            // SAFETY: `u.src` is readable for `len` bytes while the boundary lives.
-            let bytes = unsafe { std::slice::from_raw_parts(u.src, len as usize) };
-            // SAFETY: the span lies in the mapped ring; earlier GPU reads of it retired (ring contract).
-            if unsafe { self.ring_mem.write(span.offset, bytes) }.is_err() {
-                break;
-            }
-            let dst = (u64::from(u.page.number()) - u64::from(self.first_page)) * PAGE_SIZE;
-            regions.push(vk::BufferCopy::default().src_offset(span.offset).dst_offset(dst).size(len));
-            copied += 1;
-        }
-        // SAFETY: recording; every region lies in the ring buffer and the sparse window.
-        unsafe {
-            if !regions.is_empty() {
-                d.cmd_copy_buffer(pre, self.ring_mem.buffer, rt.window.buffer, &regions);
+        let Some(rel) = record_releases(&mut self.queues, rt, &xf) else {
+            abandon_ring(&mut self.ring, &self.done);
+            return 0;
+        };
+        let q = &mut self.queues[qi];
+        let pre = q.cb(d);
+        if let Some(pre) = pre {
+            // SAFETY: `pre` is recording, outside rendering, for a queue of the destination family; every region lies
+            // in the ring buffer and the sparse window.
+            unsafe {
+                for (_, qf, _) in &xf {
+                    qf.acquire(&rt.dev, pre, DST);
+                }
+                for t in imgs.iter().filter(|t| !t.initialized.load(Ordering::Acquire)) {
+                    init_image(d, pre, t);
+                }
                 biscuit_gpu::alias_barrier(d, pre);
+                if !regions.is_empty() {
+                    d.cmd_copy_buffer(pre, self.ring_mem.buffer, rt.window.buffer, &regions);
+                    biscuit_gpu::alias_barrier(d, pre);
+                }
             }
         }
         // SAFETY: `pre` was begun by `cb`.
-        let ended = unsafe { d.end_command_buffer(pre) }.is_ok();
+        let Some(pre) = pre.filter(|&pre| unsafe { d.end_command_buffer(pre) }.is_ok() || { q.spare.push(pre); false }) else {
+            give_back(&mut self.queues, &rel);
+            abandon_ring(&mut self.ring, &self.done);
+            return 0;
+        };
+        // Step 4: release halves. A failure after the first leaves ownership split between families: fatal.
+        let released = match submit_releases(&mut self.queues, &rel) {
+            Ok(r) => r,
+            Err(sent) => {
+                self.queues[qi].spare.push(pre);
+                if sent > 0 {
+                    self.fail(rt);
+                }
+                abandon_ring(&mut self.ring, &self.done);
+                return 0;
+            }
+        };
+        // Step 5.
         self.segs.clear();
-        for r in &accepted {
+        for (_, r) in &accepted {
             self.segs.extend_from_slice(&r.segs);
         }
+        let q = &mut self.queues[qi];
         let point = Point { queue: qid, value: q.tl.peek_next() };
-        let all = waits.merge(q.waits);
+        let all = waits.merge(released).merge(q.waits);
         // SAFETY: every buffer ended outside rendering, allocated for this queue's family; timelines are registered.
-        let ok = ended && unsafe { q.sub.submit_segments(&[pre], &self.segs, &self.barriers, &all, &[], point) }.is_ok();
-        if !ok {
+        if unsafe { q.sub.submit_segments(&[pre], &self.segs, &self.barriers, &all, &[], point) }.is_err() {
             q.spare.push(pre);
             drop(batch);
-            self.ring.close(RetireAt::NOW);
-            self.ring.retire(&self.done);
-            for _ in &accepted {
-                Stats::bump(&rt.stats.lists_refused);
+            abandon_ring(&mut self.ring, &self.done);
+            if !xf.is_empty() {
+                self.roll_forward(rt, qi, &xf, &xf_imgs, released);
             }
-            return;
+            return 0;
         }
         // Step 6.
         q.tl.next_value();
         q.last = point;
         q.waits = RetireAt::NOW;
         q.retire(pre, point);
-        if copied > 0 {
-            self.ring.close(RetireAt::NOW.after(point));
-        }
+        self.ring.close(RetireAt::NOW.after(point));
         batch.finish(point, &mut self.table);
         for p in &host_writes {
             p.wrote_at(point);
@@ -602,20 +683,71 @@ impl Owner {
                 *u = u.after(point);
             }
         }
-        b.ack_uploads(copied);
-        for r in &accepted {
+        b.ack_uploads(regions.len());
+        for (l, r) in &accepted {
             if let Some(a) = r.allocator() {
                 a.last[qid.index()].fetch_max(point.value, Ordering::AcqRel);
             }
+            l.executed(point);
             Stats::bump(&rt.stats.lists_executed);
+        }
+        for _ in 0..readbacks {
+            Stats::bump(&rt.stats.readback_lists);
         }
         self.seq = seq;
         self.inflight.push_back((seq, point));
         Stats::bump(&rt.stats.submits);
+        accepted.len()
+    }
+
+    /// After a failed submission whose release halves are queued: submits the matching acquire halves alone on queue
+    /// `qi` after `released` and records the new ownership, so no release stays unmatched or is issued twice. Every
+    /// queue of the family waits for it, so a later release from the family follows it. Fatal when that fails too.
+    fn roll_forward(&mut self, rt: &Runtime, qi: usize, xf: &[(u8, Qfot, RetireAt)], imgs: &[u32], released: RetireAt) {
+        let d = &rt.dev.device;
+        let q = &mut self.queues[qi];
+        let family = q.family;
+        let point = q.cb(d).and_then(|cb| {
+            // SAFETY: recording for a queue of the destination family; the releases were submitted and are waited.
+            unsafe {
+                for (_, qf, _) in xf {
+                    qf.acquire(&rt.dev, cb, DST);
+                }
+            }
+            // SAFETY: begun by `cb`.
+            let p = if unsafe { d.end_command_buffer(cb) }.is_ok() { q.submit(&[cb], &released) } else { None };
+            match p {
+                Some(p) => q.retire(cb, p),
+                None => q.spare.push(cb),
+            }
+            p
+        });
+        let Some(point) = point else { return self.fail(rt) };
+        self.families.commit(&self.merge);
+        for &id in imgs {
+            let _ = self.families.claim_image(id, family as u8);
+            if let Some(u) = self.img_users.get_mut(id as usize) {
+                *u = u.after(point);
+            }
+        }
+        for o in self.queues.iter_mut().filter(|o| o.family == family) {
+            o.waits = o.waits.after(point);
+        }
+        Stats::bump(&rt.stats.submits);
+    }
+
+    /// Marks the runtime unusable after a Vulkan failure it cannot undo: every later list, signal and present is
+    /// refused, and nothing is resubmitted.
+    fn fail(&mut self, rt: &Runtime) {
+        self.broken = true;
+        Stats::bump(&rt.stats.fatal);
     }
 
     /// Submits the queue's pending waits with no work so a later signal is ordered after them (`Signal` after `Wait`).
     pub fn flush_waits(&mut self, qi: usize) -> Result<Point, Hresult> {
+        if self.broken {
+            return Err(E_FAIL);
+        }
         let q = self.queues.get_mut(qi).ok_or(E_INVALIDARG)?;
         if q.waits == RetireAt::NOW {
             return Ok(q.last);
@@ -626,23 +758,11 @@ impl Owner {
         Ok(p)
     }
 
-    /// `IBiscuitPresent::Present` of `res` (source extent `src`) on queue `qi` (spec 19 C3).
-    pub fn present(&mut self, rt: &Runtime, qi: usize, res: &Res, src: vk::Extent2D) -> Hresult {
-        self.poll(rt);
-        let Some(t) = res.texture() else { return E_INVALIDARG };
-        if !t.initialized.load(Ordering::Acquire) || src.width == 0 || src.height == 0 {
-            return E_INVALIDARG;
-        }
+    /// The blit and present of an acquired `frame` (`Present` step 2, owner locked). Every path gives the frame back
+    /// to the swapchain: presented, or retired by [`Owner::retire_frame`].
+    fn blit_present(&mut self, rt: &Runtime, qi: usize, t: &Texture, src: vk::Extent2D, sc: &mut Swapchain, frame: Frame) -> Hresult {
         let src = vk::Extent2D { width: src.width.min(t.extent.width), height: src.height.min(t.extent.height) };
-        Stats::bump(&rt.stats.presents);
-        let Some(q) = self.queues.get(qi) else { return E_INVALIDARG };
-        let family = q.family;
-        let Some(sc) = self.swapchain.as_mut() else { return S_OK };
-        let frame = match sc.acquire(&self.done, ACQUIRE_NS) {
-            Ok(Acquire::Frame(f)) => f,
-            Ok(Acquire::Minimized | Acquire::Busy) => return S_OK,
-            Err(_) => return E_FAIL,
-        };
+        let family = self.queues[qi].family;
         let users = self.img_users.get(t.id as usize).copied().unwrap_or(RetireAt::NOW);
         let mut xf = Vec::new();
         if let Ok(Some(tr)) = self.families.image_transfer(t.id, family as u8, users) {
@@ -650,51 +770,61 @@ impl Owner {
                 xf.push((tr.from, qf, users));
             }
         }
-        let Some(released) = release(&mut self.queues, rt, &xf) else { return E_FAIL };
-        let q = &mut self.queues[qi];
         let d = &rt.dev.device;
-        let Some(cb) = q.cb(d) else { return E_FAIL };
-        let range = image_range(t);
-        let QfotRange::Image { range, .. } = range else { return E_FAIL };
-        let to_src = [vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(SRC.0)
-            .src_access_mask(SRC.1)
-            .dst_stage_mask(S2::BLIT)
-            .dst_access_mask(A2::TRANSFER_READ)
-            .old_layout(vk::ImageLayout::GENERAL)
-            .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-            .image(t.image.image)
-            .subresource_range(range)];
-        let back = [vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(S2::BLIT)
-            .src_access_mask(A2::NONE)
-            .dst_stage_mask(DST.0)
-            .dst_access_mask(DST.1)
-            .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-            .new_layout(vk::ImageLayout::GENERAL)
-            .image(t.image.image)
-            .subresource_range(range)];
-        // SAFETY: recording on the presenting queue's family; the image is live, in `GENERAL`, owned by this family
-        // once the acquire half below ran; the swapchain image was just acquired.
-        unsafe {
-            for (_, qf, _) in &xf {
-                qf.acquire(&rt.dev, cb, DST);
+        let QfotRange::Image { range, .. } = image_range(t) else { return self.retire_frame(rt, qi, sc, frame, None) };
+        let Some(rel) = record_releases(&mut self.queues, rt, &xf) else { return self.retire_frame(rt, qi, sc, frame, None) };
+        let q = &mut self.queues[qi];
+        let barrier = |old, new, s: (S2, A2), dst: (S2, A2)| {
+            vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(s.0)
+                .src_access_mask(s.1)
+                .dst_stage_mask(dst.0)
+                .dst_access_mask(dst.1)
+                .old_layout(old)
+                .new_layout(new)
+                .image(t.image.image)
+                .subresource_range(range)
+        };
+        let to_src = [barrier(vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, SRC, (S2::BLIT, A2::TRANSFER_READ))];
+        let back = [barrier(vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::GENERAL, (S2::BLIT, A2::NONE), DST)];
+        let cb = q.cb(d).filter(|&cb| {
+            // SAFETY: recording on the presenting queue's family; the image is live, in `GENERAL`, owned by this
+            // family once the acquire halves ran; the swapchain image was just acquired.
+            unsafe {
+                for (_, qf, _) in &xf {
+                    qf.acquire(&rt.dev, cb, DST);
+                }
+                d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&to_src));
+                frame.record_blit(d, cb, t.image.image, src);
+                d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&back));
+                d.end_command_buffer(cb).is_ok() || {
+                    q.spare.push(cb);
+                    false
+                }
             }
-            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&to_src));
-            frame.record_blit(d, cb, t.image.image, src);
-            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&back));
-        }
-        // SAFETY: begun by `cb`.
-        if unsafe { d.end_command_buffer(cb) }.is_err() {
-            q.spare.push(cb);
-            return E_FAIL;
-        }
+        });
+        let Some(cb) = cb else {
+            give_back(&mut self.queues, &rel);
+            return self.retire_frame(rt, qi, sc, frame, None);
+        };
+        let released = match submit_releases(&mut self.queues, &rel) {
+            Ok(r) => r,
+            Err(sent) => {
+                self.queues[qi].spare.push(cb);
+                if sent > 0 {
+                    self.fail(rt);
+                }
+                return self.retire_frame(rt, qi, sc, frame, None);
+            }
+        };
+        let q = &mut self.queues[qi];
         let point = Point { queue: q.id, value: q.tl.peek_next() };
         let waits = users.merge(released).merge(q.waits);
         // SAFETY: the frame was acquired and not submitted; the DIRECT submitter is on the presenting main queue.
         if unsafe { q.sub.submit_frame(&[cb], &waits, &[], point, frame.sync(S2::BLIT)) }.is_err() {
             q.spare.push(cb);
-            return E_FAIL;
+            let carry = (!xf.is_empty()).then_some((xf.as_slice(), t.id, released));
+            return self.retire_frame(rt, qi, sc, frame, carry);
         }
         q.tl.next_value();
         q.last = point;
@@ -707,9 +837,89 @@ impl Owner {
         }
         Stats::bump(&rt.stats.submits);
         match sc.present(&mut q.sub, frame) {
-            Ok(_) => S_OK,
-            Err(_) => E_FAIL,
+            Ok(true) => {
+                Stats::bump(&rt.stats.presents);
+                S_OK
+            }
+            // Suboptimal or out of date: maybe not shown; counted as dropped (recreated at the next acquire).
+            Ok(false) => {
+                Stats::bump(&rt.stats.presents_dropped);
+                S_OK
+            }
+            Err(_) => {
+                Stats::bump(&rt.stats.presents_dropped);
+                E_FAIL
+            }
         }
+    }
+
+    /// Gives an acquired `frame` back without its blit: a submit that waits its acquire, moves it to
+    /// `PRESENT_SRC_KHR` (and runs `carry`'s acquire halves after their releases: the roll forward), then a present.
+    /// When that cannot be submitted the swapchain drops the frame itself (retiring its generation) and a carried
+    /// transfer is fatal. Always counted as a dropped present.
+    fn retire_frame(&mut self, rt: &Runtime, qi: usize, sc: &mut Swapchain, frame: Frame, carry: Carry<'_>) -> Hresult {
+        Stats::bump(&rt.stats.presents_dropped);
+        let d = &rt.dev.device;
+        let q = &mut self.queues[qi];
+        let family = q.family;
+        let after = carry.map_or(RetireAt::NOW, |c| c.2);
+        let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+        let show = [vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(S2::BLIT)
+            .dst_stage_mask(S2::NONE)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+            .image(frame.image)
+            .subresource_range(range)];
+        let submitted = if self.broken {
+            None
+        } else {
+            q.cb(d).and_then(|cb| {
+                // SAFETY: recording on the presenting queue; the frame was acquired and is waited at `BLIT`.
+                unsafe {
+                    for (_, qf, _) in carry.map_or(&[][..], |c| c.0) {
+                        qf.acquire(&rt.dev, cb, DST);
+                    }
+                    d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&show));
+                }
+                let point = Point { queue: q.id, value: q.tl.peek_next() };
+                // SAFETY: begun by `cb`; the frame was acquired and not submitted.
+                let ok = unsafe { d.end_command_buffer(cb).is_ok() && q.sub.submit_frame(&[cb], &after, &[], point, frame.sync(S2::BLIT)).is_ok() };
+                if !ok {
+                    q.spare.push(cb);
+                    return None;
+                }
+                q.tl.next_value();
+                q.last = point;
+                q.retire(cb, point);
+                Some(point)
+            })
+        };
+        if let Some(point) = submitted {
+            sc.submitted(&frame, point);
+            if let Some((_, id, _)) = carry {
+                let _ = self.families.claim_image(id, family as u8);
+                if let Some(u) = self.img_users.get_mut(id as usize) {
+                    *u = u.after(point);
+                }
+                for o in self.queues.iter_mut().filter(|o| o.family == family) {
+                    o.waits = o.waits.after(point);
+                }
+            }
+            Stats::bump(&rt.stats.submits);
+        } else if carry.is_some() {
+            self.fail(rt);
+        }
+        let _ = sc.present(&mut self.queues[qi].sub, frame);
+        E_FAIL
+    }
+
+    /// Leaks per class after the GPU idled and the graveyard drained (uninstall).
+    pub fn leaks(&self, t: &mut Teardown) {
+        t.queues = self.queues.iter().filter(|q| !q.released).count() as u64;
+        t.slot_tables = self.tables.len() as u64;
+        t.images = self.img_users.len().saturating_sub(self.free_ids.len()) as u64;
+        t.ring_bytes = self.ring.used();
     }
 
     /// Destroys every host object after the device went idle (uninstall).
@@ -734,35 +944,70 @@ impl Owner {
     }
 }
 
-/// Submits the release half of every transfer on a queue of its source family; returns their points.
-fn release(queues: &mut [GuestQ], rt: &Runtime, xf: &[(u8, Qfot, RetireAt)]) -> Option<RetireAt> {
-    let mut waits = RetireAt::NOW;
+/// A transfer whose release a failed present already submitted: its acquire halves, image id and release points.
+type Carry<'a> = Option<(&'a [(u8, Qfot, RetireAt)], u32, RetireAt)>;
+
+/// Release halves recorded for submission: (queue index, ended command buffer, what the release waits for).
+type Releases = Vec<(usize, vk::CommandBuffer, RetireAt)>;
+
+/// Records and ends the release half of every transfer on a queue of its source family (nothing is submitted).
+/// `None` when a family has no queue or a buffer cannot be recorded; every buffer is given back then.
+fn record_releases(queues: &mut [GuestQ], rt: &Runtime, xf: &[(u8, Qfot, RetireAt)]) -> Option<Releases> {
     let mut fams: Vec<u8> = xf.iter().map(|x| x.0).collect();
     fams.sort_unstable();
     fams.dedup();
+    let mut out = Vec::with_capacity(fams.len());
     for f in fams {
-        let rq = queues.iter_mut().find(|q| q.family == u32::from(f))?;
-        let cb = rq.cb(&rt.dev.device)?;
+        let rq = queues.iter().position(|q| q.family == u32::from(f));
+        let cb = rq.and_then(|i| queues[i].cb(&rt.dev.device).map(|cb| (i, cb)));
+        let Some((i, cb)) = cb else {
+            give_back(queues, &out);
+            return None;
+        };
         let mut after = RetireAt::NOW;
         for (_, qf, a) in xf.iter().filter(|x| x.0 == f) {
             // SAFETY: `cb` is for a queue of the source family, which owns the range.
             unsafe { qf.release(&rt.dev, cb, SRC) };
             after = after.merge(*a);
         }
+        out.push((i, cb, after));
         // SAFETY: begun by `cb`.
         if unsafe { rt.dev.device.end_command_buffer(cb) }.is_err() {
-            rq.spare.push(cb);
+            give_back(queues, &out);
             return None;
         }
+    }
+    Some(out)
+}
+
+/// Returns unsubmitted release buffers to their queues.
+fn give_back(queues: &mut [GuestQ], rel: &[(usize, vk::CommandBuffer, RetireAt)]) {
+    for &(i, cb, _) in rel {
+        queues[i].spare.push(cb);
+    }
+}
+
+/// Submits recorded release halves in order; returns their points, or how many were submitted before one failed
+/// (the failed one and the rest are given back).
+fn submit_releases(queues: &mut [GuestQ], rel: &[(usize, vk::CommandBuffer, RetireAt)]) -> Result<RetireAt, usize> {
+    let mut waits = RetireAt::NOW;
+    for (n, &(i, cb, after)) in rel.iter().enumerate() {
+        let rq = &mut queues[i];
         let all = after.merge(rq.waits);
         let Some(p) = rq.submit(&[cb], &all) else {
-            rq.spare.push(cb);
-            return None;
+            give_back(queues, &rel[n..]);
+            return Err(n);
         };
         rq.retire(cb, p);
         waits = waits.after(p);
     }
-    Some(waits)
+    Ok(waits)
+}
+
+/// Drops the ring spans reserved for a batch that was not submitted (nothing reads them).
+fn abandon_ring(ring: &mut Ring, done: &Completed) {
+    ring.close(RetireAt::NOW);
+    ring.retire(done);
 }
 
 /// True when list `rec` reads a descriptor whose guest contents changed since it was recorded; stamps the uses with
@@ -830,6 +1075,10 @@ impl Interface for Queue {
         let set = [(0, queue_qi as *const () as usize), (10, execute_lists as *const () as usize), (14, signal as *const () as usize), (15, wait as *const () as usize)];
         crate::com::build::<Self, 1>(&V, 19, &set)
     }
+    fn last_release(obj: Box<Com<Self>>) {
+        let rt = obj.body.rt.clone();
+        bury(&rt, Grave::Queue(obj));
+    }
 }
 
 /// `D3D12_COMMAND_LIST_TYPE` **[A]**: DIRECT 0, COMPUTE 2, COPY 3 (bundles are not a queue type).
@@ -894,6 +1143,7 @@ unsafe extern "system" fn signal(this: *mut c_void, fence: *mut c_void, value: u
     let (Some(q), Some(f)) = (unsafe { Com::<Queue>::from(this) }, unsafe { Com::<Fence>::from(fence) }) else { return E_INVALIDARG };
     let rt = &q.body.rt;
     let mut o = lock(&rt.owner);
+    let _submit = Section::enter(Section::SUBMIT, &rt.stats);
     o.poll(rt);
     match o.flush_waits(q.body.index) {
         Ok(p) => {
@@ -912,6 +1162,7 @@ unsafe extern "system" fn wait(this: *mut c_void, fence: *mut c_void, value: u64
         Reach::Done => S_OK,
         Reach::At(p, _) => {
             let mut o = lock(&rt.owner);
+            let _submit = Section::enter(Section::SUBMIT, &rt.stats);
             match o.queues.get_mut(q.body.index) {
                 Some(gq) => {
                     gq.waits = gq.waits.after(p);
@@ -920,8 +1171,13 @@ unsafe extern "system" fn wait(this: *mut c_void, fence: *mut c_void, value: u64
                 None => E_INVALIDARG,
             }
         }
-        // A wait before the matching signal: not ordered by any submitted point (seam, refused).
-        Reach::Unsignalled => E_INVALIDARG,
+        // Wait-before-signal seam (refused, counted): a fence value maps to a queue timeline point only when a
+        // `Signal` binds it, so a GPU wait for a value no `Signal` reached yet has no point to wait on. Accepting it
+        // would need the queue's later submissions held on the CPU until that `Signal`, which D5 forbids.
+        Reach::Unsignalled => {
+            Stats::bump(&rt.stats.unsignalled_waits);
+            E_INVALIDARG
+        }
     }
 }
 
@@ -987,6 +1243,53 @@ unsafe extern "system" fn present(this: *mut c_void, planes: *const BiscuitPlane
     }
     // SAFETY: the present object holds a reference on its queue.
     let Some(q) = (unsafe { p.body.queue.as_ref() }) else { return E_INVALIDARG };
-    let rt = &p.body.rt;
-    lock(&rt.owner).present(rt, q.body.index, &res.body, vk::Extent2D { width: r as u32, height: b as u32 })
+    present_on(&p.body.rt, q.body.index, &res.body, vk::Extent2D { width: r as u32, height: b as u32 })
+}
+
+/// `IBiscuitPresent::Present` of `res` (source extent `src`) on queue `qi` (spec 19 C3). The owner lock is dropped
+/// for the blocking acquire (step 1 takes the swapchain out of the owner, step 2 puts it back), so submissions on
+/// other threads never wait behind presentation. The offscreen twin has no swapchain: nothing is shown or counted.
+fn present_on(rt: &Runtime, qi: usize, res: &Res, src: vk::Extent2D) -> Hresult {
+    let Some(t) = res.texture() else { return E_INVALIDARG };
+    if src.width == 0 || src.height == 0 {
+        return E_INVALIDARG;
+    }
+    if rt.cfg.present.is_none() {
+        return S_OK;
+    }
+    let (mut sc, done) = {
+        let mut o = lock(&rt.owner);
+        let _submit = Section::enter(Section::SUBMIT, &rt.stats);
+        o.poll(rt);
+        if o.queues.get(qi).is_none() || !t.initialized.load(Ordering::Acquire) {
+            return E_INVALIDARG;
+        }
+        if o.broken {
+            Stats::bump(&rt.stats.presents_dropped);
+            return E_FAIL;
+        }
+        // Another thread is presenting: this frame is dropped rather than queued behind it.
+        let Some(sc) = o.swapchain.take() else {
+            Stats::bump(&rt.stats.presents_dropped);
+            return S_OK;
+        };
+        (sc, o.done)
+    };
+    crate::rt::cpu_wait();
+    let acquired = sc.acquire(&done, ACQUIRE_NS);
+    let mut o = lock(&rt.owner);
+    let _submit = Section::enter(Section::SUBMIT, &rt.stats);
+    let hr = match acquired {
+        Ok(Acquire::Frame(frame)) => o.blit_present(rt, qi, t, src, &mut sc, frame),
+        Ok(Acquire::Minimized | Acquire::Busy) => {
+            Stats::bump(&rt.stats.presents_dropped);
+            S_OK
+        }
+        Err(_) => {
+            Stats::bump(&rt.stats.presents_dropped);
+            E_FAIL
+        }
+    };
+    o.swapchain = Some(sc);
+    hr
 }

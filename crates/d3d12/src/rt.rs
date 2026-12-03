@@ -16,6 +16,7 @@ use biscuit_lift::{HostFloatCaps, L1Cache, TargetCaps};
 use biscuit_mem::page::{GUEST_PAGES, PAGE_SHIFT};
 use biscuit_mem::timeline::{MAX_QUEUES, Point};
 use biscuit_os::Xmem;
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -41,7 +42,7 @@ pub struct Config {
     pub max_images: u32,
 }
 
-/// Counters the gate reads (spec 19 §8).
+/// Counters the gate reads (spec 19 §8). Each one is bumped where the event happens; none is a constant.
 #[derive(Default, Debug)]
 pub struct Stats {
     /// First draws or dispatches that waited for a pending pipeline on the recording thread.
@@ -56,8 +57,22 @@ pub struct Stats {
     pub refused_calls: AtomicU64,
     /// Submissions.
     pub submits: AtomicU64,
-    /// Presents.
+    /// Presents the presentation engine accepted (`vkQueuePresentKHR` succeeded).
     pub presents: AtomicU64,
+    /// Presents that showed nothing: minimized, no free image, acquire timeout, a refused or failed blit or present.
+    pub presents_dropped: AtomicU64,
+    /// Recording calls dropped because the list already failed, was closed or was never begun (draws included).
+    pub calls_skipped: AtomicU64,
+    /// Mutexes taken by a thread inside a recording call ([`Section::RECORD`]).
+    pub record_locks: AtomicU64,
+    /// Blocking CPU waits begun while a submission call held the owner lock ([`Section::SUBMIT`]).
+    pub submit_waits: AtomicU64,
+    /// Executed lists that write an `H` (READBACK) placement.
+    pub readback_lists: AtomicU64,
+    /// Queue `Wait`s refused because no `Signal` reached the value yet (wait-before-signal seam).
+    pub unsignalled_waits: AtomicU64,
+    /// Unrecoverable Vulkan failures; after the first the runtime refuses all GPU work.
+    pub fatal: AtomicU64,
 }
 
 /// Snapshot of [`Stats`].
@@ -77,6 +92,53 @@ pub struct Report {
     pub submits: u64,
     /// See [`Stats::presents`].
     pub presents: u64,
+    /// See [`Stats::presents_dropped`].
+    pub presents_dropped: u64,
+    /// See [`Stats::calls_skipped`].
+    pub calls_skipped: u64,
+    /// See [`Stats::record_locks`].
+    pub record_locks: u64,
+    /// See [`Stats::submit_waits`].
+    pub submit_waits: u64,
+    /// See [`Stats::readback_lists`].
+    pub readback_lists: u64,
+    /// See [`Stats::unsignalled_waits`].
+    pub unsignalled_waits: u64,
+    /// See [`Stats::fatal`].
+    pub fatal: u64,
+    /// Lift (L1) results served from memory, from disk, and lifted cold (misses), since install.
+    pub l1_memory: u64,
+    /// See [`Report::l1_memory`].
+    pub l1_disk: u64,
+    /// See [`Report::l1_memory`].
+    pub l1_lifted: u64,
+    /// Pipelines the compiler built, and the L2 bytes it loaded at install (0: none accepted).
+    pub pipelines_compiled: u64,
+    /// See [`Report::pipelines_compiled`].
+    pub l2_loaded_bytes: u64,
+    /// What uninstall freed and what it found still referenced.
+    pub teardown: Teardown,
+}
+
+/// Uninstall's leak accounting, per class (spec 19 §8 Vulkan row). Measured after the GPU idled and the graveyard
+/// drained.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Teardown {
+    /// Every host object was destroyed. False when the guest still holds objects: their host objects stay for
+    /// process exit and the classes below say what.
+    pub destroyed: bool,
+    /// COM objects still alive (each holds the runtime).
+    pub objects: u64,
+    /// Guest queues never released.
+    pub queues: u64,
+    /// Descriptor slot tables of heaps never released.
+    pub slot_tables: u64,
+    /// Tracked image ids still taken (textures never released).
+    pub images: u64,
+    /// Staging ring bytes not retired.
+    pub ring_bytes: u64,
+    /// Graveyard entries not freed.
+    pub graves: u64,
 }
 
 impl Stats {
@@ -96,7 +158,60 @@ impl Stats {
             refused_calls: l(&self.refused_calls),
             submits: l(&self.submits),
             presents: l(&self.presents),
+            presents_dropped: l(&self.presents_dropped),
+            calls_skipped: l(&self.calls_skipped),
+            record_locks: l(&self.record_locks),
+            submit_waits: l(&self.submit_waits),
+            readback_lists: l(&self.readback_lists),
+            unsignalled_waits: l(&self.unsignalled_waits),
+            fatal: l(&self.fatal),
+            ..Report::default()
         }
+    }
+}
+
+thread_local! {
+    /// The section this thread is in and the counters of its runtime (null outside any section).
+    static SECTION: Cell<(u8, *const Stats)> = const { Cell::new((0, std::ptr::null())) };
+}
+
+/// A marked stretch of one thread: inside a recording call or a submission call holding the owner lock. [`lock`]
+/// and [`cpu_wait`] count what happens inside. No allocation, no lock.
+pub struct Section {
+    prev: (u8, *const Stats),
+}
+
+impl Section {
+    /// A recording call (`ID3D12GraphicsCommandList` methods).
+    pub const RECORD: u8 = 1;
+    /// `ExecuteCommandLists`, `Signal`, `Wait` or `Present` while holding the owner lock.
+    pub const SUBMIT: u8 = 2;
+
+    /// Enters `kind` for `stats`' runtime until the guard drops.
+    pub fn enter(kind: u8, stats: &Stats) -> Self {
+        Self { prev: SECTION.with(|s| s.replace((kind, std::ptr::from_ref(stats)))) }
+    }
+
+    fn current(kind: u8) -> Option<&'static Stats> {
+        let (k, p) = SECTION.with(Cell::get);
+        if k != kind {
+            return None;
+        }
+        // SAFETY: a guard set it from a live `&Stats` and restores it before that borrow ends.
+        unsafe { p.as_ref() }
+    }
+}
+
+impl Drop for Section {
+    fn drop(&mut self) {
+        SECTION.with(|s| s.set(self.prev));
+    }
+}
+
+/// Call right before every blocking CPU wait: counted in [`Stats::submit_waits`] inside a submission.
+pub fn cpu_wait() {
+    if let Some(s) = Section::current(Section::SUBMIT) {
+        Stats::bump(&s.submit_waits);
     }
 }
 
@@ -181,6 +296,9 @@ pub struct Runtime {
 
 /// Locks a mutex, ignoring poison (no state here is left half-updated by a panic: the crate does not panic).
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    if let Some(s) = Section::current(Section::RECORD) {
+        Stats::bump(&s.record_locks);
+    }
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

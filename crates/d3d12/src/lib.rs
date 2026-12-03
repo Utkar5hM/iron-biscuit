@@ -24,10 +24,10 @@ pub mod sync;
 
 use crate::com::{E_FAIL, Guid, Hresult, hand_out};
 use crate::queue::Owner;
-use crate::rt::{Config, Descriptors, Report, Runtime, lock};
+use crate::rt::{Config, Descriptors, Report, Runtime, Teardown, lock};
 use crate::sync::Watch;
 use biscuit_gpu::heap::root::RootBackend;
-use biscuit_gpu::{DescriptorHeaps, Device, PipelineCompiler, PushImages, SparseWindow};
+use biscuit_gpu::{DescriptorHeaps, Device, L2Status, PipelineCompiler, PushImages, SparseWindow};
 use biscuit_lift::{HostFloatCaps, L1Cache, TargetCaps};
 use biscuit_os::{ExportKey, Registry, RegistryError, Xmem};
 use std::ffi::c_void;
@@ -152,23 +152,32 @@ pub fn install(dev: Device, xmem: Arc<Xmem>, cfg: Config) -> Result<(), InstallE
     Ok(())
 }
 
-/// Drains the GPU, frees every released object and removes the runtime; `None` when none was installed. When the
-/// guest still holds objects, their host objects are left for process exit (the counters are still returned).
+/// Drains the GPU, frees every released object and removes the runtime; `None` when none was installed. The report
+/// carries the final counters, the cache counters and [`Teardown`]: every host object is destroyed, or, when the guest
+/// still holds objects, nothing is (their host objects stay for process exit) and the leaks are counted per class.
 pub fn uninstall() -> Option<Report> {
     let rt = RT.write().unwrap_or_else(PoisonError::into_inner).take()?;
-    let report = rt.stats.report();
     rt.watch.stop();
+    let mut teardown = Teardown::default();
     {
         let mut o = lock(&rt.owner);
         // SAFETY: every queue submit happens under the owner lock, held here.
         let _ = unsafe { rt.dev.device.device_wait_idle() };
         o.poll(&rt);
         o.drain(&rt);
+        o.leaks(&mut teardown);
     }
+    let mut report = rt.stats.report();
+    let (l1, c) = (rt.l1.stats(), rt.compiler.stats());
+    (report.l1_memory, report.l1_disk, report.l1_lifted, report.pipelines_compiled) = (l1.memory, l1.disk, l1.lifted, c.compiled);
+    report.l2_loaded_bytes = if let L2Status::Loaded(n) = c.l2 { n } else { 0 };
+    teardown.objects = Arc::strong_count(&rt) as u64 - 1;
     if let Ok(rt) = Arc::try_unwrap(rt) {
         // SAFETY: the device is idle and the runtime has no other holder.
         unsafe { destroy(rt) };
+        teardown.destroyed = true;
     }
+    report.teardown = teardown;
     Some(report)
 }
 
