@@ -2,6 +2,7 @@
 //! counters each scenario must move. One summary line per scenario.
 
 use crate::assets::Assets;
+use crate::cli::Plant;
 use crate::host::Log;
 use biscuit_guests::slice8::*;
 use biscuit_storage::{ENTROPY_MODES, ERROR_KINDS, MODES, Report};
@@ -151,20 +152,28 @@ fn sustained(log: &Log, a: &Assets, all: &mut Vec<String>) {
     s.line("3 sustained (shrunken staging ring)", &counters, all);
 }
 
-/// Textures of scenario `n`; the indices whose samples differ and the texels compared.
-fn textures(log: &Log, a: &Assets, n: u32, s: &mut Scene) -> (Vec<usize>, u64) {
-    let (mut wrong, mut texels) = (Vec::new(), 0);
+pub fn swizzled(t: &Tex) -> bool {
+    t.kind == KIND_TILED && t.tile.mode != 0
+}
+
+/// Textures with witnessed swizzle differences and the texels compared.
+fn textures(log: &Log, a: &Assets, n: u32, s: &mut Scene, plant: Option<Plant>) -> (usize, u64) {
+    let (mut wrong, mut texels) = (0, 0);
     for (i, t) in a.textures.iter().enumerate().filter(|(_, t)| t.tex.scenario == n) {
         let got = log.tex_status.get(&(i as u64)).copied();
         s.expect(got == Some(0), || format!("{}: status {got:x?}", t.label));
-        let mut ok = true;
+        let expected_difference = plant == Some(Plant::SwizzleEq) && swizzled(&t.tex);
+        let mut differed = false;
         for (sub, want) in &t.expected {
-            ok &= s.bytes(log, (D_TEX, i as u32, *sub), want, &format!("{} mip {} plane {}", t.label, sub >> 8, sub & 0xFF));
+            let actual = log.data.get(&(D_TEX, i as u32, *sub)).map(Vec::as_slice);
+            if expected_difference && actual.is_some_and(|got| got.len() == want.len() && got != want) {
+                differed = true;
+            } else {
+                s.compare(actual, want, &format!("{} mip {} plane {}", t.label, sub >> 8, sub & 0xFF));
+            }
             texels += want.len() as u64 / 4;
         }
-        if !ok {
-            wrong.push(i);
-        }
+        wrong += usize::from(differed);
     }
     (wrong, texels)
 }
@@ -173,9 +182,9 @@ fn count(a: &Assets, n: u32) -> u64 {
     a.textures.iter().filter(|t| t.tex.scenario == n).count() as u64
 }
 
-fn entropy(log: &Log, a: &Assets, corrupt: bool, all: &mut Vec<String>) -> Vec<usize> {
+fn entropy(log: &Log, a: &Assets, plant: Option<Plant>, all: &mut Vec<String>) -> usize {
     let mut s = Scene::default();
-    let (wrong, texels) = textures(log, a, 4, &mut s);
+    let (wrong, texels) = textures(log, a, 4, &mut s, plant);
     let counters = delta(log, 4, &mut s, |s, d| {
         let images = a.textures.iter().filter(|t| t.tex.scenario == 4 && t.tex.kind != KIND_TILED).count() as u64;
         let tiled = count(a, 4) - images;
@@ -186,7 +195,7 @@ fn entropy(log: &Log, a: &Assets, corrupt: bool, all: &mut Vec<String>) -> Vec<u
     // Exactly what was exercised, from the requests that completed.
     let mut used: Vec<(&str, u32, u32)> = Vec::new();
     for (i, slot) in [(S_ENTROPY_BUF, 1), (S_BOTH_BUF, 5)] {
-        if !(corrupt && i == S_ENTROPY_BUF) {
+        if !(plant == Some(Plant::CorruptStream) && i == S_ENTROPY_BUF) {
             used.push((ENTROPY_MODES[0], a.streams[i].codec, slot));
         }
     }
@@ -201,9 +210,9 @@ fn entropy(log: &Log, a: &Assets, corrupt: bool, all: &mut Vec<String>) -> Vec<u
     wrong
 }
 
-fn tiled(log: &Log, a: &Assets, n: u32, name: &str, shape: &str, all: &mut Vec<String>) -> Vec<usize> {
+fn tiled(log: &Log, a: &Assets, n: u32, name: &str, shape: &str, all: &mut Vec<String>, plant: Option<Plant>) -> usize {
     let mut s = Scene::default();
-    let (wrong, texels) = textures(log, a, n, &mut s);
+    let (wrong, texels) = textures(log, a, n, &mut s, plant);
     let counters = delta(log, n, &mut s, |s, d| {
         let surfaces = count(a, n);
         s.expect(d.get(|r| r.tiled) == surfaces && d.get(|r| r.completed) == surfaces, || d.terminal());
@@ -252,15 +261,15 @@ fn shutdown(log: &Log, a: &Assets, n: u32, name: &str, all: &mut Vec<String>) {
     s.line(name, &counters, all);
 }
 
-/// Prints the scenario lines; returns every problem and the textures whose samples differ.
-pub fn scenarios(log: &Log, a: &Assets, corrupt: bool) -> (Vec<String>, Vec<usize>) {
+/// Prints the scenarios and returns all failures and the number of textures with expected swizzle differences.
+pub fn scenarios(log: &Log, a: &Assets, plant: Option<Plant>) -> (Vec<String>, usize) {
     let mut all = Vec::new();
-    streaming(log, a, corrupt, &mut all);
+    streaming(log, a, plant == Some(Plant::CorruptStream), &mut all);
     ordering(log, a, &mut all);
     sustained(log, a, &mut all);
-    let mut wrong = entropy(log, a, corrupt, &mut all);
-    wrong.extend(tiled(log, a, 5, "5 tiled 1 B / 2 B upload", "modes LINEAR, 64KB_S, 64KB_D, 64KB_R_X, 64KB_Z_X x R8, R8G8, 301x211, 3 mips", &mut all));
-    wrong.extend(tiled(log, a, 6, "6 tiled 3D upload", "R8G8 64KB_R_X 96x80x24, R8 64KB_Z_X 200x144x16, RGBA8 64KB_R_X 64x64x9 (entropy); first, middle and last depth slice of every mip, each with its own pattern", &mut all));
+    let mut wrong = entropy(log, a, plant, &mut all);
+    wrong += tiled(log, a, 5, "5 tiled 1 B / 2 B upload", "modes LINEAR, 64KB_S, 64KB_D, 64KB_R_X, 64KB_Z_X x R8, R8G8, 301x211, 3 mips", &mut all, plant);
+    wrong += tiled(log, a, 6, "6 tiled 3D upload", "R8G8 64KB_R_X 96x80x24, R8 64KB_Z_X 200x144x16, RGBA8 64KB_R_X 64x64x9 (entropy); first, middle and last depth slice of every mip, each with its own pattern", &mut all, plant);
     shutdown(log, a, SCENE_CLOSE, "7 shutdown in flight (queue Close)", &mut all);
     shutdown(log, a, SCENE_UNINSTALL, "8 shutdown in flight (runtime uninstall)", &mut all);
     let hung = log.fences.iter().filter(|(_, ok)| !ok).count();
