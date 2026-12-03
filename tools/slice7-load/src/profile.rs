@@ -259,7 +259,7 @@ pub fn report(top: usize) {
     println!("profile: {runtime_total} of {total} samples in the runtime crates");
     for (title, map) in [("innermost frame", leaf), ("first runtime frame (inline-aware)", ours), ("first runtime function", func), ("inline chain", chain)] {
         let mut v: Vec<(String, u32)> = map.into_iter().collect();
-        v.sort_by(|a, b| b.1.cmp(&a.1));
+        v.sort_by_key(|e| std::cmp::Reverse(e.1));
         println!("profile: top {top} by {title} over {total} samples (every {} us, running threads but the sampler):", PERIOD.as_micros());
         for (k, n) in v.into_iter().take(top) {
             println!("profile:   {:5.1}% {n:7} {k}", 100.0 * f64::from(n) / f64::from(total.max(1)));
