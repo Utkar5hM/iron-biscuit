@@ -259,6 +259,63 @@ pub struct HostRange {
 /// Page-map value of a `W` page.
 const W_PAGE: u64 = 1;
 
+/// Window page-pool pages charged to DEFAULT (`W`) heaps (spec 19 D4).
+///
+/// Every `Target::Alloc` page of a `W` heap is taken from the one slab the owner registers at install, so a heap is
+/// accepted only when its pages fit beside the live heaps and the pages of released heaps that are not yet back in
+/// the pool's free list: an unbind queued (or retiring behind the GPU) frees nothing yet, and a bind batch that
+/// cannot take its pages is deferred with every later one, refusing `W` lists. A refusal charges nothing. Lock-free.
+pub struct WindowPages {
+    cap: u64,
+    live: AtomicU64,
+    retiring: AtomicU64,
+}
+
+impl WindowPages {
+    /// A ledger over `cap` pool pages.
+    pub fn new(cap: u64) -> Self {
+        Self { cap, live: AtomicU64::new(0), retiring: AtomicU64::new(0) }
+    }
+
+    /// Charges `pages` for a new heap; false (nothing charged) when it can never fit or does not fit now.
+    pub fn reserve(&self, pages: u64) -> bool {
+        let mut live = self.live.load(Ordering::SeqCst);
+        loop {
+            // `release` adds to `retiring` before it takes from `live`: a stale pair only overcounts.
+            let used = live.saturating_add(self.retiring.load(Ordering::SeqCst));
+            if pages == 0 || used.checked_add(pages).is_none_or(|u| u > self.cap) {
+                return false;
+            }
+            match self.live.compare_exchange_weak(live, live + pages, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return true,
+                Err(now) => live = now,
+            }
+        }
+    }
+
+    /// Returns a charge whose heap queued no bind.
+    pub fn cancel(&self, pages: u64) {
+        self.live.fetch_sub(pages, Ordering::SeqCst);
+    }
+
+    /// Owner only: a heap's pages were unmapped (unbinds queued); they stay charged until [`WindowPages::reclaimed`].
+    pub fn release(&self, pages: u64) {
+        self.retiring.fetch_add(pages, Ordering::SeqCst);
+        self.live.fetch_sub(pages, Ordering::SeqCst);
+    }
+
+    /// Owner only (submission owner seam): no bind is queued and no pool page is pending, so every released page is
+    /// free again.
+    pub fn reclaimed(&self) {
+        self.retiring.store(0, Ordering::SeqCst);
+    }
+
+    /// Pages charged to live heaps and to released ones not yet reclaimed.
+    pub fn charged(&self) -> (u64, u64) {
+        (self.live.load(Ordering::SeqCst), self.retiring.load(Ordering::SeqCst))
+    }
+}
+
 /// Descriptor backend objects.
 pub enum Descriptors {
     /// Device descriptor heaps.
@@ -291,6 +348,8 @@ pub struct Runtime {
     pub window: SparseWindow,
     /// Per 64 KiB page of the guest window: 0 unmapped, [`W_PAGE`], or a `*const HostPlace`.
     pub(crate) pages: Box<[AtomicU64]>,
+    /// Pool pages charged to `W` heaps.
+    pub w_pages: WindowPages,
     /// The recorders' alias view (spec 19 F3): written by the owner only.
     pub aliases: AliasBitmap,
     /// Raw timeline semaphore per queue id (0 = none), for lock-free polls.
@@ -427,4 +486,24 @@ pub fn texel_bytes(dxgi: u32) -> Option<u32> {
 /// A depth format.
 pub fn is_depth(f: vk::Format) -> bool {
     matches!(f, vk::Format::D32_SFLOAT | vk::Format::D24_UNORM_S8_UINT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WindowPages;
+
+    #[test]
+    fn released_pages_stay_charged_until_reclaimed() {
+        let w = WindowPages::new(8);
+        assert!(!w.reserve(9), "larger than the pool: impossible");
+        assert!(w.reserve(6));
+        assert!(!w.reserve(3), "overcommitted");
+        assert_eq!(w.charged(), (6, 0), "a refusal charges nothing");
+        w.release(6);
+        assert!(!w.reserve(3), "released pages are not free until the pool reclaims them");
+        w.reclaimed();
+        assert!(w.reserve(8));
+        w.cancel(8);
+        assert_eq!(w.charged(), (0, 0));
+    }
 }

@@ -5,7 +5,7 @@
 //! GPU-only (`Map` is `E_INVALIDARG` [A] PC). UPLOAD and READBACK heaps are `H`: an `Xmem::map_host` view (private
 //! pages at the guest address, no sparse binds, publish a no-op) imported as a `HostBuffer`; `Map` returns the guest
 //! address itself and `Unmap` is a no-op (the import is host-coherent or refused). UPLOAD is GPU read-only and
-//! READBACK a copy destination only [A] PC; a list that writes READBACK makes its writes visible to the host before its signal (`list.rs`, `Close`). Textures are their own `VkImage` (GPU address 0) and are tracked by image id.
+//! READBACK a copy destination only [A] PC; a list that writes READBACK makes its writes visible to the host before its signal (`list.rs`, `Close`). Textures are their own `VkImage` (GPU address 0), tracked by image id, and committed only: a placed texture is `E_INVALIDARG`.
 //!
 //! Struct layouts **[A]\*** from `d3d12.h` v1.619.5 (x64): `D3D12_HEAP_PROPERTIES` 20 bytes, `D3D12_HEAP_DESC` 48,
 //! `D3D12_RESOURCE_DESC` 56.
@@ -16,7 +16,7 @@ use crate::rt::{HostPlace, Runtime, format, is_depth, lock};
 use ash::vk;
 use biscuit_gpu::host::HostBuffer;
 use biscuit_gpu::{ResidentImage, TextureDesc, TextureSpec};
-use biscuit_mem::page::PAGE_SIZE;
+use biscuit_mem::page::{PAGE_SHIFT, PAGE_SIZE};
 use std::ffi::c_void;
 use biscuit_mem::timeline::{MAX_QUEUES, Point, QueueId, RetireAt};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -119,10 +119,26 @@ impl Place {
         }
         let bytes = bytes.checked_next_multiple_of(PAGE_SIZE).ok_or(E_INVALIDARG)?;
         let x = &rt.xmem;
-        let va = x.reserve_in(bytes, PAGE_SIZE, x.base(), x.base() + x.bytes()).map_err(|_| E_OUTOFMEMORY)?;
+        // `W` takes its pool pages first (`WindowPages`): a heap whose binds could never be satisfied is refused here,
+        // never left queued to defer every later bind.
+        let pages = bytes >> PAGE_SHIFT;
+        if ty == HEAP_DEFAULT && !rt.w_pages.reserve(pages) {
+            return Err(E_OUTOFMEMORY);
+        }
+        let va = match x.reserve_in(bytes, PAGE_SIZE, x.base(), x.base() + x.bytes()) {
+            Ok(va) => va,
+            Err(_) => {
+                if ty == HEAP_DEFAULT {
+                    rt.w_pages.cancel(pages);
+                }
+                return Err(E_OUTOFMEMORY);
+            }
+        };
         if ty == HEAP_DEFAULT {
+            // A refused `map_device` queued no bind.
             if x.map_device(va, bytes).is_err() {
                 let _ = x.release(va);
+                rt.w_pages.cancel(pages);
                 return Err(E_OUTOFMEMORY);
             }
             rt.place_window(va, bytes);
@@ -175,8 +191,12 @@ impl Drop for Place {
             // SAFETY: no pending GPU work uses it (graveyard contract). Destroyed before the view goes.
             unsafe { buf.destroy(&self.rt.dev) };
         }
-        // `W`: queues the unbinds; `H`: unmaps the view and frees its private pages.
-        let _ = x.unmap(self.va);
+        // `W`: queues the unbinds, and the pages stay charged until the pool has them back; `H`: unmaps the view and
+        // frees its private pages.
+        let unmapped = x.unmap(self.va).is_ok();
+        if unmapped && self.ty == HEAP_DEFAULT {
+            self.rt.w_pages.release(self.bytes >> PAGE_SHIFT);
+        }
         let _ = x.release(self.va);
     }
 }
@@ -360,7 +380,9 @@ pub fn create(rt: &Arc<Runtime>, heap_type: u32, place: Option<Arc<Place>>, offs
             let (va, heap_type) = (place.va + offset, place.ty);
             Ok(Com::create(Res { rt: rt.clone(), place: Some(place), va, bytes: d.width, kind: ResKind::Buffer, desc: *d, heap_type }))
         }
-        DIM_TEX2D if heap_type == HEAP_DEFAULT => {
+        // A placed texture would need its image bound over the heap's pages (the overlap semantics of placed
+        // resources); a separate image is not that, so only committed textures exist until then.
+        DIM_TEX2D if heap_type == HEAP_DEFAULT && place.is_none() => {
             let t = texture(rt, d)?;
             Ok(Com::create(Res { rt: rt.clone(), place, va: 0, bytes: 0, kind: ResKind::Texture(Box::new(t)), desc: *d, heap_type }))
         }

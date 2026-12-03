@@ -233,8 +233,9 @@ impl Heap {
 
     /// Writes view `d` at `index`. Everything is validated first; then the record is claimed (a concurrent writer
     /// of the same index is a race: nothing changes), the host slot is taken and written (heap backend,
-    /// shader-visible), and the view is published. A failure after the claim leaves the record and slot unchanged,
-    /// or (host write failed after the slot was taken) publishes `Null` so no reader pairs the view with that slot.
+    /// shader-visible; a `Null` view clears the index instead), and the view is published. A failure after the claim
+    /// leaves the record and slot unchanged, or (host write failed after the slot was taken) clears the index and
+    /// publishes `Null` so no reader pairs the view with that slot.
     pub fn write(&self, index: u32, d: Desc) -> Result<(), Hresult> {
         let rec = self.records.get(index as usize).ok_or(E_INVALIDARG)?;
         let host_heap = match (&self.slots, &self.rt.desc) {
@@ -275,8 +276,15 @@ impl Heap {
         };
         // 2. Claim the record.
         let s = rec.begin().ok_or(E_INVALIDARG)?;
-        // 3. Heap backend: take and fill the host slot (a `Null` view is record-only: readers refuse it).
-        if let (Some((slots, heaps)), false) = (host_heap, matches!(host, HostWrite::None)) {
+        // 3. Heap backend: a `Null` view clears the index (its generation moves on and the old slot retires behind
+        // its readers), so a closed list recorded against the old view is refused at execute as stale. Any other view
+        // takes and fills a host slot.
+        if let (Some((slots, _)), true) = (host_heap, d == Desc::Null) {
+            if let Err(e) = slots.clear(index) {
+                rec.abort(s);
+                return Err(slot_error(e));
+            }
+        } else if let (Some((slots, heaps)), false) = (host_heap, matches!(host, HostWrite::None)) {
             let w = match slots.write(index) {
                 Ok(w) => w,
                 Err(e) => {
@@ -295,6 +303,8 @@ impl Heap {
                 }
             };
             if done.is_err() {
+                // The write already moved the generation on; clearing also retires the slot it took.
+                let _ = slots.clear(index);
                 rec.publish(s, Desc::Null, 0);
                 return Err(E_INVALIDARG);
             }

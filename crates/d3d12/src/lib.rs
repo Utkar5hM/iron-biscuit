@@ -24,11 +24,12 @@ pub mod sync;
 
 use crate::com::{E_FAIL, Guid, Hresult, hand_out};
 use crate::queue::Owner;
-use crate::rt::{Config, Descriptors, Report, Runtime, Teardown, lock};
+use crate::rt::{Config, Descriptors, Report, Runtime, Teardown, WindowPages, lock};
 use crate::sync::Watch;
 use biscuit_gpu::heap::root::RootBackend;
 use biscuit_gpu::{DescriptorHeaps, Device, L2Status, PipelineCompiler, PushImages, SparseWindow};
 use biscuit_lift::{HostFloatCaps, L1Cache, TargetCaps};
+use biscuit_mem::page::PAGE_SHIFT;
 use biscuit_os::{ExportKey, Registry, RegistryError, Xmem};
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -94,23 +95,32 @@ pub fn install(dev: Device, xmem: Arc<Xmem>, cfg: Config) -> Result<(), InstallE
     if slot.is_some() {
         return Err(InstallError::Installed);
     }
+    // A Slice 6 alias view binds one pool page at two window pages: the window needs sparse aliasing [A].
+    if !dev.caps.sparse_aliased {
+        return Err(InstallError::Gpu(biscuit_gpu::Error::Invalid("sparseResidencyAliased is not supported")));
+    }
     let l1 = Arc::new(L1Cache::open(&cfg.l1_dir).map_err(InstallError::Cache)?);
-    let window = SparseWindow::new(&dev, xmem.bytes())?;
-    let built = (|| -> Result<_, InstallError> {
-        let owner = Owner::new(&dev, &window, &xmem, &cfg)?;
-        let desc = match cfg.backend {
-            RootBackend::Heap => Descriptors::Heap(Box::new(DescriptorHeaps::new(&dev, cfg.resource_heap_bytes, cfg.sampler_heap_bytes)?)),
-            RootBackend::Push => Descriptors::Push(Box::new(PushImages::new(&dev)?)),
-        };
-        // The configured backend, not the device's capability: `Push` on a heap-capable device plans push layouts.
-        let compiler = PipelineCompiler::with_heap(&dev, cfg.l2_dir.as_deref(), cfg.workers, cfg.backend == RootBackend::Heap)?;
-        Ok((owner, desc, compiler))
-    })();
-    let (owner, desc, compiler) = match built {
-        Ok(b) => b,
+    // Built in order, each undone on a later failure: descriptor objects drop themselves, the compiler is shut down,
+    // the window is destroyed. The owner (timelines, slab, ring, surface) comes last, so no failure leaves it behind.
+    let desc = match cfg.backend {
+        RootBackend::Heap => Descriptors::Heap(Box::new(DescriptorHeaps::new(&dev, cfg.resource_heap_bytes, cfg.sampler_heap_bytes)?)),
+        RootBackend::Push => Descriptors::Push(Box::new(PushImages::new(&dev)?)),
+    };
+    // The configured backend, not the device's capability: `Push` on a heap-capable device plans push layouts.
+    let compiler = PipelineCompiler::with_heap(&dev, cfg.l2_dir.as_deref(), cfg.workers, cfg.backend == RootBackend::Heap)?;
+    let built = SparseWindow::new(&dev, xmem.bytes()).map_err(InstallError::from).and_then(|window| match Owner::new(&dev, &window, &xmem, &cfg) {
+        Ok(owner) => Ok((window, owner)),
         Err(e) => {
             // SAFETY: nothing was bound or submitted.
             unsafe { window.destroy(&dev) };
+            Err(e.into())
+        }
+    });
+    let (window, owner) = match built {
+        Ok(b) => b,
+        Err(e) => {
+            // SAFETY: no pipeline was requested.
+            let _ = unsafe { compiler.shutdown() };
             return Err(e);
         }
     };
@@ -131,6 +141,7 @@ pub fn install(dev: Device, xmem: Arc<Xmem>, cfg: Config) -> Result<(), InstallE
         host_caps: host_caps(&dev),
         target_caps: target_caps(&dev),
         pages: Runtime::page_map(&xmem),
+        w_pages: WindowPages::new(dev.caps.slab_bytes >> PAGE_SHIFT),
         aliases: Runtime::alias_view(),
         timelines: Default::default(),
         stats: Default::default(),
