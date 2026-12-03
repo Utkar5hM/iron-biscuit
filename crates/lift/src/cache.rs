@@ -872,11 +872,17 @@ impl L1Cache {
         if let Some(hit) = self.lookup(&key) {
             return Ok(hit);
         }
+        self.lift_missed(&key, code, cfg).map(|out| (out, L1Source::Lifted))
+    }
+
+    /// Lifts `code` under `cfg` after [`get`](Self::get) missed `key` (its key) and stores the result: a caller that
+    /// must know about a miss before lifting skips a second lookup. Lift errors are not cached.
+    pub fn lift_missed(&self, key: &ShaderKey, code: &[u32], cfg: &LiftConfig) -> Result<Arc<LiftOutput>, LiftError> {
         let out = Arc::new(crate::lift_program(code, cfg)?);
-        self.store(&key, &out);
-        self.remember(&key, &out);
+        self.store(key, &out);
+        self.remember(key, &out);
         self.stats.lifted.fetch_add(1, Ordering::Relaxed);
-        Ok((out, L1Source::Lifted))
+        Ok(out)
     }
 
     /// Counters since the cache was opened.
