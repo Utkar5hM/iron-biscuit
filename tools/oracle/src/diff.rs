@@ -1,5 +1,5 @@
-//! `oracle diff [--wave 32|64|both] [--validate] [--bench] [--dump-dir <dir>] [--only <name>]`: end-to-end differential
-//! oracle of the lifter (spec 10 §7 items 3, 4 and 6).
+//! `oracle diff [--wave 32|64|both] [--validate] [--bench] [--spirv-opt] [--dump-dir <dir>] [--only <name>]`:
+//! end-to-end differential oracle of the lifter (spec 10 §7 items 3, 4 and 6).
 //!
 //! 1. **AMD RDNA2 iGPU** (one device open at a time, never both): every corpus kernel is compiled from GLSL and run
 //!    natively with the required subgroup size; the driver's `.text` and PAL metadata (`VK_AMD_shader_info`) give the
@@ -14,9 +14,11 @@
 //! hand-encoded kernels of [`crate::isa_kernels`] have no native run; their golden is the closed-form expectation (an
 //! LDS kernel such as `isa_ds_read2_swizzle` carries its `lds_bytes` in the case's base config, kept by [`lift`]).
 //! `--validate` reruns the whole command under `VK_LAYER_KHRONOS_validation` + synchronization validation (implicit
-//! layers disabled) and fails on any VUID or `SYNC-HAZARD` line.
+//! layers disabled) and fails on any VUID or `SYNC-HAZARD` line. `--spirv-opt` adds the Spec 24 C1 size and latency
+//! summary per target (see [`crate::gfx_diff::c1_summary`]).
 
 use crate::corpus::{self, AMD_IGPU, GROUPS, IN_WORDS, OUT_WORDS, REPS};
+use crate::gfx_diff::{OptRow, c1_summary, opt_words};
 use crate::gpu::{self, Caps, Ctx, Push, Spec};
 use crate::{Res, capture, elf, isa_kernels, opt, pal, tool};
 use biscuit_isa::MaskWidth;
@@ -73,6 +75,8 @@ pub struct Target {
     lat: (f64, f64),
     /// `spirv-val` failures (vulkan1.3, vulkan1.4).
     val: Vec<String>,
+    /// Words after `spirv-opt -O` (`--spirv-opt` only).
+    opt: Option<Result<usize, String>>,
     /// Output and GPU time.
     run: Option<RunOut>,
 }
@@ -130,7 +134,7 @@ fn base_config(m: &pal::CsMeta) -> Result<LiftConfig, String> {
 }
 
 /// Lifts `case` for a device; `reps` repetitions time the lift.
-fn lift(case: &Case, caps: &Caps, native64: bool, reps: u32, dir: &Path, tag: &str) -> Target {
+fn lift(case: &Case, caps: &Caps, native64: bool, reps: u32, measure: bool, dir: &Path, tag: &str) -> Target {
     let strategy = match (case.base.wave, native64) {
         (MaskWidth::Wave32, _) => WaveStrategy::Native32,
         (MaskWidth::Wave64, true) => WaveStrategy::Native64,
@@ -146,7 +150,7 @@ fn lift(case: &Case, caps: &Caps, native64: bool, reps: u32, dir: &Path, tag: &s
     }
     times.sort_by(f64::total_cmp);
     let pct = |p: f64| times.get(((times.len() - 1) as f64 * p).round() as usize).copied().unwrap_or(0.0);
-    let mut val = Vec::new();
+    let (mut val, mut opt) = (Vec::new(), None);
     if let Ok(out) = &lifted {
         let path = dir.join(format!("{}.w{}.{tag}.spv", case.name, case.wave));
         let file = path.to_string_lossy().into_owned();
@@ -163,8 +167,9 @@ fn lift(case: &Case, caps: &Caps, native64: bool, reps: u32, dir: &Path, tag: &s
             }
             Err(e) => val.push(e.to_string()),
         }
+        opt = (measure && val.is_empty()).then(|| opt_words(&path));
     }
-    Target { strategy, lifted, lat: (pct(0.5), pct(0.99)), val, run: None }
+    Target { strategy, lifted, lat: (pct(0.5), pct(0.99)), val, opt, run: None }
 }
 
 fn run_lifted(ctx: &Ctx, case: &Case, t: &mut Target) {
@@ -285,6 +290,7 @@ pub fn diff(args: &[String]) -> Res<bool> {
         w => return Err(format!("--wave must be 32, 64 or both, got `{w}`").into()),
     };
     let reps = if args.iter().any(|a| a == "--bench") { 200 } else { 5 };
+    let measure = args.iter().any(|a| a == "--spirv-opt");
     let only = opt(args, "--only");
     let dir = match opt(args, "--dump-dir") {
         Some(d) => PathBuf::from(d),
@@ -304,7 +310,7 @@ pub fn diff(args: &[String]) -> Res<bool> {
             cases.extend(isa_kernels::cases().into_iter().filter(|c| only.is_none_or(|o| c.name.contains(o))));
         }
         for c in cases.iter_mut().filter(|c| c.error.is_none()) {
-            let mut t = lift(c, &amd.caps, true, reps, &dir, "amd");
+            let mut t = lift(c, &amd.caps, true, reps, measure, &dir, "amd");
             run_lifted(&amd, c, &mut t);
             c.targets[0] = Some(t);
         }
@@ -314,13 +320,14 @@ pub fn diff(args: &[String]) -> Res<bool> {
         println!("phase 2: {} (subgroup {}..{}, denorm_preserve={} denorm_ftz={} sz_inf_nan={} ucf={} fma_f32={})", nv.name, nv.caps.sg_range.0, nv.caps.sg_range.1, nv.caps.denorm_preserve, nv.caps.denorm_ftz, nv.caps.sz_inf_nan, nv.caps.ucf, nv.caps.fma_f32);
         for c in cases.iter_mut().filter(|c| c.error.is_none()) {
             let native64 = nv.caps.sg_range.1 >= 64 && nv.caps.sg_range.0 <= 64;
-            let mut t = lift(c, &nv.caps, native64, reps, &dir, "nv");
+            let mut t = lift(c, &nv.caps, native64, reps, measure, &dir, "nv");
             run_lifted(&nv, c, &mut t);
             c.targets[1] = Some(t);
         }
     }
     println!("kernel                 wave dwords | target  strategy  lift_p50/p99_us spv_words gpu_us | result");
     let mut counts = [[0u32; 4]; 2];
+    let (mut c1, mut c1_lat): ([Vec<OptRow>; 2], [Vec<f64>; 2]) = Default::default();
     let mut failed = 0;
     for c in &cases {
         if let Some(e) = &c.error {
@@ -336,6 +343,15 @@ pub fn diff(args: &[String]) -> Res<bool> {
             counts[i][o as usize] += 1;
             failed += usize::from(o == Outcome::Fail);
             let words = t.lifted.as_ref().map_or(0, |l| l.spirv.len());
+            let name = format!("{}.w{}", c.name, c.wave);
+            match &t.opt {
+                Some(Ok(w)) => c1[i].push((name, words, *w)),
+                Some(Err(e)) => println!("{:<34} | spirv-opt {name}: {e}", ""),
+                None => {}
+            }
+            if t.lifted.is_ok() {
+                c1_lat[i].push(t.lat.0);
+            }
             let gpu = t.run.as_ref().and_then(|r| r.as_ref().ok()).and_then(|r| r.1);
             println!(
                 "{:<34} | {:<7} {:<9} {:>7.1}/{:<7.1} {:>9} {:>6} | {v}",
@@ -347,6 +363,11 @@ pub fn diff(args: &[String]) -> Res<bool> {
                 words,
                 us(gpu)
             );
+        }
+    }
+    if measure {
+        for (i, t) in ["amd", "rtx5070"].iter().enumerate() {
+            c1_summary(t, &c1[i], std::mem::take(&mut c1_lat[i]));
         }
     }
     for (i, n) in ["amd-igpu lifted", "rtx5070 lifted"].iter().enumerate() {

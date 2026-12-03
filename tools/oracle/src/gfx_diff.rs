@@ -1,4 +1,4 @@
-//! `oracle gfx-diff [--validate] [--bench] [--device amd|rtx|both] [--only <name>] [--dump-dir <dir>]
+//! `oracle gfx-diff [--validate] [--bench] [--spirv-opt] [--device amd|rtx|both] [--only <name>] [--dump-dir <dir>]
 //! [--plant-swapped-export]`: VS + PS differential oracle of the graphics lifter (spec 15 §7 checks 2-6 and 12).
 //!
 //! 1. **AMD RDNA2 iGPU** (one device open at a time): each case's GLSL pair (`corpus/gfx/`) is compiled and drawn
@@ -15,6 +15,8 @@
 //! such a pair are n/a, and at least one case must be planted). `--bench` times
 //! the cold lift of each stage n = 200 times (budget p99 <= 2 ms in release). With `llvm-objdump` on `PATH` (or
 //! `LLVM_OBJDUMP`) the `biscuit-isa` text of each stage is compared with `llvm-objdump -d --mcpu=gfx1030` (check 2).
+//! `--spirv-opt` also runs `spirv-opt -O` (on `PATH` or `SPIRV_OPT`) on every validated lifted module and prints the
+//! words over its result and the lift p50 / p99 over the corpus per target (Spec 24 C1); it never feeds the pipeline.
 
 use crate::corpus::{self, AMD_IGPU};
 use crate::diff::{RTX, host_caps, validated};
@@ -345,6 +347,8 @@ struct StageLift {
     val: Vec<String>,
     /// Cold-lift latency p50 / p99 in µs.
     lat: (f64, f64),
+    /// Words after `spirv-opt -O` (`--spirv-opt` only).
+    opt: Option<Result<usize, String>>,
 }
 
 /// Result of one case.
@@ -372,7 +376,7 @@ fn pct(times: &mut [f64], p: f64) -> f64 {
     times.get(((times.len().max(1) - 1) as f64 * p).round() as usize).copied().unwrap_or(0.0)
 }
 
-fn lift_stage(st: &StageCode, ctx: &Ctx, reps: u32, dir: &Path, tag: &str) -> StageLift {
+fn lift_stage(st: &StageCode, ctx: &Ctx, reps: u32, measure: bool, dir: &Path, tag: &str) -> StageLift {
     let cfg = LiftConfig { host: host_caps(&ctx.caps), target: target(ctx), ..st.cfg.clone() };
     let mut times = Vec::new();
     let mut lifted = Err(String::new());
@@ -381,11 +385,43 @@ fn lift_stage(st: &StageCode, ctx: &Ctx, reps: u32, dir: &Path, tag: &str) -> St
         lifted = lift_program(&st.code, &cfg).map_err(|e| e.to_string());
         times.push(t.elapsed().as_secs_f64() * 1e6);
     }
-    let mut val = Vec::new();
+    let (mut val, mut opt) = (Vec::new(), None);
     if let Ok(out) = &lifted {
-        val = spirv_val(&dir.join(format!("{tag}.spv")), &out.spirv);
+        let path = dir.join(format!("{tag}.spv"));
+        val = spirv_val(&path, &out.spirv);
+        opt = (measure && val.is_empty()).then(|| opt_words(&path));
     }
-    StageLift { lifted, val, lat: (pct(&mut times, 0.5), pct(&mut times, 0.99)) }
+    StageLift { lifted, val, lat: (pct(&mut times, 0.5), pct(&mut times, 0.99)), opt }
+}
+
+/// Words of the module at `spv` after `spirv-opt -O`: an external size oracle for `--spirv-opt`, never in the pipeline.
+pub fn opt_words(spv: &Path) -> Result<usize, String> {
+    let out = spv.with_extension("opt.spv");
+    let (src, dst) = (spv.to_string_lossy().into_owned(), out.to_string_lossy().into_owned());
+    match capture(&tool("SPIRV_OPT", "spirv-opt"), &["-O", "--target-env=vulkan1.3", &src, "-o", &dst]) {
+        Ok((true, _)) => std::fs::metadata(&out).map(|m| m.len() as usize / 4).map_err(|e| e.to_string()),
+        Ok((false, log)) => Err(log.trim().to_owned()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// One `--spirv-opt` row: module name, our words, words after `spirv-opt -O`.
+pub type OptRow = (String, usize, usize);
+
+/// Prints the C1 size and latency summary of one target: words over `spirv-opt -O` (corpus total and worst module) and
+/// the corpus p50 / p99 of the per-module lift p50 (µs).
+pub fn c1_summary(target: &str, rows: &[OptRow], mut lift_p50: Vec<f64>) {
+    let (ours, opt) = rows.iter().fold((0, 0), |(a, b), r| (a + r.1, b + r.2));
+    let over = |a: usize, b: usize| 100.0 * (a as f64 - b as f64) / b.max(1) as f64;
+    let worst = rows.iter().max_by(|a, b| over(a.1, a.2).total_cmp(&over(b.1, b.2)));
+    let worst = worst.map_or(String::from("n/a"), |r| format!("{} {}/{} ({:+.1}%)", r.0, r.1, r.2, over(r.1, r.2)));
+    let n = rows.len();
+    println!(
+        "c1 {target}: modules={n} words={ours} spirv-opt-O={opt} ({:+.1}%) worst={worst} | lift_us p50={:.1} p99={:.1}",
+        over(ours, opt),
+        pct(&mut lift_p50, 0.5),
+        pct(&mut lift_p50, 0.99)
+    );
 }
 
 /// Writes `spirv` to `path` and runs `spirv-val` for vulkan1.3 and vulkan1.4; returns the failures.
@@ -482,8 +518,9 @@ fn compare(golden: &[u32], got: &[u32]) -> Verdict {
 }
 
 /// Lifts both stages for `ctx`, draws them and compares with the golden.
-fn run_target(ctx: &Ctx, run: &CaseRun, reps: u32, dir: &Path, tag: &str) -> ([StageLift; 2], Verdict) {
-    let lifts = [0, 1].map(|i| lift_stage(&run.stages[i], ctx, reps, dir, &format!("{}.{}.{tag}", run.case.name, ["vs", "ps"][i])));
+fn run_target(ctx: &Ctx, run: &CaseRun, reps: u32, measure: bool, dir: &Path, tag: &str) -> ([StageLift; 2], Verdict) {
+    let stage_tag = |i: usize| format!("{}.{}.{tag}", run.case.name, ["vs", "ps"][i]);
+    let lifts = [0, 1].map(|i| lift_stage(&run.stages[i], ctx, reps, measure, dir, &stage_tag(i)));
     let verdict = (|| -> Result<Verdict, String> {
         let mut outs = Vec::new();
         for (l, st) in lifts.iter().zip(["vs", "ps"]) {
@@ -632,6 +669,7 @@ pub fn gfx_diff(args: &[String]) -> Res<bool> {
     let bench = args.iter().any(|a| a == "--bench");
     let reps = if bench { 200 } else { 1 };
     let plant = args.iter().any(|a| a == "--plant-swapped-export");
+    let measure = args.iter().any(|a| a == "--spirv-opt");
     let only = opt(args, "--only");
     let dir = match opt(args, "--dump-dir") {
         Some(d) => PathBuf::from(d),
@@ -648,7 +686,7 @@ pub fn gfx_diff(args: &[String]) -> Res<bool> {
         }
         if device != "rtx" {
             for run in runs.iter_mut().filter(|r| r.error.is_none() && (!plant || r.plant.is_some())) {
-                run.targets[0] = Some(run_target(&amd, run, reps, &dir, "amd"));
+                run.targets[0] = Some(run_target(&amd, run, reps, measure, &dir, "amd"));
             }
         }
     }
@@ -657,17 +695,18 @@ pub fn gfx_diff(args: &[String]) -> Res<bool> {
         let g = nv.caps.gfx;
         println!("phase 2: {} (float16={} float16_controls={} nonuniform={} cube_array={})", nv.name, g.float16, g.float16_controls, g.nonuniform, g.cube_array);
         for run in runs.iter_mut().filter(|r| r.error.is_none() && (!plant || r.plant.is_some())) {
-            run.targets[1] = Some(run_target(&nv, run, reps, &dir, "nv"));
+            run.targets[1] = Some(run_target(&nv, run, reps, measure, &dir, "nv"));
         }
     }
-    report(&runs, plant, bench)
+    report(&runs, plant, bench, measure)
 }
 
-fn report(runs: &[CaseRun], plant: bool, bench: bool) -> Res<bool> {
+fn report(runs: &[CaseRun], plant: bool, bench: bool, measure: bool) -> Res<bool> {
     println!("case           dwords vs/ps | golden fnv1a64 covered | target  lift_us vs p50/p99  ps p50/p99  spv vs/ps | result");
     let mut failed = 0;
     let mut planted = 0;
     let mut lat = [Vec::new(), Vec::new()];
+    let (mut c1, mut c1_lat): ([Vec<OptRow>; 2], [Vec<f64>; 2]) = Default::default();
     for r in runs {
         if let Some(e) = &r.error {
             println!("{:<14} ERROR {e}", r.case.name);
@@ -695,6 +734,13 @@ fn report(runs: &[CaseRun], plant: bool, bench: bool) -> Res<bool> {
             let Some((lifts, v)) = t else { continue };
             for (s, l) in lifts.iter().enumerate() {
                 lat[s].push(l.lat.1);
+                c1_lat[i].push(l.lat.0);
+                let name = format!("{}.{}", r.case.name, ["vs", "ps"][s]);
+                match (&l.lifted, &l.opt) {
+                    (Ok(o), Some(Ok(w))) => c1[i].push((name, o.spirv.len(), *w)),
+                    (_, Some(Err(e))) => println!("{:<29}spirv-opt {name}: {e}", ""),
+                    _ => {}
+                }
             }
             let ok = match (plant, v) {
                 (true, Verdict::Diff(..)) => {
@@ -728,6 +774,11 @@ fn report(runs: &[CaseRun], plant: bool, bench: bool) -> Res<bool> {
         }
     }
     let max = |v: &[f64]| v.iter().copied().fold(0.0f64, f64::max);
+    if measure {
+        for (i, t) in ["amd", "rtx5070"].iter().enumerate() {
+            c1_summary(t, &c1[i], std::mem::take(&mut c1_lat[i]));
+        }
+    }
     if bench {
         let build = if cfg!(debug_assertions) { "debug build: budgets apply to release" } else { "release" };
         let over = lat.iter().any(|l| max(l) > 2000.0);

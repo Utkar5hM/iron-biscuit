@@ -13,12 +13,12 @@
 //! - `oracle run-spv <file.spv> --inputs <in.bin> --out <out.bin> [--uuid <hex>] [--local-x N] [--groups-x G]
 //!   [--req-subgroup 32|64] [--push-hex ...] [--push-bytes N]`: run any compute SPIR-V (always `spirv-val`-checked first) on either GPU with the same ABI.
 //!
-//! - `oracle diff [--wave 32|64|both] [--validate] [--bench] [--dump-dir <dir>] [--only <name>]`: decode and lift the
-//!   AMD driver's own RDNA2 code for every corpus kernel plus the hand-encoded ISA kernels, then run the lifted SPIR-V
-//!   on the RDNA2 iGPU and on the RTX 5070 (one device at a time) and compare bit-for-bit with the native output
-//!   (see `diff.rs`).
-//! - `oracle gfx-diff [--device amd|rtx|both] [--validate] [--bench] [--plant-swapped-export] [--only <name>]
-//!   [--dump-dir <dir>]`: the same for paired VS + PS pipelines drawn into an `R8G8B8A8_UNORM` target, the AMD
+//! - `oracle diff [--wave 32|64|both] [--validate] [--bench] [--spirv-opt] [--dump-dir <dir>] [--only <name>]`: decode
+//!   and lift the AMD driver's own RDNA2 code for every corpus kernel plus the hand-encoded ISA kernels, then run the
+//!   lifted SPIR-V on the RDNA2 iGPU and on the RTX 5070 (one device at a time) and compare bit-for-bit with the
+//!   native output (see `diff.rs`). `--spirv-opt` adds the Spec 24 C1 size and lift-latency summary.
+//! - `oracle gfx-diff [--device amd|rtx|both] [--validate] [--bench] [--spirv-opt] [--plant-swapped-export]
+//!   [--only <name>] [--dump-dir <dir>]`: the same for paired VS + PS pipelines drawn into an `R8G8B8A8_UNORM` target, the AMD
 //!   iGPU's native draw being the golden (see `gfx_diff.rs`).
 //! - `oracle l1 --check [--update] [--dump-dir <dir>]`: lift the VS + PS and ISA-kernel corpus in two processes,
 //!   compare the bytes and check each SPIR-V hash against the committed `l1-hashes.txt` (see `l1.rs`).

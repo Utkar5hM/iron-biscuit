@@ -2,8 +2,8 @@
 //!
 //! Pipeline: decode (reachable offsets) → register-form IR → Braun SSA → ReadLaneElimination → resource discovery →
 //! SSA destruction → structurisation (reducible recovery, irreducible dispatcher) → mandatory R1–R7 check → SSA →
-//! float-mode policy → wave lowering (Native32 / Native64 / Paired64) → implicit-derivative uniformity check → SPIR-V
-//! 1.6 emission.
+//! float-mode policy → wave lowering (Native32 / Native64 / Paired64) → implicit-derivative uniformity check → value
+//! numbering → SPIR-V 1.6 emission.
 //!
 //! Must not depend on any runtime crate or on a console container format. Design: `docs/decisions/D4`, specs 01-02, 10.
 //!
@@ -42,7 +42,7 @@ pub use structurize::MAX_SCC_ENTRIES;
 
 /// Version of the lifter's observable output: bumped by any change to the SPIR-V emitted for the same code and
 /// configuration, to [`BindingDesc`] or to the L1 cache encoding (spec 15 §3-§4). Part of every L1 file.
-pub const SCHEMA_VERSION: u16 = 4;
+pub const SCHEMA_VERSION: u16 = 5;
 
 /// Live twinned-VGPR budget of a Paired64 shader (spec 10 §5).
 pub const PAIRED_SHADOW_BUDGET: u32 = 128;
@@ -86,6 +86,7 @@ fn compile_func(mut func: ir::Function, config: &LiftConfig) -> Result<LiftOutpu
     let float = denorm::apply(&mut func, config)?;
     wave64::lower(&mut func, config)?;
     structurize::check_derivatives(&func)?;
+    passes::value_number(&mut func);
     let launch = wave64::launch(config)?;
     let spirv = spirv::emit(&func, config, &res, &float, &launch)?;
     let binding = BindingDesc {

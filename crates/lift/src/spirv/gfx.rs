@@ -55,8 +55,14 @@ impl Emitter<'_> {
         self.m.vec(u, 4)
     }
 
-    /// `u32` dword as an `f32`.
+    /// `u32` dword as an `f32`: the float the dword was bitcast from, a float constant, or a bitcast.
     fn as_f32(&mut self, v: u32) -> u32 {
+        if let Some(&x) = self.f32_src.get(&v) {
+            return x;
+        }
+        if let Some(&bits) = self.u32_bits.get(&v) {
+            return self.cnst(Ty::F32, bits);
+        }
         let f = self.m.float(32);
         self.emit(op::BITCAST, f, &[v])
     }

@@ -1,14 +1,258 @@
 //! SSA passes before structurisation: 64-bit pair folding, ReadLaneElimination (spec 02 inv 9) and resource
 //! discovery against the Slice 2 push layout (spec 10 §3). Discovery fails closed: every descriptor, bank load and
-//! device address must trace to declared entry state, else [`LiftError::ResourceUnresolved`].
+//! device address must trace to declared entry state, else [`LiftError::ResourceUnresolved`]. After wave lowering,
+//! [`value_number`] folds and shares the per-instruction lane predicates and address arithmetic (Spec 24 C2).
 
 use crate::config::{
     BankBinding, BdaRange, BufferBinding, ConstantPath, DescSource, DescTable, ImageBinding, ImageDim, ImageKind,
     LiftConfig, LiftError, PushField, SamplerBinding, WINDOW_RECORD_BYTES,
 };
-use crate::ir::{Builtin, Function, ImgRes, Inst, IntCmp, IrOp, Res, Ty, Value};
-use crate::ssa;
+use crate::ir::{Block, BlockId, Builtin, Function, ImgRes, Inst, IntCmp, IrOp, Merge, Res, Terminator, Ty, Value};
+use crate::{cfg, ssa};
 use std::collections::HashMap;
+
+/// Pure integer, bitwise, boolean, selection, float and conversion operations and invocation-constant reads: equal
+/// operation, operands and type give an equal result anywhere the first one dominates. Float results depend on the
+/// operands only, because the float mode is module-wide once [`crate::denorm`] has removed every
+/// [`IrOp::SetFloatMode`] and the emitter decorates by operation. Memory reads, derivatives and `HelperInvocation`
+/// (it changes on demote) are left alone.
+fn numberable(op: &IrOp) -> bool {
+    use IrOp::*;
+    match op {
+        Builtin(b) => *b != crate::ir::Builtin::HelperInvocation,
+        Const(_) | IAdd | ISub | IMul | UMulHi | SMulHi | UDiv | UMod | And | Or | Xor | Not | Shl | LShr | AShr
+        | BitExtractU | BitExtractS | BitInsert | BitReverse | BitCount | FindLsb | FindMsbU | FindMsbS | UMin | UMax
+        | SMin | SMax | ICmp(_) | LogicalAnd | LogicalOr | LogicalNot | Select | UConvert | SConvert | Bitcast
+        | Construct | Extract(_) | MakeU64 | U64Lo | U64Hi | PushLoad(_) | DenormFlushF32 => true,
+        FCmp(_) | FAdd | FSub | FMul | FDiv | Fma | FMin | FMax | FAbs | FNeg | Floor | Ceil | Trunc | RoundEven
+        | Fract | Sqrt | InvSqrt | Rcp | Exp2 | Log2 | Sin | Cos | Ldexp | Saturate | MulLegacy | FmaLegacy
+        | ConvFToU | ConvFToS | ConvUToF | ConvSToF | FConvert => true,
+        _ => false,
+    }
+}
+
+fn commutative(op: &IrOp) -> bool {
+    use IrOp::*;
+    matches!(
+        op,
+        IAdd | IMul | UMulHi | SMulHi | And | Or | Xor | UMin | UMax | SMin | SMax | LogicalAnd | LogicalOr
+            | ICmp(IntCmp::Eq | IntCmp::Ne)
+    )
+}
+
+/// Definitions [`identity`] looks through: bitcast sources, flush results and every constant's bits (floats too).
+#[derive(Default)]
+struct Seen {
+    cast: HashMap<Value, Value>,
+    flushed: std::collections::HashSet<Value>,
+    bits: HashMap<Value, u64>,
+}
+
+/// The operand a [`numberable`] instruction reduces to by an identity: a select on a known or redundant condition,
+/// a neutral constant operand, a bitcast to the operand's own type or back through another bitcast, a flush of a
+/// flushed value or of a constant that is not an FP32 denormal.
+fn identity(
+    op: &IrOp,
+    a: &[Value],
+    ty: Ty,
+    k: impl Fn(Value) -> Option<u64>,
+    ty_of: impl Fn(Value) -> Ty,
+    seen: &Seen,
+) -> Option<Value> {
+    let ones = if ty == Ty::Bool { 1 } else { ty.ones() };
+    match (op, a) {
+        (IrOp::Select, &[c, t, f]) => match k(c) {
+            Some(c) => Some(if c != 0 { t } else { f }),
+            None => (t == f).then_some(t),
+        },
+        (IrOp::IAdd | IrOp::Or | IrOp::Xor | IrOp::LogicalOr, &[x, y]) | (IrOp::And | IrOp::LogicalAnd, &[x, y]) => {
+            let neutral = if matches!(op, IrOp::And | IrOp::LogicalAnd) { ones } else { 0 };
+            if k(y) == Some(neutral) { Some(x) } else { (k(x) == Some(neutral)).then_some(y) }
+        }
+        (IrOp::ISub | IrOp::Shl | IrOp::LShr | IrOp::AShr, &[x, y]) => (k(y) == Some(0)).then_some(x),
+        (IrOp::Bitcast, &[x]) if ty_of(x) == ty => Some(x),
+        (IrOp::Bitcast, &[x]) => seen.cast.get(&x).copied().filter(|&src| ty_of(src) == ty),
+        (IrOp::DenormFlushF32, &[x]) => {
+            let normal = seen.bits.get(&x).is_some_and(|b| b & 0x7F80_0000 != 0 || b & 0x007F_FFFF == 0);
+            (normal || seen.flushed.contains(&x)).then_some(x)
+        }
+        _ => None,
+    }
+}
+
+/// Post-lowering cleanup on structured SSA: every [`numberable`] integer result that
+/// [`fold_consts`](crate::wave64::fold_consts) proves constant becomes a `Const`, every one that reduces to an operand
+/// by an [`identity`] (or a phi of one value) becomes that operand, then each numberable instruction equal to one in a
+/// dominating position (same block earlier, or a dominating block) is replaced by it. Selections on a now-constant
+/// condition are folded by [`fold_branches`] and numbering reruns until none is left; straight chains are joined
+/// ([`join_chains`]) and liveness DCE drops the copies. The guest lifts one predicate and one address computation per
+/// instruction; this is where they are shared.
+pub fn value_number(func: &mut Function) {
+    number(func);
+    func.dce();
+    while fold_branches(func) {
+        number(func);
+        func.dce();
+    }
+    join_chains(func);
+}
+
+/// Blocks named by a merge instruction (selection merges, loop merges and continue targets).
+fn merge_named(func: &Function) -> Vec<bool> {
+    let mut named = vec![false; func.blocks.len()];
+    for m in func.blocks.iter().filter_map(|b| b.merge) {
+        let (a, b) = match m {
+            Merge::Selection(x) => (x, x),
+            Merge::Loop { merge, cont } => (merge, cont),
+        };
+        named[a.index()] = true;
+        named[b.index()] = true;
+    }
+    named
+}
+
+/// Appends to a block without a merge instruction the successor it branches to when that successor has no other
+/// predecessor, no phis and no merge-instruction mention: the structurizer's straight chains become one host block.
+fn join_chains(func: &mut Function) {
+    let (named, preds) = (merge_named(func), func.preds());
+    let mut gone = vec![false; func.blocks.len()];
+    for b in 0..func.blocks.len() {
+        while let (Terminator::Branch(s), None) = (&func.blocks[b].term, func.blocks[b].merge) {
+            let s = s.index();
+            let phis = func.blocks[s].insts.iter().any(|i| matches!(i.op, IrOp::Phi(_)));
+            if gone[b] || s == b || s == 0 || named[s] || preds[s].len() != 1 || phis {
+                break;
+            }
+            let empty = Block { insts: Vec::new(), term: Terminator::Return, merge: None };
+            let next = std::mem::replace(&mut func.blocks[s], empty);
+            gone[s] = true;
+            for t in next.term.succs() {
+                for inst in &mut func.blocks[t.index()].insts {
+                    if let IrOp::Phi(ps) = &mut inst.op {
+                        ps.iter_mut().filter(|p| p.index() == s).for_each(|p| *p = BlockId(b as u32));
+                    }
+                }
+            }
+            let block = &mut func.blocks[b];
+            block.insts.extend(next.insts);
+            (block.term, block.merge) = (next.term, next.merge);
+        }
+    }
+    let order: Vec<usize> = (0..func.blocks.len()).filter(|&b| !gone[b]).collect();
+    func.reorder(&order);
+}
+
+/// Selections on a constant condition whose untaken side is the merge block or an empty arm that only branches to
+/// it: the header branches straight to the taken side, the empty arm goes, and merge phis drop the dead edge. Folds
+/// are undone together if a block a remaining merge instruction names would become unreachable (the taken side may
+/// never reach the merge). Returns whether anything changed.
+fn fold_branches(func: &mut Function) -> bool {
+    let defs = func.defs();
+    let preds = func.preds();
+    let mut cuts = Vec::new();
+    for h in 0..func.blocks.len() {
+        let block = &func.blocks[h];
+        let (Terminator::CondBranch { cond, t, f }, Some(Merge::Selection(m))) = (&block.term, block.merge) else {
+            continue;
+        };
+        let Some(c) = func.const_of(&defs, *cond) else { continue };
+        let (taken, dead) = if c != 0 { (*t, *f) } else { (*f, *t) };
+        let arm = &func.blocks[dead.index()];
+        let empty = dead != m && arm.insts.is_empty() && arm.merge.is_none() && arm.term == Terminator::Branch(m);
+        if taken == dead || !(dead == m || empty && preds[dead.index()] == [h]) {
+            continue;
+        }
+        cuts.push((h, taken, if dead == m { h } else { dead.index() }, m));
+    }
+    if cuts.is_empty() {
+        return false;
+    }
+    let saved = func.blocks.clone();
+    for &(h, taken, from, m) in &cuts {
+        func.blocks[h].term = Terminator::Branch(taken);
+        func.blocks[h].merge = None;
+        for inst in &mut func.blocks[m.index()].insts {
+            let IrOp::Phi(ps) = &mut inst.op else { continue };
+            if let Some(i) = ps.iter().position(|p| p.index() == from) {
+                ps.remove(i);
+                inst.args.remove(i);
+            }
+        }
+    }
+    let mut live = vec![false; func.blocks.len()];
+    for b in cfg::rpo(&func.succs(), 0) {
+        live[b] = true;
+    }
+    if merge_named(func).iter().zip(&live).any(|(&n, &l)| n && !l) {
+        func.blocks = saved;
+        return false;
+    }
+    let order: Vec<usize> = (0..func.blocks.len()).filter(|&b| live[b]).collect();
+    func.reorder(&order);
+    true
+}
+
+/// Value-numbering key: operation, operands (sorted when commutative) and result type.
+type Key = (IrOp, Vec<Value>, Ty);
+
+fn number(func: &mut Function) {
+    let consts = crate::wave64::fold_consts(func);
+    let (succs, preds) = (func.succs(), func.preds());
+    let dom = cfg::dominators(&succs, &preds);
+    let mut table: HashMap<Key, Vec<(usize, Value)>> = HashMap::new();
+    let mut repl: Vec<Value> = (0..func.values.len() as u32).map(Value).collect();
+    let mut seen = Seen::default();
+    let values = &func.values;
+    for b in cfg::rpo(&succs, 0) {
+        for inst in &mut func.blocks[b].insts {
+            for a in &mut inst.args {
+                *a = repl[a.index()];
+            }
+            if let (IrOp::Phi(_), Some(r), Some(&x)) = (&inst.op, inst.result, inst.args.first()) {
+                if inst.args.iter().all(|&a| a == x) {
+                    repl[r.index()] = x;
+                }
+                continue;
+            }
+            let Some(r) = inst.result.filter(|_| numberable(&inst.op)) else { continue };
+            let ty = values[r.index()];
+            if let Some(k) = consts[r.index()].filter(|_| ty == Ty::Bool || matches!(ty.bits(), 32 | 64)) {
+                inst.op = IrOp::Const(k);
+                inst.args.clear();
+            }
+            // A bitcast of a constant is the constant's bits in the new type (an `f32` constant is its bits).
+            let same_width = |x: Value| values[x.index()].components() == 1 && values[x.index()].bits() == ty.bits();
+            if let (IrOp::Bitcast, &[x]) = (&inst.op, &inst.args[..]) {
+                if let Some(&b) = seen.bits.get(&x).filter(|_| ty.components() == 1 && same_width(x)) {
+                    inst.op = IrOp::Const(b);
+                    inst.args.clear();
+                }
+            }
+            let scalar = |v: Value| Some(values[v.index()]).filter(|t| !t.is_float() && t.components() == 1);
+            let k = |v: Value| scalar(v).and(consts[v.index()]);
+            if let Some(v) = identity(&inst.op, &inst.args, ty, k, |v| values[v.index()], &seen) {
+                repl[r.index()] = v;
+                continue;
+            }
+            match inst.op {
+                IrOp::Bitcast => _ = seen.cast.insert(r, inst.args[0]),
+                IrOp::DenormFlushF32 => _ = seen.flushed.insert(r),
+                IrOp::Const(b) => _ = seen.bits.insert(r, b),
+                _ => {}
+            }
+            let mut args = inst.args.clone();
+            if commutative(&inst.op) {
+                args.sort_unstable();
+            }
+            let list = table.entry((inst.op.clone(), args, ty)).or_default();
+            match list.iter().find(|(d, _)| dom.dominates(*d, b)) {
+                Some(&(_, v)) => repl[r.index()] = v,
+                None => list.push((b, r)),
+            }
+        }
+    }
+    func.map_all_uses(|v| repl[v.index()]);
+}
 
 /// Resources the shader touches; IR [`Res`] values index `buffers`, `images` and `samplers`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

@@ -510,7 +510,11 @@ impl Lower<'_> {
 /// `v_readlane s, 5` arrive as `And(5, lanes - 1)`; a one-vertex wave's masks fold from the declared wave-info
 /// constants, which is what proves an NGG primitive export dead). Integers only; a `Bool` is 0 or 1.
 pub(crate) fn fold_consts(func: &Function) -> Vec<Option<u64>> {
-    let mut c: Vec<Option<u64>> = vec![None; func.values.len()];
+    fold_consts_from(func, vec![None; func.values.len()])
+}
+
+/// [`fold_consts`] from known values `c` (one entry per value).
+fn fold_consts_from(func: &Function, mut c: Vec<Option<u64>>) -> Vec<Option<u64>> {
     loop {
         let mut changed = false;
         for i in func.blocks.iter().flat_map(|b| &b.insts) {
@@ -598,7 +602,6 @@ pub fn lower(func: &mut Function, cfg: &LiftConfig) -> Result<(), LiftError> {
     }
     crate::gfx::resolve_pixel(func, cfg)?;
     let uni = ssa::uniformity(func);
-    let consts = fold_consts(func);
     let initial: HashSet<Value> = func
         .blocks
         .iter()
@@ -606,6 +609,15 @@ pub fn lower(func: &mut Function, cfg: &LiftConfig) -> Result<(), LiftError> {
         .filter(|i| i.op == IrOp::Builtin(Builtin::InitialExec))
         .filter_map(|i| i.result)
         .collect();
+    // A compute launch of whole guest waves starts with every lane set (`initial_exec`), so the launch mask is the
+    // all-ones constant it lowers to and the lane predicates it feeds fold away.
+    let mut seed = vec![None; func.values.len()];
+    if !cfg.stage.is_graphics() && guest_items(cfg)? % cfg.wave.lanes() == 0 {
+        for &v in &initial {
+            seed[v.index()] = Some(func.ty(v).ones());
+        }
+    }
+    let consts = fold_consts_from(func, seed);
     let exec_observable = func.blocks.iter().any(|b| {
         b.term.uses().is_some_and(|v| initial.contains(&v))
             || b.insts.iter().any(|i| i.op != IrOp::LaneActive && i.args.iter().any(|a| initial.contains(a)))
