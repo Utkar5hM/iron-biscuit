@@ -7,8 +7,10 @@
 //! `PLANT DETECTED`; its clean twin is the same command without `--plant`. The entropy hook is a generic, project
 //! framed table decoder over synthetic tables: it is not compatible with any proprietary texture codec.
 //!
-//! A clean run without `--validate` also gates spec 21 R1 on guest3's DIRECT lists: record p50 at most 250 ns per
-//! copy or dispatch (guest3 records no draws), over complete samples only.
+//! A clean run without `--validate` also gates spec 21 R1 on guest3's draw lists: a recording thread draws the
+//! streamed 2D textures (sampled in the vertex stage, texture table and root CBV changed before every draw; `--draws`
+//! per list), and their record p50 must be at most 250 ns per draw, over complete samples only. Copy and dispatch
+//! lists are reported separately and not gated.
 
 mod assets;
 mod cli;
@@ -78,29 +80,43 @@ fn percentile(v: &mut [f64], p: usize) -> f64 {
     v.get((v.len() * p).div_ceil(100).saturating_sub(1)).copied().unwrap_or(0.0)
 }
 
-/// Reports guest3's record times (spec 20 §6 metric: QPC ticks of a list's span over its draws, here its copies and
-/// dispatches) and, when `gate`, returns what fails spec 21 R1: dropped samples, or a p50 above the limit.
+/// Reports guest3's record times by list kind (spec 20 §6 metric: QPC ticks of a list's span over its commands) and,
+/// when `gate`, returns what fails spec 21 R1: dropped samples, no draw list, or a draw-list p50 above the limit.
+/// Copy and dispatch lists are reported only: R1 is a cost per draw.
 fn record_gate(log: &host::Log, gate: bool) -> Option<String> {
     let ns = |ticks: u64| ticks as f64 * 1.0e9 / log.qpf.max(1) as f64;
-    // A list with no copy or dispatch (the final empty submission) has no per-draw cost.
-    let mut per: Vec<f64> = log.records.iter().filter(|r| r.1 > 0).map(|&(t, n)| ns(t) / n as f64).collect();
-    let empty = log.records.len() - per.len();
-    let within = per.iter().filter(|&&v| v <= RECORD_P50_MAX_NS).count();
-    let (p50, p99) = (percentile(&mut per, 50), percentile(&mut per, 99));
+    // A list without commands (the clear, the final empty submission) has no per-command cost.
+    let per = |kind: u64| -> Vec<f64> { log.records.iter().filter(|r| r.2 == kind && r.1 > 0).map(|&(t, n, _)| ns(t) / n as f64).collect() };
+    let empty = log.records.iter().filter(|r| r.1 == 0).count();
+    for (name, kind) in [("copy", REC_COPY), ("dispatch", REC_DISPATCH)] {
+        let mut v = per(kind);
+        println!("telemetry (report only): record ns per command of {name} lists p50 {:.0} p99 {:.0} over {} lists", percentile(&mut v, 50), percentile(&mut v, 99), v.len());
+    }
+    let mut per_draw = per(REC_DRAW);
+    let draws = log.records.iter().find(|r| r.2 == REC_DRAW && r.1 > 0).map_or(0, |r| r.1);
+    let within = per_draw.iter().filter(|&&v| v <= RECORD_P50_MAX_NS).count();
+    let (p50, p99) = (percentile(&mut per_draw, 50), percentile(&mut per_draw, 99));
     println!(
-        "telemetry: record ns per copy or dispatch p50 {p50:.0} p99 {p99:.0} over {} lists ({empty} without commands left out; clock tick {:.0} ns); {:.1}% within {RECORD_P50_MAX_NS:.0}",
-        per.len(),
+        "telemetry: record ns/draw p50 {p50:.0} p99 {p99:.0} over {} draw lists of {draws} draws ({empty} lists without commands left out; clock tick {:.0} ns); {:.1}% within {RECORD_P50_MAX_NS:.0}",
+        per_draw.len(),
         ns(1),
-        100.0 * within as f64 / per.len().max(1) as f64
+        100.0 * within as f64 / per_draw.len().max(1) as f64
     );
-    let complete = log.qpf > 0 && log.lists == Some(log.records.len() as u64) && !per.is_empty();
+    let unknown = log.records.iter().filter(|r| r.2 > REC_DRAW).count();
+    let complete = log.qpf > 0 && log.lists == Some(log.records.len() as u64) && unknown == 0 && !per_draw.is_empty();
     if !gate {
         return None;
     }
     if !complete {
-        return Some(format!("dropped telemetry samples: {} list records of {:?} lists, {} with commands, QPC frequency {}", log.records.len(), log.lists, per.len(), log.qpf));
+        return Some(format!(
+            "dropped telemetry samples: {} list records of {:?} lists, {} draw lists, {unknown} of an unknown kind, QPC frequency {}",
+            log.records.len(),
+            log.lists,
+            per_draw.len(),
+            log.qpf
+        ));
     }
-    println!("gate R1: record p50 {p50:.0} ns/draw (limit {RECORD_P50_MAX_NS:.0}) over {} lists", per.len());
+    println!("gate R1: record p50 {p50:.0} ns/draw (limit {RECORD_P50_MAX_NS:.0}) over {} draw lists", per_draw.len());
     (p50 > RECORD_P50_MAX_NS).then(|| format!("record p50 {p50:.0} ns/draw is above the {RECORD_P50_MAX_NS:.0} ns/draw of spec 21 R1"))
 }
 
@@ -259,7 +275,7 @@ fn run_device(args: &Args, c: &Candidate, work: &Path) -> Res<Outcome> {
     }
     host::begin();
     let textures: Vec<Tex> = assets.textures.iter().map(|t| t.tex).collect();
-    let table = host::table(&assets, &textures);
+    let table = host::table(&assets, &textures, args.draws);
     // SAFETY: the entry of a loaded `guest3` image has exactly the `Guest3Entry` signature; the table and the texture
     // list outlive the call.
     let code = unsafe {

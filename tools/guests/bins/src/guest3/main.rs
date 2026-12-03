@@ -10,7 +10,8 @@
 //! 2. ordering: a delayed first request that a later one overtakes, a status entry read by the guest as completion
 //!    marker, a queue that submits itself at half capacity, and a cancelled tag group;
 //! 3. sustained streaming through a shrunken staging ring;
-//! 4. to 6. textures (entropy-coded, tiled 1 B / 2 B, then tiled 3D) streamed and then sampled on DIRECT;
+//! 4. to 6. textures (entropy-coded, tiled 1 B / 2 B, then tiled 3D) streamed and then sampled on DIRECT; after
+//!    each, a recording thread draws that scenario's 2D textures (spec 21 R1, `draws.rs`);
 //! 7. and 8. shutdown with requests pending and the staging ring being reused: queue `Close`, then the runtime
 //!    uninstalled under the guest.
 
@@ -25,9 +26,13 @@ use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering::SeqCst};
 #[allow(dead_code)]
 mod base;
 mod d3d;
+mod draws;
 mod gpu;
 mod scenes;
 mod shaders;
+#[path = "../guest2/shaders.rs"]
+#[allow(dead_code)]
+mod shaders2;
 mod shutdown;
 mod storage;
 mod textures;
@@ -38,8 +43,9 @@ mod rt;
 /// A static reached through raw pointers only; each user states who else touches it.
 pub struct Shared<T>(UnsafeCell<T>);
 
-// SAFETY: this guest has one thread; storage writes destinations only between `Submit` and their completion, during
-// which the guest does not read them.
+// SAFETY: one guest thread touches these, except the recording thread's job, which the two hand over by events
+// (`draws.rs`); storage writes destinations only between `Submit` and their completion, during which the guest does
+// not read them.
 unsafe impl<T> Sync for Shared<T> {}
 
 impl<T> Shared<T> {

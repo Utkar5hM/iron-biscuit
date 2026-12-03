@@ -217,9 +217,17 @@ pub const N3_SHUT_QUIET: u32 = 11;
 /// QPC frequency: `a` = ticks per second (not noted when the query fails).
 pub const N3_QPF: u32 = 12;
 /// One DIRECT list (spec 21 R1, the spec 20 §6 metric): `a` = QPC ticks from the allocator reset to the return of
-/// `Close`, `b` = copies and dispatches recorded (the per-draw unit of a list without draws). Not noted when the list
+/// `Close`, `b` = `kind << REC_SHIFT | commands` (`REC_*`: draws, or copies and dispatches). Not noted when the list
 /// failed or a clock read failed.
 pub const N3_RECORD: u32 = 13;
+/// `N3_RECORD` `b`: the kind sits above this bit, the command count below it.
+pub const REC_SHIFT: u32 = 32;
+/// A list of copies only.
+pub const REC_COPY: u64 = 0;
+/// A list of sampling dispatches (and the one copy of their results).
+pub const REC_DISPATCH: u64 = 1;
+/// A list of draws recorded by the recording thread: the only kind spec 21 R1 gates.
+pub const REC_DRAW: u64 = 2;
 /// Lists the guest recorded in all: `a` (the `N3_RECORD` notes it owes), noted before `N3_RESULT`.
 pub const N3_LISTS: u32 = 14;
 
@@ -243,6 +251,14 @@ pub const D_SHUT_MEM: u32 = 8;
 /// `Host3::mode`.
 pub const MODE3_RUN: u32 = 0;
 
+/// Draws per R1 list when `Host3::draws` is 0, as `slice7`'s `DRAWS_PER_LIST`.
+pub const DRAWS_PER_LIST: u32 = 3;
+/// Most draws per R1 list (`slice8-load --draws`).
+pub const MAX_DRAWS: u32 = 4096;
+/// R1 lists recorded after each texture scenario that streamed a 2D texture. Each draw samples one of those textures
+/// in its vertex stage; the texture table and the root CBV change before every draw.
+pub const DRAW_LISTS: u32 = 48;
+
 /// What `slice8-load` passes `guest3`'s entry point.
 #[repr(C)]
 pub struct Host3 {
@@ -262,6 +278,8 @@ pub struct Host3 {
     pub textures: *const Tex,
     /// Their count.
     pub n_textures: u32,
+    /// Draws per R1 list (0: [`DRAWS_PER_LIST`]; at most [`MAX_DRAWS`]).
+    pub draws: u32,
     /// One observation (`N3_*`).
     pub note: unsafe extern "system" fn(key: u32, a: u64, b: u64),
     /// Bytes the guest received (`D_*`).

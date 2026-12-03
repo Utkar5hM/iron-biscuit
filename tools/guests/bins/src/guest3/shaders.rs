@@ -1,6 +1,7 @@
-//! `guest3`'s one program: a compute shader that samples every texel of one mip through a point sampler and writes it
-//! to a raw buffer. RDNA2 (gfx1030) instruction words written by hand from the public ISA microcode formats (SOP1,
-//! SOPP, SMEM, VOP1, VOP2, VOPC, MUBUF, MIMG), spec 15 §2 precedent, framed into the public `DXBC` container with the
+//! `guest3`'s programs: a compute shader that samples every texel of one mip through a point sampler and writes it
+//! to a raw buffer, and the vertex program of the R1 draws (its pixel program is `guest2`'s). RDNA2 (gfx1030)
+//! instruction words written by hand from the public ISA microcode formats (SOP1, SOPP, SMEM, VOP1, VOP2, VOPC, MUBUF,
+//! MIMG, EXP), spec 15 §2 precedent, framed into the public `DXBC` container with the
 //! project part `IBS0` (spec 19 C4). Opcode numbers are those of the AMD ISA XML.
 
 const fn sop1(op: u32, d: u32, s0: u32) -> u32 {
@@ -52,6 +53,14 @@ const fn mimg_regs(vaddr: u32, vdata: u32, srsrc: u32, ssamp: u32) -> u32 {
     vaddr | vdata << 8 | (srsrc / 4) << 16 | (ssamp / 4) << 21
 }
 
+const fn exp(target: u32, done: u32) -> u32 {
+    0xF800_0000 | done << 11 | target << 4 | 0xF
+}
+
+const fn exp_regs(a: u32, b: u32, c: u32, d: u32) -> u32 {
+    d << 24 | c << 16 | b << 8 | a
+}
+
 const fn v(n: u32) -> u32 {
     256 + n
 }
@@ -71,6 +80,7 @@ const V_ADD_F32: u32 = 0x03;
 const V_MUL_F32: u32 = 0x08;
 const V_MUL_U32_U24: u32 = 0x0B;
 const V_LSHLREV_B32: u32 = 0x1A;
+const V_AND_B32: u32 = 0x1B;
 const V_OR_B32: u32 = 0x1C;
 const V_ADD_NC_U32: u32 = 0x25;
 const V_CMP_GT_U32: u32 = 0xC4;
@@ -79,6 +89,9 @@ const IMAGE_SAMPLE_L: u32 = 0x24;
 const VCC_LO: u32 = 106;
 const LIT: u32 = 255;
 const HALF: u32 = 240;
+const ONE: u32 = 242;
+const POS0: u32 = 12;
+const PARAM0: u32 = 32;
 /// `255.0`.
 const F255: u32 = 0x437F_0000;
 
@@ -171,8 +184,8 @@ const CFG: [u32; CFG_WORDS] = [
 const TOTAL: usize = 16 + CODE_WORDS + CFG_WORDS;
 
 /// A one-part `DXBC` container: 32-byte header, offset table, `IBS0 {version, stage, wave, code_words, cfg_bytes}`.
-const fn container(volume: bool) -> [u32; TOTAL] {
-    let words = code(volume);
+const fn frame<const C: usize, const F: usize, const N: usize>(stage: u32, code: [u32; C], cfg: [u32; F]) -> [u32; N] {
+    assert!(N == 16 + C + F);
     let head: [u32; 16] = [
         u32::from_le_bytes(*b"DXBC"),
         0,
@@ -180,26 +193,26 @@ const fn container(volume: bool) -> [u32; TOTAL] {
         0,
         0,
         1,
-        4 * TOTAL as u32,
+        4 * N as u32,
         1,
         36,
         u32::from_le_bytes(*b"IBS0"),
-        4 * (5 + CODE_WORDS + CFG_WORDS) as u32,
+        4 * (5 + C + F) as u32,
         1,
-        0,
+        stage,
         32,
-        CODE_WORDS as u32,
-        4 * CFG_WORDS as u32,
+        C as u32,
+        4 * F as u32,
     ];
-    let mut out = [0u32; TOTAL];
+    let mut out = [0u32; N];
     let mut i = 0;
-    while i < TOTAL {
+    while i < N {
         out[i] = if i < 16 {
             head[i]
-        } else if i < 16 + CODE_WORDS {
-            words[i - 16]
+        } else if i < 16 + C {
+            code[i - 16]
         } else {
-            CFG[i - 16 - CODE_WORDS]
+            cfg[i - 16 - C]
         };
         i += 1;
     }
@@ -207,9 +220,77 @@ const fn container(volume: bool) -> [u32; TOTAL] {
 }
 
 /// The sampling kernel over a 2D texture.
-pub static SAMPLE_2D: [u32; TOTAL] = container(false);
+pub static SAMPLE_2D: [u32; TOTAL] = frame(0, code(false), CFG);
 /// The sampling kernel over a 3D texture.
-pub static SAMPLE_3D: [u32; TOTAL] = container(true);
+pub static SAMPLE_3D: [u32; TOTAL] = frame(0, code(true), CFG);
+
+const DRAW_WORDS: usize = 27;
+
+/// The R1 draws' vertex program: `s[0:1]` root CBV `{ox, oy, sx, sy, z, u, v, pad}`, `s[2:3]` texture table (SRV at
+/// byte 0), `s[4:5]` sampler table, `v0` vertex index. Position `(ox + sx fx, oy + sy fy, z, 1)` with `fx = id & 1`,
+/// `fy = (id & 2) / 2`; `attr0` is the texture sampled at `(u, v)`, LOD 0.
+const DRAW_CODE: [u32; DRAW_WORDS] = [
+    smem(S_LOAD_DWORDX8, 8, 0),
+    smem_off(0),
+    smem(S_LOAD_DWORDX8, 16, 2),
+    smem_off(0),
+    smem(S_LOAD_DWORDX4, 24, 4),
+    smem_off(0),
+    vop2(V_AND_B32, 1, ic(1), 0),
+    vop1(V_CVT_F32_U32, 3, v(1)),
+    vop2(V_AND_B32, 2, ic(2), 0),
+    vop1(V_CVT_F32_U32, 4, v(2)),
+    vop2(V_MUL_F32, 4, HALF, 4),
+    vop2(V_MUL_F32, 5, 10, 3),
+    vop2(V_ADD_F32, 5, 8, 5),
+    vop2(V_MUL_F32, 6, 11, 4),
+    vop2(V_ADD_F32, 6, 9, 6),
+    vop1(V_MOV_B32, 7, 12),
+    vop1(V_MOV_B32, 8, ONE),
+    vop1(V_MOV_B32, 9, 13),
+    vop1(V_MOV_B32, 10, 14),
+    vop1(V_MOV_B32, 11, ic(0)),
+    mimg(IMAGE_SAMPLE_L, 1),
+    mimg_regs(9, 12, 16, 24),
+    exp(POS0, 1),
+    exp_regs(5, 6, 7, 8),
+    exp(PARAM0, 0),
+    exp_regs(12, 13, 14, 15),
+    sopp(S_ENDPGM),
+];
+
+const DRAW_CFG_WORDS: usize = 49;
+
+/// Vertex cfg block (`container.rs` layout).
+const DRAW_CFG: [u32; DRAW_CFG_WORDS] = [
+    1, 1, 1, 0xF0, 3, 0, // local size, float mode, flags, LDS
+    3, 0, 0, 0, 0, 2, 0, 1, 0, 4, 0, 2, 0, // root CBV, texture table, sampler table
+    NONE, NONE, NONE, // no local ids
+    1, 0, 0, 0, // v0 vertex index
+    1, 0, 0, 0, 0, 0, // position slots, clip, cull
+    1, 0, 0, 0, // attr0 to slot 0, interpolated
+    0, // defaults
+    0, 0, 0, 0, 0, 0, 0, 0, // render targets
+    0, // image types
+    1, 0, 32, // root CBV block sizes
+];
+
+/// The R1 draws' vertex stage blob.
+pub static DRAW_VS: [u32; 16 + DRAW_WORDS + DRAW_CFG_WORDS] = frame(1, DRAW_CODE, DRAW_CFG);
+
+/// The R1 draws' root signature (version 1.0): parameter 0 a root CBV, parameter 1 a table {SRV at 0}, parameter 2 a
+/// sampler table.
+pub static DRAW_ROOT: [u32; 42] = {
+    let payload: [u32; 31] = [1, 3, 24, 0, 0, 0, 2, 0, 60, 0, 0, 68, 0, 0, 96, 0, 0, 1, 76, 0, 1, 0, 0, 0, 1, 104, 3, 1, 0, 0, 0];
+    let mut out = [0u32; 42];
+    let head = [u32::from_le_bytes(*b"DXBC"), 0, 0, 0, 0, 1, 4 * 42, 1, 36, u32::from_le_bytes(*b"RTS0"), 4 * 31];
+    let mut i = 0;
+    while i < 42 {
+        out[i] = if i < 11 { head[i] } else { payload[i - 11] };
+        i += 1;
+    }
+    out
+};
 
 /// Root signature (version 1.0): parameter 0 a table {SRV at 0, UAV at 1}, parameter 1 a sampler table, parameter 2
 /// seven root constants.

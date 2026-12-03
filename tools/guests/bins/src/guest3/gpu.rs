@@ -22,7 +22,7 @@ static KEPT: Shared<[Obj; KEEP]> = Shared::new([core::ptr::null_mut(); KEEP]);
 pub static LISTS: AtomicU32 = AtomicU32::new(0);
 
 /// The performance counter (`None`: the query failed).
-fn qpc() -> Option<i64> {
+pub fn qpc() -> Option<i64> {
     let mut t = 0i64;
     (d3d::QueryPerformanceCounter(&mut t) != 0).then_some(t)
 }
@@ -127,9 +127,9 @@ impl Gpu {
         Ok(s)
     }
 
-    /// Records `f` into the list, executes it on DIRECT and waits for it; `f` returns the copies and dispatches it
-    /// recorded. The recording, allocator reset to `Close`, is noted as `N3_RECORD`.
-    pub fn run(&mut self, f: impl FnOnce(&Self, Obj) -> u32) -> Result<(), Failed> {
+    /// Records `f` into the list, executes it on DIRECT and waits for it; `f` returns the commands of `kind`
+    /// (`REC_*`) it recorded. The recording, allocator reset to `Close`, is noted as `N3_RECORD`.
+    pub fn run(&mut self, kind: u64, f: impl FnOnce(&Self, Obj) -> u32) -> Result<(), Failed> {
         LISTS.fetch_add(1, SeqCst);
         let from = qpc();
         hr!(d3d::reset_allocator(self.alloc));
@@ -139,9 +139,14 @@ impl Gpu {
         let end = qpc();
         hr!(closed);
         if let (Some(from), Some(end)) = (from, end) {
-            note(N3_RECORD, (end - from) as u64, u64::from(commands));
+            note(N3_RECORD, (end - from) as u64, kind << REC_SHIFT | u64::from(commands));
         }
-        d3d::execute(self.queue, &[self.list]);
+        self.execute(self.list)
+    }
+
+    /// Executes the closed `list` on DIRECT and waits for it.
+    pub fn execute(&mut self, list: Obj) -> Result<(), Failed> {
+        d3d::execute(self.queue, &[list]);
         self.value += 1;
         hr!(d3d::signal(self.queue, self.fence, self.value));
         wait_fence(self.fence, self.value, self.event)
@@ -149,7 +154,7 @@ impl Gpu {
 
     /// One copy of `bytes` bytes from the start of `src` to the start of `dst`, executed on DIRECT and waited for.
     pub fn copy(&mut self, dst: Obj, src: Obj, bytes: u64) -> Result<(), Failed> {
-        self.run(|_, l| {
+        self.run(REC_COPY, |_, l| {
             d3d::copy_buffer(l, dst, 0, src, 0, bytes);
             1
         })
@@ -162,13 +167,28 @@ impl Gpu {
         d3d::uav(self.device, self.sampled, 0, (SAMPLED / 4) as u32, at + self.step);
     }
 
+    /// The shader-visible table of texture `index` (its SRV first).
+    pub fn table(&self, index: u32) -> u64 {
+        self.view_start.1 + u64::from(2 * index) * self.step
+    }
+
+    /// The sampler table.
+    pub fn sampler(&self) -> u64 {
+        self.sampler_gpu
+    }
+
+    /// The shader-visible heaps (views, samplers).
+    pub fn heaps(&self) -> [Obj; 2] {
+        [self.views, self.samplers]
+    }
+
     /// Records the sampling of one plane of one mip of texture `index` into words from `first`; `slice` is
     /// `Some((z, depth))` of the level for a 3D texture.
     pub fn sample(&self, l: Obj, index: u32, [w, h]: [u32; 2], mip: u32, slice: Option<(u32, u32)>, first: u32) {
-        d3d::set_heaps2(l, [self.views, self.samplers]);
+        d3d::set_heaps2(l, self.heaps());
         d3d::compute_root(l, self.root);
         d3d::set_pipeline(l, self.pso[usize::from(slice.is_some())]);
-        d3d::compute_table(l, 0, self.view_start.1 + u64::from(2 * index) * self.step);
+        d3d::compute_table(l, 0, self.table(index));
         d3d::compute_table(l, 1, self.sampler_gpu);
         let across = slice.map_or(0.0, |(z, d)| (z as f32 + 0.5) / d as f32);
         let k = [w, h, (1.0 / w as f32).to_bits(), (1.0 / h as f32).to_bits(), (mip as f32).to_bits(), first, across.to_bits()];
@@ -193,7 +213,7 @@ impl Gpu {
         }
         // The graveyard frees behind the GPU; one empty submission then carries the unbinds those frees queued.
         d3d::BiscuitD3D12Shutdown();
-        self.run(|_, _| 0)?;
+        self.run(REC_COPY, |_, _| 0)?;
         for o in [self.list, self.alloc, self.fence, self.queue] {
             d3d::release(o);
         }

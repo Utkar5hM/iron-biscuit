@@ -523,11 +523,8 @@ fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8
 fn child(args: &Args) -> Res<Outcome> {
     let path = args.guest.clone().unwrap_or_else(|| GUEST2_EXE.into());
     let guest = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    // Guarded and resolved before anything is created; a fresh name, so nothing already there is removed.
-    let temp = outside_source_tree(std::env::temp_dir(), PathRole::Overlay)?;
-    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
-    let work = temp.join(format!("biscuit-slice7-load-{}-{nonce}", std::process::id()));
-    std::fs::create_dir(&work)?;
+    // Guarded and resolved before anything is created; created here, so nothing already there is removed.
+    let work = create_owned(&outside_source_tree(std::env::temp_dir(), PathRole::Overlay)?, "biscuit-slice7-load")?;
     let mut registry = biscuit_svc::registry(&biscuit_svc::SvcConfig::default()).map_err(|e| format!("registry: {e:?}"))?;
     biscuit_d3d12::register(&mut registry).map_err(|e| format!("register: {e:?}"))?;
     let process = biscuit_os::loader::install(registry, ProcessOptions { scratch: work.join("scratch"), trap_log: None, on_trap: None }).map_err(|e| format!("loader: {e}"))?;
@@ -538,6 +535,22 @@ fn child(args: &Args) -> Res<Outcome> {
     let outcome = outcome?;
     cleanup?;
     Ok(outcome)
+}
+
+/// Creates a new directory `<prefix>-<pid>-<nanos>-<try>` under `parent` (guarded and resolved by the caller) and
+/// returns it. `create_dir` fails on any existing entry, so a reused process id never adopts an old directory: the
+/// caller owns exactly what this returns and removes only that.
+fn create_owned(parent: &Path, prefix: &str) -> Res<std::path::PathBuf> {
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+    for attempt in 0..64 {
+        let dir = parent.join(format!("{prefix}-{}-{nonce}-{attempt}", std::process::id()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", dir.display()).into()),
+        }
+    }
+    Err(format!("{}: no free {prefix} name after 64 tries", parent.display()).into())
 }
 
 /// Removes `dir`, a directory this process created under a guarded root, only while it still resolves to itself.
@@ -556,27 +569,33 @@ fn device(args: &Args, index: usize) -> Res<Outcome> {
     }
     // The source-tree guard resolves the root before anything is created (the frontend refuses the same path later,
     // which would be too late for `device-N`).
-    let root = match &args.cache_dir {
-        Some(dir) => outside_source_tree(dir, PathRole::Cache).map_err(|e| format!("--cache-dir {}: {e}", dir.display()))?,
-        None => outside_source_tree(std::env::temp_dir(), PathRole::Cache)?.join(format!("biscuit-slice7-cache-{}", std::process::id())),
+    let Some(dir) = &args.cache_dir else {
+        // A root this run creates itself (never one already there): the only directory it removes.
+        let root = create_owned(&outside_source_tree(std::env::temp_dir(), PathRole::Cache)?, "biscuit-slice7-cache")?;
+        let outcome = passes(args, index, &root.join(format!("device-{index}")));
+        let cleanup = remove_created(&root);
+        let outcome = outcome?;
+        cleanup?;
+        return Ok(outcome);
     };
-    let dir = root.join(format!("device-{index}"));
+    let root = outside_source_tree(dir, PathRole::Cache).map_err(|e| format!("--cache-dir {}: {e}", dir.display()))?;
+    passes(args, index, &root.join(format!("device-{index}")))
+}
+
+/// The cold and the warm child over `dir`, which must be empty or absent.
+fn passes(args: &Args, index: usize, dir: &Path) -> Res<Outcome> {
     // Never emptied here: whatever is already there is the caller's.
-    if dir.exists() && std::fs::read_dir(&dir)?.next().is_some() {
+    if dir.exists() && std::fs::read_dir(dir)?.next().is_some() {
         return Err(format!("{} is not empty: the cold pass needs an empty cache", dir.display()).into());
     }
-    std::fs::create_dir_all(&dir)?;
+    std::fs::create_dir_all(dir)?;
     let mut outcome = Outcome::Pass;
     for pass in [cache::Pass::Cold, cache::Pass::Warm] {
         println!("-- {} pass over {} --", pass.name(), dir.display());
-        outcome = spawn(args, index, Some((&dir, pass)))?;
+        outcome = spawn(args, index, Some((dir, pass)))?;
         if outcome != Outcome::Pass {
             break;
         }
-    }
-    if args.cache_dir.is_none() {
-        // The temporary directory this function named after its own process.
-        remove_created(&root)?;
     }
     Ok(outcome)
 }
