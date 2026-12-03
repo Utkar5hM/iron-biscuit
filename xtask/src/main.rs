@@ -27,7 +27,10 @@ const BANNED_EXTS: &[&str] = &[
 ];
 const QUARANTINED_NAMES: &[&str] = &["bcpack-tables", "bcpack_tables", "crash-addresses"];
 /// Internal shaders: (GLSL source, committed SPIR-V), relative to the workspace root.
-const SHADERS: &[(&str, &str)] = &[("crates/gpu/shaders/detile.comp", "crates/gpu/shaders/detile.comp.spv")];
+const SHADERS: &[(&str, &str)] = &[
+    ("crates/gpu/shaders/detile.comp", "crates/gpu/shaders/detile.comp.spv"),
+    ("crates/gpu/shaders/entropy.comp", "crates/gpu/shaders/entropy.comp.spv"),
+];
 /// `glslc` arguments; the output depends only on the source and the SDK version (no debug info, so no paths).
 const GLSLC_ARGS: &[&str] = &["--target-env=vulkan1.3", "-O"];
 /// Environments every internal shader must validate under.

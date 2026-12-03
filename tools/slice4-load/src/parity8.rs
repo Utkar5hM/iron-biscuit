@@ -3,7 +3,7 @@
 //! `64KB_R_X` / `64KB_Z_X`, one ext dispatch per level over every z) and T-d (2D `64KB_Z_X`, 2, 4 and 8 samples), on
 //! the detiled W buffer. 1 B / 2 B rows go through `record_dispatch_subdword`.
 //!
-//! MSAA population path (spec 21 §10 A1): the tiled MSAA bytes are staged like any region and one ext dispatch
+//! MSAA population path (spec 21 §10 B4): the tiled MSAA bytes are staged like any region and one ext dispatch
 //! (`shape` bit 14) writes one plane per sample into W; no multisampled image is involved (Vulkan cannot copy a
 //! buffer into one). Every element of sample `s` carries the tag `s` in its top bits, so a sample swap changes every
 //! element: the readback checks the tags as well as the bytes. `--plant-sample-swap` XORs the in-block address of

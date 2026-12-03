@@ -9,7 +9,8 @@
 //! slab suballocator (`alloc`). Slice 5 adds presentation (`wsi`, `swapchain`, `Submitter::submit_frame`) and the L2
 //! pipeline cache (`l2`) with asynchronous graphics-pipeline compiles (`pipeline`). Slice 7 adds guest queue picks
 //! (`Device::guest_queue`), queue family ownership transfers (`qfot`) and segmented list submission
-//! (`Submitter::submit_segments`).
+//! (`Submitter::submit_segments`). Slice 8 adds the storage stream sink trait (`sink`) and the generic GPU entropy
+//! decoder hook (`entropy`, spec 21 §5).
 //!
 //! Must not track guest memory and must never wait on a fence in the submit path. Design: RFC §5–6, specs 03, 05, 15.
 
@@ -19,6 +20,7 @@ pub mod caps;
 pub mod constants;
 pub mod detile;
 pub mod device;
+pub mod entropy;
 pub mod ext;
 pub mod heap;
 pub mod host;
@@ -27,6 +29,7 @@ pub mod l2;
 pub mod memory;
 pub mod pipeline;
 pub mod qfot;
+pub mod sink;
 pub mod staging;
 pub mod submit;
 pub mod swapchain;
@@ -50,6 +53,8 @@ pub use pipeline::{
     BlendState, CacheFeedback, CompileStats, DescBinding, DescKind, DescSource, GraphicsDesc, PipelineCompiler, PipelineId, PipelineState, ShaderId,
     StageBindings,
 };
+pub use entropy::EntropyHook;
+pub use sink::{Lane, Place, SinkError, SinkWrite, StreamSink};
 pub use staging::StagingBuffer;
 pub use qfot::{Qfot, QfotRange};
 pub use submit::{Submitter, alias_barrier};

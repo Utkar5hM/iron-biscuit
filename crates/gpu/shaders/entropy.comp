@@ -1,0 +1,117 @@
+#version 460
+// Generic table-driven entropy decoder hook (spec 21 §5 H3), project framing `IBE0`. Not a decoder of any
+// proprietary format. Built by `cargo xtask shaders` into `entropy.comp.spv` (glslc, SDK 1.4.363), validated with
+// spirv-val vulkan1.3 and vulkan1.4.
+// One invocation per chunk; no subgroup operation, no LDS and no barrier, so wave-size independent.
+// Decode step [A] RFC 8878 §4.1: emit symbol(state), then state = base(state) + read(bits(state)), `out_len` times.
+// Tables are untrusted: the state is masked to `1 << log` and every bit count clamped to 16. Reads never leave the
+// chunk's words and writes never leave its output range: whole output dwords are stored, partial ones are merged
+// with two atomics on the byte lanes this chunk owns, so neighbouring chunks and bytes outside the range survive.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+// 56 bytes, std430.
+layout(push_constant, std430) uniform Push {
+    uint64_t table;      // 0: BDA of the table buffer (8 slots of 4096 entries)
+    uint64_t chunks;     // 8: BDA of the chunk records, 6 words each
+    uint64_t words;      // 16: BDA of the data words
+    uint64_t dst;        // 24: BDA of output byte 0 (any alignment)
+    uint64_t status;     // 32: BDA of one status word per chunk
+    uint count;          // 40: chunks
+    uint log2;           // 44: table log (at most 12)
+    uint table_base;     // 48: slot * 4096
+    uint data_words;     // 52: words in the data area
+} pc;
+
+const uint ST_OK = 1u;
+const uint ST_BITS = 2u;
+const uint ST_STATE = 3u;
+const uint ST_RANGE = 4u;
+
+uint cur_word = 0xFFFFFFFFu;
+uint acc = 0u;
+uint acc_mask = 0u;
+
+void flush_word(uint64_t base) {
+    if (acc_mask == 0u) {
+        return;
+    }
+    U32 d = U32(base + uint64_t(cur_word) * 4ul);
+    if (acc_mask == 0xFFFFFFFFu) {
+        d.v[0] = acc;
+    } else {
+        atomicAnd(d.v[0], ~acc_mask);
+        atomicOr(d.v[0], acc);
+    }
+    acc = 0u;
+    acc_mask = 0u;
+}
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= pc.count) {
+        return;
+    }
+    U32 rec = U32(pc.chunks + uint64_t(id) * 24ul);
+    uint in_word = rec.v[0];
+    uint bits = rec.v[1];
+    uint out_off = rec.v[2];
+    uint out_len = rec.v[3];
+    uint log2 = min(pc.log2, 12u);
+    uint mask = (1u << log2) - 1u;
+    uint state = rec.v[4] & mask;
+    uint state_end = rec.v[5];
+    U32 st = U32(pc.status + uint64_t(id) * 4ul);
+    uint nwords = (bits + 31u) >> 5;
+    if (in_word > pc.data_words || nwords > pc.data_words - in_word) {
+        st.v[0] = ST_RANGE;
+        return;
+    }
+    U32 src = U32(pc.words + uint64_t(in_word) * 4ul);
+    U32 tab = U32(pc.table + uint64_t(pc.table_base) * 4ul);
+    uint64_t base = pc.dst & ~3ul;
+    uint64_t pos = (pc.dst & 3ul) + uint64_t(out_off);
+    uint used = 0u;
+    bool overrun = false;
+    for (uint i = 0u; i < out_len; ++i) {
+        uint e = tab.v[state];
+        uint w = uint(pos >> 2);
+        if (w != cur_word) {
+            flush_word(base);
+            cur_word = w;
+        }
+        uint lane = uint(pos & 3ul) * 8u;
+        acc |= (e & 0xFFu) << lane;
+        acc_mask |= 0xFFu << lane;
+        pos += 1ul;
+        uint n = min((e >> 8) & 0xFFu, 16u);
+        if (n > bits - used) {
+            overrun = true;
+            n = bits - used;
+        }
+        uint r = 0u;
+        if (n > 0u) {
+            uint wi = used >> 5;
+            uint sh = used & 31u;
+            r = src.v[wi] >> sh;
+            if (sh + n > 32u) {
+                r |= src.v[wi + 1u] << (32u - sh);
+            }
+            r &= (1u << n) - 1u;
+        }
+        used += n;
+        state = ((e >> 16) + r) & mask;
+    }
+    flush_word(base);
+    if (overrun || used != bits) {
+        st.v[0] = ST_BITS;
+    } else if (state != state_end) {
+        st.v[0] = ST_STATE;
+    } else {
+        st.v[0] = ST_OK;
+    }
+}

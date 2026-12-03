@@ -27,6 +27,12 @@ pub struct StagingBuffer {
 impl StagingBuffer {
     /// Allocates `bytes` (rounded up to [`StagingBuffer::span_align`]) of staging memory, persistently mapped.
     pub fn new(dev: &Device, bytes: u64) -> Result<Self> {
+        Self::shared(dev, bytes, &[])
+    }
+
+    /// As [`StagingBuffer::new`], `CONCURRENT` over `families` when it names two or more (the storage ring every
+    /// lane family reads with no ownership transfer, spec 21 L2).
+    pub fn shared(dev: &Device, bytes: u64, families: &[u32]) -> Result<Self> {
         let atom = dev.caps.non_coherent_atom.max(1);
         let align = MIN_SPAN_ALIGN.max(atom);
         let bytes = bytes.checked_next_multiple_of(align).filter(|b| *b > 0).ok_or(Error::Invalid("staging size"))?;
@@ -40,7 +46,7 @@ impl StagingBuffer {
                     .ok_or(Error::Invalid("no host-visible memory type for staging"))?
             }
         };
-        let buf = BoundBuffer::with_usage(dev, bytes, ty, USAGE)?;
+        let buf = BoundBuffer::shared_usage(dev, bytes, ty, USAGE, families)?;
         if buf.ptr.is_null() {
             // SAFETY: fresh buffer, never used by the GPU.
             unsafe { buf.destroy(dev) };

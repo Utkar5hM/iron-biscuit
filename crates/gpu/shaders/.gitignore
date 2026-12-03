@@ -1,2 +1,3 @@
-# The committed detile SPIR-V is rebuilt and compared byte for byte by `cargo xtask check` (spec 12 §1).
+# Committed internal SPIR-V, rebuilt and compared byte for byte by `cargo xtask check` (spec 12 §1, spec 21 H3).
 !detile.comp.spv
+!entropy.comp.spv

@@ -1,0 +1,211 @@
+//! `biscuit-storage`: the Slice 8 storage queue (spec 21 §3 to §5).
+//!
+//! A guest reaches it through the one project-named export of `biscuit_storage.dll` ([`register`]):
+//! `BiscuitStorageGetFactory(riid, ppv)` hands out an `IDStorageFactory` laid out as the public PC DirectStorage SDK
+//! [A]\* (`abi`). No `dstorage.dll` or console name is registered.
+//!
+//! - `queue`: factory, queues, status arrays and `IBiscuitStorageQueue::EnqueueTiled`; `order`: the completion order
+//!   (status entries and fence signals released by terminal predecessors, never by success).
+//! - `engine`: the dispatcher thread: file reads (`io`: IoRing, else overlapped `ReadFile`), CPU codecs on a pool of
+//!   at most four workers (`zlib`, the `IBE0` frame check), and the GPU lanes (`lanes`): lane T copies, lane C entropy
+//!   decode, detile and their copies, submitted through the [`StreamSink`] with no CPU wait.
+//! - No-hang (S8): every request has exactly one terminal transition (done, failed, cancelled) in bounded time.
+//!
+//! The entropy hook is a generic, project-framed table decoder; it is not compatible with any proprietary texture
+//! codec and no such compatibility is claimed. Tables are uploaded at run time with [`set_table`].
+#![cfg(windows)]
+
+mod abi;
+mod com;
+mod engine;
+mod file;
+mod io;
+mod lanes;
+mod order;
+mod queue;
+mod zlib;
+
+pub use abi::{
+    BiscuitTile, CODEC_ENTROPY, CODEC_NONE, CODEC_ZLIB, CODEC_ZLIB_ENTROPY, ErrorRecord, Guid, Hresult, IID_BISCUIT_QUEUE, IID_FACTORY, IID_FILE,
+    IID_QUEUE, IID_STATUS_ARRAY, QueueDesc, QueueInfo, RawRequest,
+};
+pub use biscuit_gpu::entropy::{Frame, MAGIC as ENTROPY_MAGIC, table_id};
+pub use engine::{ENTROPY_MODES, MODES, Percentiles, Report, TableUse};
+pub use file::Mount;
+
+use abi::{E_FAIL, hresult_from_win32};
+use biscuit_gpu::{SinkError, StreamSink};
+use biscuit_os::{ExportKey, Registry, RegistryError};
+use std::ffi::c_void;
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// The DLL name in the Slice 6 registry.
+pub const DLL: &str = "biscuit_storage.dll";
+
+/// Which data check failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Corrupt {
+    /// The zlib stream (RFC 1950 / 1951).
+    Zlib,
+    /// A GPU chunk status word.
+    Entropy,
+    /// The `IBE0` frame.
+    Frame,
+}
+
+/// Why a request failed (spec 21 S8). Counted per kind in [`Report::errors`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageError {
+    /// Data failed a check.
+    Corrupt(Corrupt),
+    /// The file ended before the request's range.
+    Truncated,
+    /// A size or range does not match its destination.
+    SizeMismatch,
+    /// Not supported (GDEFLATE, `TILES`, reserved bits, the hook into memory, a preset dictionary...).
+    Unsupported,
+    /// The entropy frame names an empty slot or a table of another log.
+    NoTables,
+    /// Larger than a staging span or the decode bound.
+    TooLarge,
+    /// Cancelled by tag or by `Close`.
+    Cancelled,
+    /// A Win32 I/O error code.
+    Io(u32),
+    /// The mount refused the path (a Win32 error code).
+    Mount(u32),
+    /// The sink refused a destination or fence.
+    Sink(&'static str),
+    /// The device was lost.
+    DeviceLost,
+}
+
+/// Names of the error kinds, indexed by [`StorageError::kind`].
+pub const ERROR_KINDS: [&str; 13] =
+    ["corrupt_zlib", "corrupt_entropy", "corrupt_frame", "truncated", "size_mismatch", "unsupported", "no_tables", "too_large", "cancelled", "io", "mount", "sink", "device_lost"];
+
+impl StorageError {
+    /// Index into [`ERROR_KINDS`].
+    pub fn kind(self) -> usize {
+        match self {
+            Self::Corrupt(Corrupt::Zlib) => 0,
+            Self::Corrupt(Corrupt::Entropy) => 1,
+            Self::Corrupt(Corrupt::Frame) => 2,
+            Self::Truncated => 3,
+            Self::SizeMismatch => 4,
+            Self::Unsupported => 5,
+            Self::NoTables => 6,
+            Self::TooLarge => 7,
+            Self::Cancelled => 8,
+            Self::Io(_) => 9,
+            Self::Mount(_) => 10,
+            Self::Sink(_) => 11,
+            Self::DeviceLost => 12,
+        }
+    }
+
+    /// The public HRESULT reported to the guest (spec 21 S8).
+    pub fn hresult(self) -> Hresult {
+        match self {
+            Self::Corrupt(_) => hresult_from_win32(abi::ERROR_INVALID_DATA),
+            Self::Truncated => abi::E_DSTORAGE_END_OF_FILE,
+            Self::SizeMismatch => abi::E_DSTORAGE_INVALID_DESTINATION_SIZE,
+            Self::Unsupported | Self::Sink(_) => abi::E_INVALIDARG,
+            Self::NoTables | Self::DeviceLost => E_FAIL,
+            Self::TooLarge => abi::E_DSTORAGE_REQUEST_TOO_LARGE,
+            Self::Cancelled => abi::E_ABORT,
+            Self::Io(c) | Self::Mount(c) => hresult_from_win32(c),
+        }
+    }
+}
+
+impl From<SinkError> for StorageError {
+    fn from(e: SinkError) -> Self {
+        match e {
+            SinkError::Refused(why) => Self::Sink(why),
+            SinkError::DeviceLost => Self::DeviceLost,
+        }
+    }
+}
+
+impl std::fmt::Display for StorageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({self:?})", ERROR_KINDS[self.kind()])
+    }
+}
+
+impl std::error::Error for StorageError {}
+
+/// Why [`register`] or [`set_table`] failed.
+#[derive(Debug)]
+pub enum InstallError {
+    /// A runtime is already installed (or, for [`set_table`], none is).
+    Installed,
+    /// The registry refused the DLL or export.
+    Registry(RegistryError),
+    /// Neither IoRing nor a completion port could be created.
+    Io,
+    /// A GPU object could not be created.
+    Gpu(biscuit_gpu::Error),
+    /// [`set_table`]: bad slot, log or length, a slot in use by a decode in flight, or no entropy hook.
+    Table(&'static str),
+}
+
+struct Installed {
+    shared: Arc<engine::Shared>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+static RT: Mutex<Option<Installed>> = Mutex::new(None);
+
+/// Starts the storage runtime over `sink` (the frontend) and `mount` (guest paths), and adds `biscuit_storage.dll`
+/// with its one export, `BiscuitStorageGetFactory`, to `reg`. Uninstall it with [`uninstall`] before the frontend.
+pub fn register(reg: &mut Registry, sink: Arc<dyn StreamSink>, mount: Arc<dyn Mount>) -> Result<(), InstallError> {
+    let mut slot = RT.lock().unwrap_or_else(PoisonError::into_inner);
+    if slot.is_some() {
+        return Err(InstallError::Installed);
+    }
+    reg.shim(DLL).map_err(InstallError::Registry)?;
+    reg.export(DLL, ExportKey::Name("BiscuitStorageGetFactory".into()), get_factory as *const () as usize).map_err(InstallError::Registry)?;
+    let (shared, thread) = engine::start(sink, mount)?;
+    *slot = Some(Installed { shared, thread });
+    Ok(())
+}
+
+/// Stops the dispatcher (cancelling what has not reached the GPU, waiting for what has), frees its objects and
+/// returns the final report; `None` when nothing was installed.
+pub fn uninstall() -> Option<Report> {
+    let Installed { shared, thread } = RT.lock().unwrap_or_else(PoisonError::into_inner).take()?;
+    shared.stop();
+    let _ = thread.join();
+    Some(shared.report())
+}
+
+/// The counters so far.
+pub fn report() -> Option<Report> {
+    RT.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|i| i.shared.report())
+}
+
+/// Loads a synthetic entropy table (`1 << log` entries of `symbol | bits << 8 | base << 16`) into `slot`; returns its
+/// [`table_id`]. Refused while a decode using the slot is in flight.
+pub fn set_table(slot: u32, log: u32, entries: &[u32]) -> Result<u64, InstallError> {
+    let shared = RT.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|i| i.shared.clone()).ok_or(InstallError::Installed)?;
+    shared.set_table(slot, log, entries.to_vec())
+}
+
+/// `--fault-injection` only (owner amendment, §10): requests whose `CancellationTag & mask == value` are held before
+/// their first read until `after` other requests reached a terminal state (or nothing else is live), so a delayed
+/// first request finishes after later ones, deterministically and without sleeping.
+#[cfg(feature = "fault-injection")]
+pub fn delay_tag(mask: u64, value: u64, after: u32) -> Result<(), InstallError> {
+    let shared = RT.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|i| i.shared.clone()).ok_or(InstallError::Installed)?;
+    shared.set_delay(mask, value, after);
+    Ok(())
+}
+
+/// `BiscuitStorageGetFactory(riid, ppv)`.
+unsafe extern "system" fn get_factory(riid: *const Guid, ppv: *mut *mut c_void) -> Hresult {
+    let Some(shared) = RT.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|i| i.shared.clone()) else { return E_FAIL };
+    // SAFETY: guest contract: `riid` is a GUID and `ppv` writable (or null).
+    unsafe { com::hand_out::<queue::Factory>(com::Obj::create(queue::Factory(shared)), riid, ppv) }
+}
