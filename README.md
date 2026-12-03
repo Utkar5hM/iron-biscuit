@@ -2,7 +2,7 @@
 
 Clean-room Rust runtime for source-built x64 PE32+ guests and RDNA2 (gfx1030) graphics on Vulkan 1.4. The implementation uses public AMD ISA, SPIR-V, Vulkan, PE/COFF and Windows specifications, with open-source references and synthetic inputs for verification.
 
-The loader maps guest images and resolves imports through a registry populated by the OS shim and services. Guest writes become GPU-visible through explicit `Xmem::publish`, which drains dirty alias pages through `AliasBitmap::take_dirty` into the staging ring. The graphics stack lifts RDNA2 shaders to SPIR-V and handles texture detiling, Vulkan submission and presentation.
+The loader maps guest images and resolves imports through a registry populated by the OS shim and services. Guest writes become GPU-visible through explicit `Xmem::publish`, which drains dirty alias pages through `AliasBitmap::take_dirty` into the staging ring. The graphics stack lifts RDNA2 shaders to SPIR-V and handles texture detiling, Vulkan submission and presentation. The `biscuit-d3d12` frontend records guest command lists thread-direct into preallocated lists and submits them across DIRECT, COMPUTE and COPY queues with queue-family ownership transfers.
 
 ## Workspace
 
@@ -15,13 +15,15 @@ The loader maps guest images and resolves imports through a registry populated b
 - `biscuit-loader`: In-process PE32+ mapping with base relocation, registry-first imports and delay imports, `GetProcAddress` interposition, counting trap stubs, TLS and x64 unwind registration.
 - `biscuit-os`: `kernelx` OS shim with 64 KiB / 4 MiB VA and PA aliasing, explicit publish, threads, fences, clocks, task queues and async operations.
 - `biscuit-svc`: Guest service registry with runtime and system queries, local-directory saves, and input/audio creation stubs.
+- `biscuit-d3d12`: Thread-direct `d3d12_xs` COM frontend: device, three guest queues, command allocators and lists, heaps and placed/committed resources, descriptor heaps (`VK_EXT_descriptor_heap` fast path, push-descriptor fallback), root signatures, graphics/compute PSOs compiled off the submit thread, fences and swapchain present. A single submission owner pairs QFOT releases and acquires through timeline waits; unimplemented COM slots reach a counting trap.
 - `biscuit-bind`: Strictly empty ABI placeholder with zero dependencies and zero dependents.
 
-`cargo xtask check` enforces the dependency DAG across all ten core crates. `biscuit-lift` depends on `biscuit-isa`, `biscuit-frame` and `biscuit-stream` each depend on `biscuit-mem`, and `biscuit-gpu` depends on `biscuit-mem` and `biscuit-frame`. `biscuit-os` depends on `biscuit-mem` and `biscuit-loader`, and `biscuit-svc` depends only on `biscuit-os`. `biscuit-isa`, `biscuit-mem` and `biscuit-loader` have no workspace dependencies. Core crates cannot depend on tools or `xtask`.
+`cargo xtask check` enforces the dependency DAG across all eleven core crates. `biscuit-lift` depends on `biscuit-isa`, `biscuit-frame` and `biscuit-stream` each depend on `biscuit-mem`, and `biscuit-gpu` depends on `biscuit-mem` and `biscuit-frame`. `biscuit-os` depends on `biscuit-mem` and `biscuit-loader`, and `biscuit-svc` depends only on `biscuit-os`. `biscuit-d3d12` depends on `biscuit-mem`, `biscuit-frame`, `biscuit-gpu`, `biscuit-lift` and `biscuit-os`. `biscuit-isa`, `biscuit-mem` and `biscuit-loader` have no workspace dependencies. Core crates cannot depend on tools or `xtask`.
 
 ### Tools
 
-- `tools/guests`: Source-built `no_std` PE32+ guests with `raw-dylib` imports for loader, OS and service coverage.
+- `tools/guests`: Source-built `no_std` PE32+ guests with `raw-dylib` imports for loader, OS and service coverage; `guest2` drives `biscuit-d3d12` with four recording threads and three queues.
+- `tools/slice7-load`: Gate 7 harness for `guest2`: presenting and offscreen runs on the `heap` and `push` backends, native Vulkan parity, two-pass warm cache, GPU timestamps and six planted faults.
 - `tools/slice6-load`: Forced-relocation boot, alias publish and windowed presentation harness with tile readback and planted faults.
 - `biscuit-inspect`: Inspects PE32+ guest imports and can reject trap-bound imports with `--deny-trap`.
 - `tools/vkprobe`: Vulkan device capability, WSI surface/swapchain, transfer/format, and constant-path microbenchmark probe.
@@ -38,26 +40,29 @@ The loader maps guest images and resolves imports through a registry populated b
 | Slice 3 | `biscuit-isa`, `biscuit-lift`, Paired64, dual-GPU oracle | 21/21 bit-exact on AMD iGPU; RTX 5070 Paired64 bit-exact (except expected FP32 denorm preserve / NaN payloads); 0 VUID, 0 SYNC-HAZARD |
 | Slice 4 | `biscuit-stream` GFX10.3 detiler, GPU compute detile, sparse textures, first end-to-end rendered frames (Slices 1-4) | 34,848 layouts / 1.31B addresses 0 mismatches; 14,580 GPU detile dispatches 0 mismatches; 2,000-frame VVL + SyncVal `RT_A == RT_B` PASS on RTX 5070 (+ `--async-queue`) and AMD iGPU; 0 VUID, 0 SYNC-HAZARD, 0 leaks; all 3 planted faults detected |
 | Slice 5 | Graphics lifting (`VINTRP`/`EXP`/`Vop3p`/`Dpp8`/`mimg::A16`/BVH decode, VS/PS I/O, FP16, cube, sampled-only fetch, bindless, TCS LDS), `VK_KHR_swapchain` + present-fence retirement, deterministic L1 SPIR-V cache + L2 `VkPipelineCache` + async `PipelineCompiler` (`docs/specs/15-slice5-graphics-swapchain-cache-contract.md`, `docs/specs/16-slice5-handoff.md`) | Dual-GPU VVL + SyncVal PASS on RTX 5070 and AMD iGPU: 2,783/2,783 LLVM 23.1.5 ISA oracle lines (0 mismatches), 9/9 `oracle gfx-diff` bit-exact on AMD iGPU (RTX 5 exact / 4 <=1 LSB), cold lift p99 <=602 us/stage, warm lookup p99 <=0.30 us, 256-pipeline storm 0 ms submit compile, 2,000-frame windowed present + 8 resizes + 2 minimize/restore PASS (0 VUID, 0 SYNC-HAZARD, 0 leaks), warm L1+L2 speedup 19.4x (RTX) / 9.4x (AMD), 32/32 `oracle l1 --check`, all L1/L2 and planted faults detected |
-| Slice 6 | PE32+ loader, `kernelx` memory and OS shim, async task engine, service registry and source-built guest harness | Gate 6 technical checks passed on RTX 5070 and AMD RDNA2 iGPU. Owner sign-off was pending at handoff. |
+| Slice 6 | PE32+ loader, `kernelx` memory and OS shim, async task engine, service registry and source-built guest harness | Gate 6 passed on RTX 5070 and AMD RDNA2 iGPU and was signed off by the owner. |
+| Slice 7 | `biscuit-d3d12` thread-direct frontend, descriptor heap and push backends, multi-queue QFOT, 3+-queue write tracking, `H` upload/readback placement, first guest 3D frame (`docs/specs/19-slice7-d3d12xs-multiqueue-contract.md`, `docs/specs/20-slice7-handoff.md`) | Gate 7 technical checks passed on RTX 5070 and AMD RDNA2 iGPU (40/40 matrix cases on the first attempt). Owner sign-off is pending. |
 
-[Slice 6 handoff](docs/specs/18-slice6-handoff.md) records the host and GPU measurements. The host-only forced-relocation run completed **100/100 deterministic boots** with load latency **p50 81 us / p99 108 us**, **0 traps** and **0 probes**.
+[Slice 7 handoff](docs/specs/20-slice7-handoff.md) records the Gate 7 measurements (release, VVL + SyncVal, implicit layers off, run sequentially).
 
-| Gate 6 GPU check | RTX 5070 | AMD RDNA2 iGPU |
+| Gate 7 GPU check | RTX 5070 | AMD RDNA2 iGPU |
 |---|---|---|
-| Presented frames | 120/120 | 120/120 |
-| Incorrect tiles | 0/960 | 0/960 |
-| Alias A/B differences and leaks | 0 each | 0 each |
-| Vulkan validation | 0 VUID / 0 SYNC-HAZARD | 0 VUID / 0 SYNC-HAZARD |
-| Planted faults | Both detected (dropped publish and dropped epoch) | Both detected (dropped publish and dropped epoch) |
-| Regression runs | Slices 1/2/4/5 clean, graphics oracle 9/9 | Slices 1/2/4/5 clean, graphics oracle 9/9 |
+| `guest2` presented frames (2,000-frame run) | 2,000/2,000 on `heap` and `push`, 0 differ from the offscreen twin | 2,000/2,000 on `push`, 0 differ |
+| Hot path | 0 allocations in 21,915 armed recording regions, 0 record locks, 0 submit waits | same |
+| Warm pipeline run | creation feedback hit 2 / miss 0 | hit 2 / miss 0 |
+| Vulkan validation | 0 VUID / 0 SYNC-HAZARD / 0 leaks | 0 VUID / 0 SYNC-HAZARD / 0 leaks |
+| Planted faults | 6/6 detected | 6/6 detected |
+| Regression runs | Slices 1/2/4/5/6 clean, graphics oracle 9/9 | Slices 1/2/4/5/6 clean, graphics oracle 9/9 |
+| Record ns/draw p50 / submit us p50 (layers off, reported only) | 1,967 / 18.0 | 1,467 / 15.4 |
+
+[Slice 6 handoff](docs/specs/18-slice6-handoff.md) records the Gate 6 host measurements: **100/100 deterministic boots**, load latency **p50 81 us / p99 108 us**, **0 traps** and **0 probes**.
 
 ## Clean-room roadmap
 
-The remaining slices use public specifications, independent open-source references and source-built synthetic guests. Gate 6's deferred scope is recorded in the [Slice 6 handoff](docs/specs/18-slice6-handoff.md).
+The remaining slices use public specifications, independent open-source references and source-built synthetic guests. Gate 7's open items and deferred scope are recorded in the [Slice 7 handoff](docs/specs/20-slice7-handoff.md).
 
 | Slice | Target Scope | Primary Gate |
 |---|---|---|
-| **Slice 7** | **Thread-Direct `d3d12_xs` First Guest Frame** (`biscuit-d3d12`): minimum evidenced COM surface (device, queues, command allocator, thread-direct command list, resources/heaps, root signatures, graphics/compute PSOs, fences, swapchain present), dedicated compute/transfer QFOT, upload/readback in `H`, default resources in `W`, `Coherency::Direct` and submission-boundary publish | Synthetic PE64 guest #2: 4 parallel recording threads, reversed submission + list reuse, depth-tested interpolated geometry + compute pass, 2,000 presented frames with offscreen byte-exact pixel parity, 0 VUID, 0 SYNC-HAZARD, <=250 ns/draw warm recording |
 | **Slice 8** | **Storage, Codecs & Full Surface Matrix** (`biscuit-storage`, `biscuit-stream`): object-level `GameInput`, audio sinks, DirectStorage + `IoRing`, zlib + MIT rANS entropy core (BCPack runtime plug-in interface), AddrLib-derived swizzle tables for 1 B / 2 B elements, 3D and MSAA surfaces, oversized `>65,535` compute dispatch splitting | Synthetic PE64 guest #3: async streaming + decompression + detile + render with 0 frames stream-to-sample latency and full AddrLib parity |
 | **Slice 9** | **Ray Tracing R1 & Mesh Shaders** (`biscuit-lift`, `biscuit-gpu`): software BVH4 node-test lowering (`image_bvh_intersect_ray` / `image_bvh64_intersect_ray` from MIT GPURT / RADV `bvh.h` specs), NGG / GS via `Stage::Mesh`, plus `Stage::Amplification` with dynamic output-memory pruning against `VkPhysicalDeviceMeshShaderPropertiesEXT` | Synthetic PE64 guest #4 + dual-GPU RT/mesh parity oracle, 0 VUID, 0 SYNC-HAZARD |
 | **Slice 10** | **Optional `VK_KHR_ray_query` Acceleration**: whole-traversal recognition behind a verified speedup gate | End-to-end synthetic guest suite + verified speedup gate on RT workloads |
@@ -76,6 +81,7 @@ cargo run --release -p biscuit-oracle -- l1 --check
 cargo run --release -p biscuit-slice4-load -- --device rtx --mode parity --validate
 cargo run --release -p biscuit-slice5-load -- --device nvidia --mode present --frames 2000 --validate
 cargo run --release -p biscuit-slice6-load -- --boots 100
+cargo run --release -p biscuit-slice7-load -- --device nvidia --backend heap --validate --frames 2000
 ```
 
 ## License
