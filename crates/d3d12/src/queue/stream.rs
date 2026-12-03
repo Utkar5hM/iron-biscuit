@@ -180,7 +180,7 @@ impl Owner {
             give_back(&mut self.queues, &rel);
             return Err(SinkError::Refused("acquire halves"));
         };
-        let released = match submit_releases(&mut self.queues, &rel) {
+        let released = match submit_releases(&mut self.queues, &rel, &rt.watch) {
             Ok(r) => r,
             Err((sent, e)) => {
                 self.queues[qi].spare.push(pre);

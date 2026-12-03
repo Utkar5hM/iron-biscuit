@@ -13,7 +13,7 @@ use crate::list::ops::Stream;
 use crate::list::{Allocator, List, Rec};
 use crate::resource::{Place, Res, ResKind, Texture};
 use crate::rt::{Config, Runtime, Section, Stats, Teardown, lock};
-use crate::sync::{Fence, Reach};
+use crate::sync::{Fence, Reach, Watch};
 use ash::vk;
 use ash::vk::Handle;
 use biscuit_frame::cbv::PageSpan;
@@ -774,7 +774,7 @@ impl Owner {
             }
         }
         // Step 4: release halves. A failure after the first leaves ownership split between families: fatal.
-        let released = match submit_releases(&mut self.queues, &rel) {
+        let released = match submit_releases(&mut self.queues, &rel, &rt.watch) {
             Ok(r) => r,
             Err((sent, _)) => {
                 self.queues[qi].spare.push(pre);
@@ -791,7 +791,7 @@ impl Owner {
         let point = Point { queue: qid, value: q.tl.peek_next() };
         let all = waits.merge(released).merge(q.waits);
         // SAFETY: every buffer ended outside rendering, allocated for this queue's family; timelines are registered.
-        if unsafe { q.sub.submit_segments(&[pre], &self.segs, &self.before, &all, &[], point) }.is_err() {
+        if rt.watch.observe(unsafe { q.sub.submit_segments(&[pre], &self.segs, &self.before, &all, &[], point) }).is_err() {
             q.spare.push(pre);
             q.spare.append(&mut self.owned);
             drop(batch);
@@ -858,7 +858,7 @@ impl Owner {
                 }
             }
             // SAFETY: begun by `cb`.
-            let p = if unsafe { d.end_command_buffer(cb) }.is_ok() { q.submit(&[cb], &released).ok() } else { None };
+            let p = if unsafe { d.end_command_buffer(cb) }.is_ok() { rt.watch.observe(q.submit(&[cb], &released)).ok() } else { None };
             match p {
                 Some(p) => q.retire(cb, p),
                 None => q.spare.push(cb),
@@ -974,7 +974,7 @@ impl Owner {
             give_back(&mut self.queues, &rel);
             return self.retire_frame(rt, qi, sc, frame, None);
         };
-        let released = match submit_releases(&mut self.queues, &rel) {
+        let released = match submit_releases(&mut self.queues, &rel, &rt.watch) {
             Ok(r) => r,
             Err((sent, _)) => {
                 self.queues[qi].spare.push(cb);
@@ -988,7 +988,7 @@ impl Owner {
         let point = Point { queue: q.id, value: q.tl.peek_next() };
         let waits = users.merge(released).merge(q.waits);
         // SAFETY: the frame was acquired and not submitted; the DIRECT submitter is on the presenting main queue.
-        if unsafe { q.sub.submit_frame(&[cb], &waits, &[], point, frame.sync(S2::BLIT)) }.is_err() {
+        if rt.watch.observe(unsafe { q.sub.submit_frame(&[cb], &waits, &[], point, frame.sync(S2::BLIT)) }).is_err() {
             q.spare.push(cb);
             let carry = (!xf.is_empty()).then_some((xf.as_slice(), t.id, released));
             return self.retire_frame(rt, qi, sc, frame, carry);
@@ -1003,7 +1003,7 @@ impl Owner {
             *u = u.after(point);
         }
         Stats::bump(&rt.stats.submits);
-        match sc.present(&mut q.sub, frame) {
+        match rt.watch.observe(sc.present(&mut q.sub, frame)) {
             Ok(true) => {
                 Stats::bump(&rt.stats.presents);
                 S_OK
@@ -1051,7 +1051,7 @@ impl Owner {
                 }
                 let point = Point { queue: q.id, value: q.tl.peek_next() };
                 // SAFETY: begun by `cb`; the frame was acquired and not submitted.
-                let ok = unsafe { d.end_command_buffer(cb).is_ok() && q.sub.submit_frame(&[cb], &after, &[], point, frame.sync(S2::BLIT)).is_ok() };
+                let ok = unsafe { d.end_command_buffer(cb).is_ok() && rt.watch.observe(q.sub.submit_frame(&[cb], &after, &[], point, frame.sync(S2::BLIT))).is_ok() };
                 if !ok {
                     q.spare.push(cb);
                     return None;
@@ -1075,7 +1075,7 @@ impl Owner {
         } else if carry.is_some() {
             self.fail(rt);
         }
-        let _ = sc.present(&mut self.queues[qi].sub, frame);
+        let _ = rt.watch.observe(sc.present(&mut self.queues[qi].sub, frame));
         E_FAIL
     }
 
@@ -1168,11 +1168,11 @@ fn give_back(queues: &mut [GuestQ], rel: &[(usize, vk::CommandBuffer, RetireAt)]
 
 /// Submits recorded release halves in order; returns their points, or how many were submitted before one failed
 /// and its exact error (the failed one and the rest are given back).
-fn submit_releases(queues: &mut [GuestQ], rel: &[(usize, vk::CommandBuffer, RetireAt)]) -> Result<RetireAt, (usize, biscuit_gpu::Error)> {
+fn submit_releases(queues: &mut [GuestQ], rel: &[(usize, vk::CommandBuffer, RetireAt)], w: &Watch) -> Result<RetireAt, (usize, biscuit_gpu::Error)> {
     let mut waits = RetireAt::NOW;
     for (n, &(i, cb, after)) in rel.iter().enumerate() {
         let all = after.merge(queues[i].waits);
-        let p = queues[i].submit(&[cb], &all).map_err(|e| {
+        let p = w.observe(queues[i].submit(&[cb], &all)).map_err(|e| {
             give_back(queues, &rel[n..]);
             (n, e)
         })?;
