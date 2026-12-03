@@ -84,9 +84,19 @@ pub struct Log {
     pub records: Vec<(u64, u64)>,
     /// `(setup, draw loop, close)` ticks of every recorded list, in `records` order.
     pub parts: Vec<(u64, u64, u64)>,
-    /// Per frame, the DIRECT work: ticks from record start to submission, and the CPU ticks of the recording
-    /// threads' lists plus the submitting thread's own recording and `ExecuteCommandLists`.
+    /// Per frame, the DIRECT work: QPC ticks from record start to submission, and the CPU cycles
+    /// (`QueryThreadCycleTime`) of the frame's recording threads over their lists plus the submitting thread's over
+    /// that span.
     pub direct: Vec<(u64, u64)>,
+    /// `N_DIRECT` notes that did not follow exactly one `N_THREAD_CPU` per recording thread.
+    pub direct_incomplete: u32,
+    /// `N_THREAD_CPU` notes of the frame not yet closed by its `N_DIRECT`: (cycles, notes).
+    pub pending_cpu: (u64, u32),
+    /// `N_THREAD_CPU` notes in all.
+    pub thread_cpus: usize,
+    /// Cycles per second of the counter behind `QueryThreadCycleTime` (the TSC), calibrated against the wall clock
+    /// over the run (0: unknown).
+    pub cycles_hz: f64,
     /// Ticks of every frame, in order.
     pub frame_ticks: Vec<u64>,
     /// Ticks the guest's pipeline creations took (they return ready).
@@ -102,6 +112,21 @@ static LOG: Mutex<Option<Log>> = Mutex::new(None);
 static XMEM: AtomicPtr<Xmem> = AtomicPtr::new(std::ptr::null_mut());
 static WINDOW: AtomicPtr<AppWindow> = AtomicPtr::new(std::ptr::null_mut());
 static CLOSED: AtomicBool = AtomicBool::new(false);
+/// The run's start: (wall clock, time stamp counter), to calibrate [`Log::cycles_hz`].
+static START: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
+
+/// The time stamp counter (0 where there is none).
+fn tsc() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: `rdtsc` is present on every x86-64 processor.
+        unsafe { core::arch::x86_64::_rdtsc() }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        0
+    }
+}
 
 fn log() -> MutexGuard<'static, Option<Log>> {
     LOG.lock().unwrap_or_else(PoisonError::into_inner)
@@ -119,13 +144,19 @@ pub fn begin(new: Log, xmem: &Xmem, window: Option<&AppWindow>) {
     CLOSED.store(false, Ordering::Release);
     ALLOCS.store(0, Ordering::Relaxed);
     REGIONS.store(0, Ordering::Relaxed);
+    *START.lock().unwrap_or_else(PoisonError::into_inner) = Some((std::time::Instant::now(), tsc()));
 }
 
 /// Ends the run: the log, the allocations seen while armed and the armed regions.
 pub fn finish() -> (Log, u64, u64) {
     XMEM.store(std::ptr::null_mut(), Ordering::Release);
     WINDOW.store(std::ptr::null_mut(), Ordering::Release);
-    (log().take().unwrap_or_default(), ALLOCS.load(Ordering::Relaxed), REGIONS.load(Ordering::Relaxed))
+    let mut log = log().take().unwrap_or_default();
+    if let Some((at, from)) = START.lock().unwrap_or_else(PoisonError::into_inner).take() {
+        let secs = at.elapsed().as_secs_f64();
+        log.cycles_hz = if secs > 0.0 { tsc().wrapping_sub(from) as f64 / secs } else { 0.0 };
+    }
+    (log, ALLOCS.load(Ordering::Relaxed), REGIONS.load(Ordering::Relaxed))
 }
 
 unsafe extern "system" fn publish(addr: u64, bytes: u64) -> u32 {
@@ -149,8 +180,13 @@ unsafe extern "system" fn note(key: u32, a: u64, b: u64) {
         N_RECORD => l.records.push((a, b)),
         N_RECORD_PARTS => l.parts.push((a >> 32, a & 0xFFFF_FFFF, b)),
         N_FRAME => l.frame_ticks.push(a),
+        N_THREAD_CPU => {
+            l.pending_cpu = (l.pending_cpu.0 + a, l.pending_cpu.1 + 1);
+            l.thread_cpus += 1;
+        }
         N_DIRECT => {
-            let threads: u64 = l.records.iter().rev().take(THREADS as usize).map(|r| r.0).sum();
+            let (threads, n) = std::mem::take(&mut l.pending_cpu);
+            l.direct_incomplete += u32::from(n != THREADS);
             l.direct.push((a, b + threads));
         }
         N_PREWARM => l.prewarm_ticks = a,
@@ -221,7 +257,23 @@ unsafe extern "system" fn probe(on: u32) {
     ARMED.set(on != 0);
 }
 
+/// The CPU cycles the calling thread has used, user and kernel mode.
+unsafe extern "system" fn cpu() -> u64 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::{Threading::GetCurrentThread, WindowsProgramming::QueryThreadCycleTime};
+        let mut cycles = 0u64;
+        // SAFETY: the calling thread's pseudo handle and a writable `u64`.
+        unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) };
+        cycles
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
 /// The table of one run.
 pub fn table(mode: u32, frames: u32, flags: u32) -> Host2 {
-    Host2 { size: size_of::<Host2>() as u32, mode, frames, flags, publish, note, frame, probe }
+    Host2 { size: size_of::<Host2>() as u32, mode, frames, flags, publish, note, frame, probe, cpu }
 }

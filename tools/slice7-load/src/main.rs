@@ -12,7 +12,8 @@
 //! EXERCISED`, a failure) and a tracker or a readback saw the invariant broken. `--plant-desc-inplace` runs either
 //! backend (see `causal.rs` for what the push backend can and cannot show). `--plant-third-queue` needs a COMPUTE host
 //! queue distinct from DIRECT's and COPY's (else blocked, exit 4). `--two-pass` is the persistent cache check.
-//! `--gpu-time` is a layers-off measurement of the DIRECT host queue's submissions (see `gputime.rs`).
+//! `--gpu-time` is a layers-off measurement of the DIRECT host queue's submissions (see `gputime.rs`). A clean run
+//! without `--validate` also gates spec 21 R1: record p50 at most 250 ns/draw over complete samples.
 
 mod cache;
 mod causal;
@@ -138,11 +139,42 @@ fn percentile(v: &mut [f64], p: usize) -> f64 {
     v.get((v.len() * p).div_ceil(100).saturating_sub(1)).copied().unwrap_or(0.0)
 }
 
-/// Reported only (spec 19 §8): no pass or fail threshold. `native` is the reference device's baseline (never the
-/// guest's path); `direct` the `--gpu-time` measurement of the guest's DIRECT submissions.
+/// Spec 21 R1: the most a recorded list may cost per draw at p50 in a layers-off run.
+const RECORD_P50_MAX_NS: f64 = 250.0;
+
+/// Record ns per draw of every list (spec 20 §6, the Gate 7 metric): QPC ticks of the list's span over its draws.
+fn record_ns_per_draw(log: &host::Log) -> Vec<f64> {
+    log.records.iter().map(|&(t, d)| t as f64 * 1.0e9 / log.qpf.max(1) as f64 / d.max(1) as f64).collect()
+}
+
+/// Why the run's samples are not complete (`None`: one per list and per frame, each frame with every thread's CPU).
+fn dropped_samples(log: &host::Log, frames: u32) -> Option<String> {
+    let lists = frames as usize * THREADS as usize;
+    let complete = log.qpf > 0
+        && log.records.len() == lists
+        && log.parts.len() == lists
+        && log.thread_cpus == lists
+        && log.direct.len() == frames as usize
+        && log.direct_incomplete == 0
+        && log.pending_cpu.1 == 0;
+    (!complete).then(|| {
+        format!(
+            "dropped telemetry samples: {} of {lists} list records, {} split records, {} thread CPU records, {} of {frames} frame DIRECT records ({} without every thread's CPU)",
+            log.records.len(),
+            log.parts.len(),
+            log.thread_cpus,
+            log.direct.len(),
+            log.direct_incomplete
+        )
+    })
+}
+
+/// Reported, with one gate: R1 (record p50, [`RECORD_P50_MAX_NS`]) is enforced by `run_device` in layers-off runs.
+/// `native` is the reference device's baseline (never the guest's path); `direct` the `--gpu-time` measurement of
+/// the guest's DIRECT submissions.
 fn telemetry(log: &host::Log, r: &Report, frames: u32, native: Option<Vec<f64>>, direct: Option<gputime::Summary>) {
     let ns = |ticks: u64| ticks as f64 * 1.0e9 / log.qpf.max(1) as f64;
-    let mut record: Vec<f64> = log.records.iter().map(|&(t, d)| ns(t) / d.max(1) as f64).collect();
+    let mut record = record_ns_per_draw(log);
     let mut submit: Vec<f64> = log.submits.iter().map(|&t| ns(t) / 1.0e3).collect();
     println!(
         "telemetry: record ns/draw p50 {:.0} p99 {:.0} ({} lists); submit us p50 {:.1} p99 {:.1} ({} calls); pipeline create to first frame done {:.1} ms",
@@ -190,16 +222,22 @@ fn telemetry(log: &host::Log, r: &Report, frames: u32, native: Option<Vec<f64>>,
         r.create_pso_wait_ns as f64 / 1.0e6
     );
     // The whole DIRECT work of a frame, wherever its cost sits: record start (the recording threads are released) to
-    // the return of `ExecuteCommandLists` (the submission is in the driver), and the CPU time of every thread in it.
-    let pair = |f: fn(&(u64, u64)) -> u64| -> (f64, f64) {
-        let mut v: Vec<f64> = log.direct.iter().map(|d| ns(f(d)) / 1.0e3).collect();
-        (percentile(&mut v, 50), percentile(&mut v, 99))
-    };
-    let (wall, cpu) = (pair(|d| d.0), pair(|d| d.1));
+    // the return of `ExecuteCommandLists` (the submission is in the driver), and the CPU time every thread in it
+    // used (`QueryThreadCycleTime`: the recording threads over their lists, the submitting thread over the span).
+    let mut wall: Vec<f64> = log.direct.iter().map(|d| ns(d.0) / 1.0e3).collect();
+    let mut cycles: Vec<f64> = log.direct.iter().map(|d| d.1 as f64).collect();
+    let (wall, cycles) = ((percentile(&mut wall, 50), percentile(&mut wall, 99)), (percentile(&mut cycles, 50), percentile(&mut cycles, 99)));
+    let us = |c: f64| if log.cycles_hz > 0.0 { format!("{:.1}", c * 1.0e6 / log.cycles_hz) } else { "unknown".into() };
     let list_draws = log.records.last().map_or(0, |r| r.1);
     println!(
-        "telemetry: DIRECT work per frame ({THREADS} lists of {list_draws} draws, a prologue and an epilogue list): record start to submission us p50 {:.1} p99 {:.1}; CPU of all threads (recording threads, the submitting thread's own two lists, ExecuteCommandLists) us p50 {:.1} p99 {:.1}",
-        wall.0, wall.1, cpu.0, cpu.1
+        "telemetry: DIRECT work per frame ({THREADS} lists of {list_draws} draws, a prologue and an epilogue list): record start to submission (wall) us p50 {:.1} p99 {:.1}; CPU of the DIRECT threads (thread cycle time: {THREADS} recording threads over their lists, the submitting thread from release to submission) us p50 {} p99 {} (cycles p50 {:.0} p99 {:.0}, at {:.0} MHz calibrated over the run)",
+        wall.0,
+        wall.1,
+        us(cycles.0),
+        us(cycles.1),
+        cycles.0,
+        cycles.1,
+        log.cycles_hz / 1.0e6
     );
     println!(
         "telemetry: skipped work: {} binds elided (state equal to the bound state), {} draws repeated (empty dirty mask), {} calls skipped, {} calls refused, {} lists refused; staged {} bytes ({} commands recorded)",
@@ -425,6 +463,17 @@ fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8
         return Ok(if seen { Outcome::Detected } else { Outcome::NotDetected });
     }
     let mut problems = Vec::new();
+    // Spec 21 R1, layers off (this point is reached only by clean runs): every sample, then the p50.
+    let dropped = dropped_samples(&log, frames);
+    if let Some(why) = &dropped {
+        problems.push(why.clone());
+    } else if !args.validate {
+        let p50 = percentile(&mut record_ns_per_draw(&log), 50);
+        println!("gate R1: record p50 {p50:.0} ns/draw (limit {RECORD_P50_MAX_NS:.0}) over {} lists", log.records.len());
+        if p50 > RECORD_P50_MAX_NS {
+            problems.push(format!("record p50 {p50:.0} ns/draw is above the {RECORD_P50_MAX_NS:.0} ns/draw of spec 21 R1"));
+        }
+    }
     let mut expect = |ok: bool, what: &str| {
         if !ok {
             problems.push(what.to_owned());

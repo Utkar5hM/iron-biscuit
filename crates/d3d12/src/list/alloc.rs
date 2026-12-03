@@ -1,7 +1,8 @@
 //! `ID3D12CommandAllocator`: a segment budget, one command pool with its buffers, its reset generation and the
 //! points of its last executions (spec 19 D1, spec 21 R6).
 //!
-//! A deferred list takes only budget: the owner encodes it into its own buffers and never reads the allocator, so
+//! A deferred list takes one segment at `Reset` and nothing more: the owner replays it at execution against a budget
+//! of the list's own, encodes it into its own buffers and never reads the allocator, so
 //! `Reset` of an allocator whose lists all stayed deferred makes no Vulkan call and shares no cache line with the
 //! owner. A list that outgrew deferral records into this pool's buffers on its own thread; `Reset` then resets the
 //! pool, and meets the submission owner without a lock: `Reset` raises `resetting` and then reads `pins`; the owner
@@ -20,8 +21,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// Segments one allocator grants between two `Reset`s, and the command buffers it holds for them, allocated with it:
-/// every segment of every list recorded on it takes one grant (and one buffer when its thread encodes it), and one
-/// more is `E_OUTOFMEMORY` (never a grow on a recording thread).
+/// every list `Reset` on it takes one grant, and every further segment its recording thread encodes (direct) one
+/// grant and one buffer; one more is `E_OUTOFMEMORY` (never a grow on a recording thread). A deferred list's cuts
+/// spend a budget of the list's own of the same size, at every execution, and never this one.
 pub const ALLOC_BUFFERS: u32 = 64;
 
 /// `ID3D12CommandAllocator`. The line of its COM header holds everything a recording thread touches when its lists
@@ -54,11 +56,10 @@ pub struct Allocator {
 unsafe impl Sync for Allocator {}
 
 impl Allocator {
-    /// Grants one segment; false once all [`ALLOC_BUFFERS`] are granted. Any thread replaying a list of this
-    /// allocator (its recording thread, or the owner for a deferred list).
+    /// Grants one segment; false once all [`ALLOC_BUFFERS`] are granted. Only the thread that holds `recording`
+    /// (a list's `Reset` and its direct replay); `Reset` of the allocator clears the count under the same flag.
     pub(crate) fn grant(&self) -> bool {
-        // A load and a store, not an atomic add: the count is a bound on work, and the rare lost update (the owner
-        // replaying a deferred list's cut while another list records here) only loosens it by one.
+        // A load and a store, not an atomic add: one thread at a time holds `recording`, so no update is lost.
         let n = self.granted.load(Ordering::Relaxed);
         self.granted.store(n.saturating_add(1), Ordering::Relaxed);
         n < ALLOC_BUFFERS

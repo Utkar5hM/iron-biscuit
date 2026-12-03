@@ -79,6 +79,12 @@ pub fn publish(addr: u64, bytes: u64) -> bool {
     unsafe { (host().publish)(addr, bytes) == 0 }
 }
 
+/// CPU cycles this thread has used so far (the host's `QueryThreadCycleTime`).
+pub fn cpu() -> u64 {
+    // SAFETY: the host's callback of this ABI.
+    unsafe { (host().cpu)() }
+}
+
 /// The performance counter.
 pub fn qpc() -> i64 {
     let mut t = 0i64;

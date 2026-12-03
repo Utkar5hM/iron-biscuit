@@ -30,10 +30,14 @@ pub const N_DESC_DONE: u32 = 8;
 pub const N_READS: u32 = 9;
 /// That `ExecuteCommandLists` returned.
 pub const N_READS_DONE: u32 = 10;
-/// The DIRECT work of one frame: `a` = ticks from releasing the recording threads to the return of
-/// `ExecuteCommandLists` (record start to submission), `b` = ticks this thread spent recording its own two lists and
-/// in that `ExecuteCommandLists`. With the frame's `N_RECORD` ticks that is the CPU time of the frame's DIRECT work.
+/// The DIRECT work of one frame: `a` = QPC ticks from releasing the recording threads to the return of
+/// `ExecuteCommandLists` (record start to submission), `b` = [`Host2::cpu`] cycles the submitting thread used over
+/// the same span (its events, its own two lists and that `ExecuteCommandLists`; waiting costs none). With the
+/// frame's [`N_THREAD_CPU`] cycles that is the CPU time of the frame's DIRECT work.
 pub const N_DIRECT: u32 = 14;
+/// One recording thread's list: `a` = [`Host2::cpu`] cycles that thread used from just before the `N_RECORD` span
+/// began to just after it ended. Noted after `N_RECORD`, before the thread reports the list done.
+pub const N_THREAD_CPU: u32 = 15;
 /// The parts of the `N_RECORD` list just noted: `a` = reset and setup ticks `<< 32` | draw loop ticks, `b` = close ticks.
 pub const N_RECORD_PARTS: u32 = 11;
 /// One frame of the frame loop, start to end: `a` = QPC ticks, `b` = frame index.
@@ -171,6 +175,8 @@ pub struct Host2 {
     pub frame: unsafe extern "system" fn(frame: u32, data: *const u8, bytes: u64) -> u32,
     /// Arms (1) or disarms (0) the host's allocation counter on the calling thread (recording and descriptor paths).
     pub probe: unsafe extern "system" fn(on: u32),
+    /// CPU cycles the calling thread has used so far, user and kernel mode (`QueryThreadCycleTime`).
+    pub cpu: unsafe extern "system" fn() -> u64,
 }
 
 /// The entry point of `guest2`.
