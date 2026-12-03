@@ -18,6 +18,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "biscuit"
+version = "0.0.0"
+dependencies = [
+ "biscuit-d3d12",
+ "biscuit-gpu",
+ "biscuit-os",
+ "biscuit-storage",
+ "biscuit-svc",
+]
+
+[[package]]
 name = "biscuit-addrlib-sys"
 version = "0.0.0"
 dependencies = [

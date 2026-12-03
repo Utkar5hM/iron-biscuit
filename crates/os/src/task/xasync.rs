@@ -12,11 +12,16 @@
 //! 1. `begin` registers the state, holds its queue's termination back, and calls the provider with `Begin`.
 //! 2. `schedule` queues `DoWork` on the work port, at most one at a time. A `DoWork` that has not started when
 //!    the call is canceled (`cancel`, or its queue terminating) does not run: the call completes with `E_ABORT`.
-//! 3. `complete` sets the status once. With no payload, or on failure, the state leaves the registry at once
-//!    (the block keeps the final status); with a payload it stays until `get_result` fetched it, once: the fetch
+//! 3. `complete` sets the status once. With no payload, or on failure, the call is over (no longer `valid`) and
+//!    the block keeps the final status; with a payload it stays until `get_result` fetched it, once: the fetch
 //!    is claimed under the state lock before the provider is entered, so `GetResult` never runs twice.
 //! 4. The completion callback is queued on the completion port. After it returned (or at once when there is none)
 //!    status waiters wake and the queue may terminate.
+//!
+//! Registry keys. An over call drops its provider-copy key at once. With a completion callback its caller-block
+//! key stays, pointing at the over state, until the callback returned (`finish`): a waiting `get_status` must find
+//! the call to wait for it. Every other entry point sees valid states only, and `begin` replaces an over state,
+//! so the callback may reuse its block.
 //! 5. `Cleanup` reaches the provider exactly once: right after the `DoWork` that completed the call, else when
 //!    the last reference to the state goes.
 
@@ -32,6 +37,7 @@ use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex};
+use std::thread::ThreadId;
 
 /// Block tag: a call is attached to this block.
 const TAG_LIVE: u32 = 0x4153_4942;
@@ -61,6 +67,8 @@ struct Core {
     done: bool,
     /// A `get_result` claimed the one fetch of this call.
     fetched: bool,
+    /// The thread running the completion callback: a waiting status call from it must not wait for itself.
+    runner: Option<ThreadId>,
 }
 
 struct AsyncState {
@@ -122,19 +130,38 @@ impl AsyncState {
         }
     }
 
-    /// Takes the call out of the registry: the blocks no longer lead to it.
-    fn detach(&self) {
+    /// Ends the call for every entry point but a waiting `get_status`. Called under the core lock (`core`). The
+    /// caller-block key stays while a completion callback is still to return; `finish` removes it then.
+    fn detach(&self, core: &Core) {
+        self.valid.store(false, SeqCst);
+        let keep_user = self.callback.is_some() && !core.done;
+        let mut keys = vec![self.copy_block() as usize];
+        if !keep_user {
+            keys.push(self.user.0 as usize);
+        }
+        self.unregister(&keys);
+    }
+
+    /// Removes the keys that still map to this state (a key the callback reused for a new call stays).
+    fn unregister(&self, keys: &[usize]) {
         let removed: Vec<_> = {
             let mut calls = lock(&CALLS);
-            [self.user.0 as usize, self.copy_block() as usize].iter().filter_map(|k| calls.as_mut()?.remove(k)).collect()
+            let Some(calls) = calls.as_mut() else { return };
+            let mine: Vec<_> = keys.iter().filter(|k| calls.get(k).is_some_and(|s| std::ptr::eq(&**s, self))).collect();
+            mine.into_iter().filter_map(|k| calls.remove(k)).collect()
         };
-        self.valid.store(false, SeqCst);
         drop(removed); // never the last references: the caller holds one
     }
 
     /// The call is over for status waiters and for the queue's termination. Idempotent.
     fn finish(&self) {
-        let first = !std::mem::replace(&mut lock(&self.core).done, true);
+        let (first, over) = {
+            let mut core = lock(&self.core);
+            (!std::mem::replace(&mut core.done, true), !self.valid.load(SeqCst))
+        };
+        if over {
+            self.unregister(&[self.user.0 as usize]); // the key `detach` kept for status waiters
+        }
         self.cv.notify_all();
         if first {
             self.queue.resume_termination(XTaskQueuePort::Work);
@@ -182,8 +209,14 @@ fn usable(block: *mut XAsyncBlock) -> bool {
     !block.is_null() && block.is_aligned()
 }
 
-fn lookup(block: *mut XAsyncBlock) -> Option<Arc<AsyncState>> {
+/// The state registered for `block`, over or not.
+fn find(block: *mut XAsyncBlock) -> Option<Arc<AsyncState>> {
     lock(&CALLS).as_ref()?.get(&(block as usize)).cloned()
+}
+
+/// The live call on `block`.
+fn lookup(block: *mut XAsyncBlock) -> Option<Arc<AsyncState>> {
+    find(block).filter(|s| s.valid.load(SeqCst))
 }
 
 /// The status of the call on `block` and its state while it is attached.
@@ -203,6 +236,7 @@ unsafe extern "system" fn completion_entry(context: *mut c_void, _canceled: bool
     // SAFETY: the reference `signal_completion` leaked for exactly this call.
     let state = unsafe { Arc::from_raw(context.cast_const().cast::<AsyncState>()) };
     if let Some(callback) = state.callback {
+        lock(&state.core).runner = Some(std::thread::current().id());
         // SAFETY: the caller's completion routine with the caller's block, which it keeps valid until this returns.
         unsafe { callback(state.user_block()) };
     }
@@ -289,7 +323,7 @@ pub(super) unsafe fn begin(block: *mut XAsyncBlock, context: *mut c_void, identi
         callback: user.callback,
         copy: UnsafeCell::new(copy),
         queue,
-        core: Mutex::new(Core { status: E_PENDING, size: 0, done: false, fetched: false }),
+        core: Mutex::new(Core { status: E_PENDING, size: 0, done: false, fetched: false, runner: None }),
         cv: Condvar::new(),
         cleanup: AtomicU8::new(AT_DROP),
         scheduled: AtomicBool::new(false),
@@ -297,16 +331,19 @@ pub(super) unsafe fn begin(block: *mut XAsyncBlock, context: *mut c_void, identi
         canceled: AtomicBool::new(false),
     });
     LIVE.fetch_add(1, SeqCst);
-    let raced = {
+    let (raced, replaced) = {
         let mut calls = lock(&CALLS);
         let calls = calls.get_or_insert_with(HashMap::new);
-        let raced = calls.contains_key(&(block as usize));
+        // An over call whose callback has not returned yet still holds the key: the callback may reuse its block.
+        let raced = calls.get(&(block as usize)).is_some_and(|s| s.valid.load(SeqCst));
+        let mut replaced = None;
         if !raced {
-            calls.insert(block as usize, state.clone());
+            replaced = calls.insert(block as usize, state.clone());
             calls.insert(state.copy_block() as usize, state.clone());
         }
-        raced
+        (raced, replaced)
     };
+    drop(replaced); // outside the registry lock; its completion entry still holds a reference
     if raced {
         // Two begins on one block at once: this one never started, so the provider owes it nothing.
         state.cleanup.store(CLEANED, SeqCst);
@@ -371,7 +408,7 @@ pub(super) unsafe fn complete(block: *mut XAsyncBlock, result: HRESULT, size: us
         // SAFETY: the call was pending until this moment, so the caller's block is still valid.
         unsafe { state.stamp(result, if over { 0 } else { TAG_LIVE }) };
         if over {
-            state.detach();
+            state.detach(&core);
         }
     }
     state.signal_completion();
@@ -389,20 +426,24 @@ pub(super) unsafe fn get_status(block: *mut XAsyncBlock, wait_done: bool) -> HRE
     if !usable(block) {
         return E_INVALIDARG;
     }
-    // SAFETY: checked usable; valid per the contract.
-    let (status, state) = unsafe { status_of(block) };
-    match (wait_done, state) {
-        (false, _) => status,
-        // Nothing attached and nothing finished: there is no call to wait for.
-        (true, None) => if status == E_PENDING { E_INVALIDARG } else { status },
-        (true, Some(state)) => {
-            let mut core = lock(&state.core);
-            while !core.done {
-                core = wait(&state.cv, core);
-            }
-            core.status
-        }
+    if !wait_done {
+        // SAFETY: checked usable; valid per the contract.
+        return unsafe { status_of(block) }.0;
     }
+    // Any state, over or not: an over call keeps its caller-block key until its completion callback returned.
+    let Some(state) = find(block) else {
+        // SAFETY: checked usable; valid per the contract.
+        let status = unsafe { words(block) }.0.load(SeqCst);
+        // Nothing attached and nothing finished: there is no call to wait for.
+        return if status == E_PENDING { E_INVALIDARG } else { status };
+    };
+    let me = std::thread::current().id();
+    let mut core = lock(&state.core);
+    // From inside the call's own callback, waiting would never end: the status is final there already.
+    while !core.done && core.runner != Some(me) {
+        core = wait(&state.cv, core);
+    }
+    core.status
 }
 
 /// `XAsyncGetResultSize`.
@@ -484,7 +525,7 @@ pub(super) unsafe fn get_result(
         // One fetch per call, whatever its outcome: the call leaves its blocks, marked as fetched.
         // SAFETY: the call was attached until now, so the caller's block is valid.
         unsafe { state.stamp(status, TAG_TAKEN) };
-        state.detach();
+        state.detach(&core);
         core.size
     };
     if identity as usize != state.identity {
