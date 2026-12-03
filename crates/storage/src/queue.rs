@@ -16,9 +16,13 @@
 //! markers behind those requests in enqueue order.
 //!
 //! Terminal states (spec 21 T1): a request ends once, and a marker is published once: a status entry is written; a
-//! signal is delivered, completes its fence as lost, or fails with a typed error record that leaves the fence alone.
+//! signal is delivered, completes its fence as lost, or is refused, which is a typed error record here while the sink
+//! still publishes the value behind the requests ahead of it (a handle that is no fence of the sink has none).
 //! Once device loss is published ([`Shared::lost`]) nothing stays pending: what a queue holds, and what it is handed
-//! later, ends `DeviceLost` at once. [`QueueCore::drain`] is how uninstall waits for a publisher on another thread.
+//! later, ends `DeviceLost` at once, and a status entry released after it reports the loss even with no request ahead
+//! of it. [`QueueCore::drain`] is how uninstall waits for a publisher on another thread. A guest call that may
+//! release a marker (an enqueue, `Submit`, `Close`) is admitted by [`Shared::admit`] for its whole length; once
+//! uninstall closed admission its entry is refused with `E_ABORT` and touches neither the order nor the sink.
 
 use crate::StorageError;
 use crate::abi::*;
@@ -172,6 +176,8 @@ impl QueueCore {
     }
 
     fn enqueue(self: &Arc<Self>, item: Item) {
+        // Held to the end: uninstall waits for it, and for the markers this call publishes.
+        let Some(_admitted) = self.shared.admit() else { return self.refuse(item, E_ABORT) };
         let mut st = self.lock();
         while !st.closed && st.live >= usize::from(self.desc.1) {
             self.submit_locked(Some(self), &mut st);
@@ -190,11 +196,7 @@ impl QueueCore {
         }
         if st.closed {
             drop(st);
-            match item {
-                Item::Status(a, i) => a.complete(i, E_DSTORAGE_QUEUE_CLOSED),
-                Item::Request(_) | Item::Signal(..) => self.fail(E_DSTORAGE_QUEUE_CLOSED, COMMAND_REQUEST, None),
-            }
-            return;
+            return self.refuse(item, E_DSTORAGE_QUEUE_CLOSED);
         }
         st.live += 1;
         st.pending.push(item);
@@ -207,6 +209,16 @@ impl QueueCore {
         self.publish();
     }
 
+    /// Ends an entry that never entered the order (the queue is closed, or uninstall closed admission): a status
+    /// entry is written, a request or signal is recorded as failed. No fence is touched and the sink is not called.
+    fn refuse(&self, item: Item, hr: Hresult) {
+        match item {
+            Item::Status(a, i) => a.complete(i, hr),
+            Item::Request(_) => self.fail(hr, COMMAND_REQUEST, None),
+            Item::Signal(f, v) => self.fail(hr, COMMAND_SIGNAL, Some(ErrorParams { signal: [f.raw(), v] })),
+        }
+    }
+
     /// Submits everything pending. Requests become jobs of `me` (after device loss they end `DeviceLost`; with no queue
     /// handle, or after uninstall, they end cancelled); the jobs are posted before the lock is released, so the
     /// dispatcher receives this queue's requests and cancels in the order assigned here.
@@ -214,6 +226,10 @@ impl QueueCore {
         // Read once: loss is published before the queues are swept, so a request that slips past this check as a job
         // is failed by the dispatcher instead.
         let end = if self.shared.lost() { StorageError::DeviceLost } else { StorageError::Cancelled };
+        if end == StorageError::DeviceLost {
+            // A status entry behind no request must not report `S_OK` on a lost device.
+            st.order.lose(end.hresult());
+        }
         let me = me.filter(|_| end == StorageError::Cancelled && !self.shared.stopped());
         let mut jobs = Vec::new();
         for item in std::mem::take(&mut st.pending) {
@@ -319,7 +335,8 @@ impl QueueCore {
 
     /// Runs released markers: status entries are written, fences signalled through the sink. Never under the lock.
     /// A signal the sink refuses is terminal too: it is counted and recorded (`RetrieveErrorRecord`, the error
-    /// event), and a refusal that reports device loss is published for the whole runtime.
+    /// event), and the sink has published its value all the same (spec 21 T1), so nothing is retried here. A
+    /// refusal that reports device loss is published for the whole runtime.
     fn run(&self, fired: Vec<Fired>) {
         for f in fired {
             match f {
@@ -339,8 +356,16 @@ impl QueueCore {
         }
     }
 
-    /// Submits everything pending.
+    /// `Submit`: submits everything pending (nothing is, once uninstall closed admission).
     pub fn submit(self: &Arc<Self>) {
+        if let Some(_admitted) = self.shared.admit() {
+            self.flush();
+        }
+    }
+
+    /// Submits everything pending and publishes what that released. No admission is taken: the caller holds it, or
+    /// is the loss sweep or the shutdown drain.
+    pub fn flush(self: &Arc<Self>) {
         self.submit_locked(Some(self), &mut self.lock());
         self.publish();
     }
@@ -362,9 +387,13 @@ impl QueueCore {
     /// `Close`: cancels what it can, submits, and waits until every entry retired and was published (bounded: spec 21
     /// S8).
     fn close(self: &Arc<Self>) {
+        let admitted = self.shared.admit();
         self.lock().closed = true;
-        self.cancel(0, 0);
-        self.submit();
+        if admitted.is_some() {
+            self.cancel(0, 0);
+            self.flush();
+        }
+        // Not admitted: uninstall is draining this queue, and wakes this wait when its entries retired.
         let mut st = self.lock();
         while st.live > 0 {
             st = self.space.wait(st).unwrap_or_else(PoisonError::into_inner);
@@ -615,17 +644,19 @@ mod tests {
     use biscuit_gpu::{Device, Lane, Place, SinkError, SinkWrite, StreamSink};
     use crate::engine::Shared;
     use biscuit_mem::timeline::{Completed, Point};
+    use std::sync::atomic::AtomicBool;
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::time::Duration;
     use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 
     /// Records fence signals; while `gate` is set, each signal reports entry and waits for a go (or for the go side
-    /// to hang up). `fail` is what every signal then returns.
+    /// to hang up). `fail` is what every signal then returns; `lost` is the frontend's loss latch.
     #[derive(Default)]
     struct Sink {
         signals: Mutex<Vec<u64>>,
         gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
         fail: Mutex<Option<SinkError>>,
+        lost: AtomicBool,
     }
 
     impl StreamSink for Sink {
@@ -648,6 +679,9 @@ mod tests {
         }
         fn completed(&self) -> Completed {
             Completed::default()
+        }
+        fn lost(&self) -> bool {
+            self.lost.load(Ordering::Acquire)
         }
     }
 
@@ -755,6 +789,26 @@ mod tests {
         assert_eq!(sh.report().errors[StorageError::DeviceLost.kind()], 4, "three requests and the signal");
     }
 
+    /// A loss only the sink has latched (the frontend met it while storage was idle) reaches status entries with no
+    /// request ahead of them: one held unsubmitted and one enqueued afterwards both report the loss, never `S_OK`,
+    /// and the loss is latched for the runtime.
+    #[test]
+    fn a_status_entry_with_no_request_ahead_reports_a_loss_the_sink_latched() {
+        let sink = Arc::new(Sink::default());
+        let sh = Shared::detached(sink.clone(), Arc::new(NoFiles));
+        let Some(q) = QueueCore::new(&sh, (0, 16, 0)) else { return };
+        let s = Arc::new(StatusCore::new(2));
+        assert!(s.arm(0) && s.arm(1));
+        q.enqueue(Item::Status(s.clone(), 0));
+        sink.lost.store(true, Ordering::Release);
+        q.submit();
+        q.enqueue(Item::Status(s.clone(), 1));
+        let lost = Some(u64::from(StorageError::DeviceLost.hresult() as u32));
+        assert_eq!((s.get(0), s.get(1)), (lost, lost), "submitted after the loss, and enqueued after it (no Submit needed)");
+        assert!(sh.lost(), "observed from the sink's latch");
+        assert_eq!(q.lock().live, 0);
+    }
+
     /// A fence submit that fails with `VK_ERROR_OUT_OF_HOST_MEMORY` is a typed failure of that signal: it is not
     /// device loss, and a request another queue holds stays live.
     #[test]
@@ -775,12 +829,14 @@ mod tests {
         assert_eq!((st.live, st.failures), (0, 1), "the signal is terminal: failed, recorded");
         assert!(st.first.is_some_and(|f| f.0.hresult == E_FAIL && f.0.command_type == COMMAND_SIGNAL));
         assert_eq!(sh.report().errors[StorageError::Vulkan(0).kind()], 1);
+        // Handed to the sink once: publishing the value behind its predecessors is the sink's half (spec 21 T1).
+        assert_eq!(*sink.signals.lock().unwrap_or_else(PoisonError::into_inner), [9]);
     }
 
-    /// The uninstall flush returns only once every released marker is published: not while another thread is inside
+    /// The uninstall drain returns only once every released marker is published: not while another thread is inside
     /// the fence signal, and not while a queue's final release is.
     #[test]
-    fn flush_waits_for_markers_another_thread_is_publishing() {
+    fn shutdown_waits_for_markers_another_thread_is_publishing() {
         let sink = Arc::new(Sink::default());
         let sh = Shared::detached(sink.clone(), Arc::new(NoFiles));
         let Some(q) = QueueCore::new(&sh, (0, 16, 0)) else { return };
@@ -789,7 +845,7 @@ mod tests {
             let (tx, rx) = channel();
             let sh = sh.clone();
             (std::thread::spawn(move || {
-                sh.flush_queues();
+                sh.shutdown();
                 let _ = tx.send(());
             }), rx)
         };
@@ -805,7 +861,10 @@ mod tests {
         assert!(go.send(()).is_ok());
         assert!(flushed.recv_timeout(Duration::from_secs(10)).is_ok() && flusher.join().is_ok() && publisher.join().is_ok());
         assert_eq!(*sink.signals.lock().unwrap_or_else(PoisonError::into_inner), [1]);
-        // 2: the queue is in its final release (no longer reachable), publishing what it held.
+        // 2: a queue (of a runtime still admitting) is in its final release, no longer reachable, publishing what it
+        // held.
+        let sh = Shared::detached(sink.clone(), Arc::new(NoFiles));
+        let Some(q) = QueueCore::new(&sh, (0, 16, 0)) else { return };
         q.enqueue(signal(2));
         let release = std::thread::spawn(move || drop(q));
         assert!(entered.recv().is_ok(), "the final release is publishing");
@@ -814,6 +873,56 @@ mod tests {
         assert!(go.send(()).is_ok());
         assert!(flushed.recv_timeout(Duration::from_secs(10)).is_ok() && flusher.join().is_ok() && release.join().is_ok());
         assert_eq!(*sink.signals.lock().unwrap_or_else(PoisonError::into_inner), [1, 2]);
+    }
+
+    /// Uninstall closes admission for every queue before it drains any. While it still waits on queue B (a publisher
+    /// inside the fence signal), a signal, a status entry and a `Submit` on queue A release no marker: both entries
+    /// end at once with `E_ABORT`, nothing of theirs reaches the sink, and no publisher is left when it returns.
+    #[test]
+    fn shutdown_closes_admission_on_every_queue_before_it_drains() {
+        let sink = Arc::new(Sink::default());
+        let sh = Shared::detached(sink.clone(), Arc::new(NoFiles));
+        let (Some(a), Some(b)) = (QueueCore::new(&sh, (0, 16, 0)), QueueCore::new(&sh, (0, 16, 0))) else { return };
+        let (entered, go) = gated(&sink);
+        b.enqueue(signal(1));
+        let publisher = std::thread::spawn({
+            let b = b.clone();
+            move || b.submit()
+        });
+        assert!(entered.recv().is_ok(), "queue B's signal is being published");
+        let (tx, stopped) = channel();
+        let stopper = std::thread::spawn({
+            let sh = sh.clone();
+            move || {
+                sh.shutdown();
+                let _ = tx.send(());
+            }
+        });
+        while !sh.closing() {
+            std::thread::yield_now();
+        }
+        // Queue A holds nothing: the drain has nothing of it to wait for, now or once it returned.
+        let s = Arc::new(StatusCore::new(1));
+        assert!(s.arm(0));
+        let (tx, through) = channel();
+        let late = std::thread::spawn({
+            let (a, s) = (a.clone(), s.clone());
+            move || {
+                a.enqueue(signal(2));
+                a.enqueue(Item::Status(s, 0));
+                a.submit();
+                let _ = tx.send(());
+            }
+        });
+        assert!(through.recv_timeout(Duration::from_secs(10)).is_ok(), "refused at once: released after admission closed, they would sit in the sink");
+        assert!(stopped.try_recv().is_err(), "the drain still waits for queue B's publisher");
+        assert_eq!(s.get(0), Some(u64::from(E_ABORT as u32)), "the status entry is complete, refused");
+        assert!(go.send(()).is_ok());
+        assert!(stopped.recv_timeout(Duration::from_secs(10)).is_ok() && stopper.join().is_ok() && publisher.join().is_ok() && late.join().is_ok());
+        assert_eq!(*sink.signals.lock().unwrap_or_else(PoisonError::into_inner), [1], "only the admitted signal reached the sink");
+        let st = a.lock();
+        assert_eq!((st.live, st.pending.len(), st.failures), (0, 0, 1), "the refused signal is terminal: recorded, never live");
+        assert!(st.first.is_some_and(|f| f.0.hresult == E_ABORT && f.0.command_type == COMMAND_SIGNAL));
     }
 
     /// An enqueue into a full queue whose own submit ends a pending request (and so frees a slot) goes on at once

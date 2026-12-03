@@ -44,6 +44,8 @@ pub struct Order {
     window: Hresult,
     /// Merged retire condition of the folded requests.
     acc: RetireAt,
+    /// Device loss ([`Order::lose`]): what a status entry with no failure in its window reports; `S_OK` until then.
+    lost: Hresult,
 }
 
 impl Order {
@@ -51,6 +53,12 @@ impl Order {
     pub fn push_request(&mut self) -> u64 {
         self.results.push_back(None);
         self.base + self.results.len() as u64 - 1
+    }
+
+    /// The device is lost (spec 21 T1): a status entry released from now on reports `hr` unless its window already
+    /// holds an earlier failure, also when no request is ahead of it.
+    pub fn lose(&mut self, hr: Hresult) {
+        self.lost = hr;
     }
 
     /// A submitted marker; it fires at once when nothing ahead of it is live.
@@ -76,7 +84,10 @@ impl Order {
             while self.markers.front().is_some_and(|(b, _)| *b <= self.base) {
                 let Some((_, m)) = self.markers.pop_front() else { break };
                 fired.push(match m {
-                    Marker::Status(a, i) => Fired::Status(a, i, std::mem::replace(&mut self.window, S_OK)),
+                    Marker::Status(a, i) => {
+                        let hr = std::mem::replace(&mut self.window, S_OK);
+                        Fired::Status(a, i, if hr == S_OK { self.lost } else { hr })
+                    }
                     Marker::Signal(f, v) => Fired::Signal(f, v, self.acc),
                 });
             }

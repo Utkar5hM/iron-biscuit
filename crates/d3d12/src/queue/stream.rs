@@ -9,8 +9,9 @@
 //! used). Every wait is a timeline wait.
 //!
 //! Errors (spec 21 T1): a failed Vulkan call keeps its exact result. Only `VK_ERROR_DEVICE_LOST` is device loss, and
-//! [`Lanes`] latches it before the observing call returns; every other failure, and a runtime broken by an earlier
-//! one, is a refusal that submitted nothing and leaves earlier lane points to complete.
+//! [`Lanes`] latches it on the runtime (`Watch::lose`, the one latch fences read too) before the observing call
+//! returns; every other failure, and a runtime broken by an earlier one, is a refusal that submitted nothing and
+//! leaves earlier lane points to complete. A refused fence signal still publishes its value behind those points.
 
 use super::*;
 use biscuit_frame::track::Use as PageUse;
@@ -18,7 +19,6 @@ use biscuit_gpu::{Place as SinkPlace, SinkError, SinkWrite, StreamSink};
 use biscuit_gpu::Lane;
 use crate::com::Com;
 use crate::sync::Fence;
-use std::sync::atomic::AtomicBool;
 
 /// Lane T's queue id (spec 19 D6's async stream id).
 const LANE_T: QueueId = match QueueId::new(6) {
@@ -252,13 +252,12 @@ unsafe fn resource<'a>(rt: &Runtime, handle: u64) -> Result<&'a Res, SinkError> 
 /// The storage sink of one installed runtime.
 pub struct Lanes {
     rt: Arc<Runtime>,
-    lost: AtomicBool,
 }
 
 impl Lanes {
     /// The sink over `rt`, whose lane queues exist.
     pub(crate) fn new(rt: Arc<Runtime>) -> Self {
-        Self { rt, lost: AtomicBool::new(false) }
+        Self { rt }
     }
 
     /// Settles the result of a lane call (spec 21 T1). `VK_ERROR_DEVICE_LOST` latches the loss before the call
@@ -268,7 +267,7 @@ impl Lanes {
     fn settle<T>(&self, r: Result<T, SinkError>) -> Result<T, SinkError> {
         match r {
             Ok(v) => return Ok(v),
-            Err(SinkError::DeviceLost) => self.lost.store(true, Ordering::Release),
+            Err(SinkError::DeviceLost) => self.rt.watch.lose(),
             Err(_) => drop(self.completed()),
         }
         if self.lost() { Err(SinkError::DeviceLost) } else { r }
@@ -329,36 +328,18 @@ impl StreamSink for Lanes {
             return Ok(());
         }
         // A point even when `after` already retired: a queue `Wait` on this value must carry the lanes' writes. A lost
-        // device completes the fence (as every lost fence does), so no guest wait on this value hangs. Any other
-        // failure leaves the fence as it was and is the caller's typed error.
+        // device completes the fence (as every lost fence does). Any other failure is the caller's typed error, and
+        // the value is published all the same, behind the points of `after` (which still retire on a live device),
+        // so no guest wait on it hangs and a queue `Wait` still carries those writes.
         let p = lock(&self.rt.owner).stream_point(&self.rt, &after);
-        let p = self.settle(p).inspect_err(|e| {
-            if *e == SinkError::DeviceLost {
-                f.core.lose();
-            }
-        })?;
-        f.core.signal(value, p, self.rt.timelines[p.queue.index()].load(Ordering::Acquire));
-        Ok(())
+        f.core.publish(&self.rt.watch, value, after, self.settle(p), |q| self.rt.timelines[q.index()].load(Ordering::Acquire))
     }
 
     fn completed(&self) -> Completed {
-        let mut done = Completed::default();
-        for q in (0..MAX_QUEUES as u8).filter_map(QueueId::new) {
-            let raw = self.rt.timelines[q.index()].load(Ordering::Acquire);
-            if raw == 0 {
-                continue;
-            }
-            // SAFETY: a live timeline semaphore registered by the owner (destroyed only at uninstall).
-            match unsafe { self.rt.dev.device.get_semaphore_counter_value(vk::Semaphore::from_raw(raw)) } {
-                Ok(v) => done.observe(q, v),
-                Err(vk::Result::ERROR_DEVICE_LOST) => self.lost.store(true, Ordering::Release),
-                Err(_) => {}
-            }
-        }
-        done
+        self.rt.timeline_values()
     }
 
     fn lost(&self) -> bool {
-        self.lost.load(Ordering::Acquire)
+        self.rt.watch.lost()
     }
 }
