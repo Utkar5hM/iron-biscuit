@@ -59,6 +59,8 @@ pub struct Args {
     pub gate_r1: bool,
     /// `--fence-latency`: after the frames, time the three fence wait paths (spec 24 H0 item 4).
     pub fence_latency: bool,
+    /// `--profile`: sample every thread while the guest runs and print the hottest frames (spec 24 B2).
+    pub profile: bool,
 }
 
 /// Draws per list of the spec 21 R1 gate workload (owner amendment R1a).
@@ -73,7 +75,7 @@ pub enum Cli {
 
 pub const USAGE: &str = "usage: slice7-load [--frames N] [--no-swapchain] [--backend heap|push] [--coherency staged]
                    [--device <index|nvidia|amd|name>] [--guest PATH] [--validate] [--list]
-                   [--two-pass [--cache-dir PATH]] [--gpu-time] [--draws N] [--gate-r1] [--fence-latency]
+                   [--two-pass [--cache-dir PATH]] [--gpu-time] [--draws N] [--gate-r1] [--fence-latency] [--profile]
                    [--plant-drop-publish | --plant-skip-alias-barrier | --plant-qfot-drop-release |
                     --plant-third-queue | --plant-desc-inplace | --plant-com-slot]
 defaults: --frames 2000, presenting through a window, heap backend where the device has the extension, every device
@@ -92,6 +94,8 @@ defaults: --frames 2000, presenting through a window, heap backend where the dev
 --fence-latency after the frames, the last COPY list is submitted 500 times per fence wait path (GetCompletedValue
              polled, SetEventOnCompletion blocking, SetEventOnCompletion with an event), the paths taking turns; each
              is timed from ExecuteCommandLists to the waiter's return (report only)
+--profile    sample every thread every 250 us while the guest runs (a harness profiler: suspend, read the
+             instruction pointer, resume) and print the hottest inline-aware frames (report only)
 clean layers-off runs also count the steady-state calls (frame 200 on) to vkAllocateMemory, vkCreateBuffer,
 vkCreateImage, vkAllocateCommandBuffers and vkCreateDescriptorPool through a harness device-table shim (spec 24 H0)
 a clean run fails when any telemetry sample of a list or a frame is missing (R1 is computed over complete samples)
@@ -114,6 +118,7 @@ pub fn parse(mut argv: impl Iterator<Item = String>) -> Result<Cli, String> {
         draws: 0,
         gate_r1: false,
         fence_latency: false,
+        profile: false,
     };
     while let Some(arg) = argv.next() {
         let mut value = || argv.next().ok_or(format!("{arg} needs a value"));
@@ -178,6 +183,10 @@ pub fn parse(mut argv: impl Iterator<Item = String>) -> Result<Cli, String> {
             }
             "--fence-latency" => {
                 a.fence_latency = true;
+                continue;
+            }
+            "--profile" => {
+                a.profile = true;
                 continue;
             }
             "--list" => return Ok(Cli::List),

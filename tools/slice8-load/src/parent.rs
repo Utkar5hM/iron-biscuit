@@ -66,6 +66,9 @@ pub fn device(args: &Args, c: &Candidate) -> Res<Outcome> {
     if args.gate_r1 {
         cmd.arg("--gate-r1");
     }
+    if args.profile {
+        cmd.arg("--profile");
+    }
     cmd.args(["--device", &uuid]).env(CHILD, "1").env("VK_LOADER_LAYERS_DISABLE", "~implicit~");
     if args.validate {
         cmd.env("VK_INSTANCE_LAYERS", "VK_LAYER_KHRONOS_validation")

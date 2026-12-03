@@ -24,6 +24,7 @@ mod gputime;
 mod host;
 mod native;
 mod plant;
+mod profile;
 #[allow(dead_code)]
 #[path = "../../slice5-load/src/window.rs"]
 mod window;
@@ -406,6 +407,7 @@ fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8
     host::begin(log, &xmem, win.as_ref());
     let (mode, flags) = (if com { MODE2_COM_TRAP } else { MODE2_FRAMES }, (u32::from(args.swapchain) * FLAG_PRESENT) | (u32::from(args.fence_latency) * FLAG_FENCES) | (args.draws << FLAG_DRAWS_SHIFT));
     let table = host::table(mode, frames, flags);
+    let sampler = args.profile.then(profile::start);
     // SAFETY: the entry of a loaded `guest2` image has exactly the `Guest2Entry` signature; the table outlives the call.
     let code = unsafe {
         let entry: Guest2Entry = std::mem::transmute::<usize, Guest2Entry>(image.entry());
@@ -416,6 +418,9 @@ fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8
         // (the runtime, the window, the host log) is uninstalled or freed. The process ends here instead.
         println!("guest2: a guest thread did not join; exiting without unloading the image");
         std::process::exit(i32::from(Outcome::Fail.code()));
+    }
+    if let Some(s) = sampler {
+        s.stop();
     }
     let (log, allocs, regions) = host::finish();
     let trace = causal::finish();
@@ -455,6 +460,7 @@ fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8
     println!("window records at exit: views {} placeholders {} sections {} pending binds {}; traps {} probes {}", books.views, books.placeholders, books.sections, books.pending_binds, process.traps(), process.probes());
     telemetry(&log, &report, frames, native_gpu, direct_gpu);
     h0(&log, &report, counts.as_ref(), launch);
+    profile::report(30);
     let storage = if push { "mirror slot offsets" } else { "driver descriptor addresses" };
     if let Some((alias, desc, overflow)) = &trace {
         println!(
