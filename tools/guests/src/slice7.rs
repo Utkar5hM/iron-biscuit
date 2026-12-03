@@ -30,6 +30,10 @@ pub const N_DESC_DONE: u32 = 8;
 pub const N_READS: u32 = 9;
 /// That `ExecuteCommandLists` returned.
 pub const N_READS_DONE: u32 = 10;
+/// The DIRECT work of one frame: `a` = ticks from releasing the recording threads to the return of
+/// `ExecuteCommandLists` (record start to submission), `b` = ticks this thread spent recording its own two lists and
+/// in that `ExecuteCommandLists`. With the frame's `N_RECORD` ticks that is the CPU time of the frame's DIRECT work.
+pub const N_DIRECT: u32 = 14;
 /// The parts of the `N_RECORD` list just noted: `a` = reset and setup ticks `<< 32` | draw loop ticks, `b` = close ticks.
 pub const N_RECORD_PARTS: u32 = 11;
 /// One frame of the frame loop, start to end: `a` = QPC ticks, `b` = frame index.
@@ -47,6 +51,10 @@ pub const VARIANTS: u32 = 8;
 pub const THREADS: u32 = 4;
 /// Draws each recording thread records.
 pub const DRAWS_PER_LIST: u32 = 3;
+/// `Host2::flags` above this shift: draws each recording thread records per list (0: [`DRAWS_PER_LIST`]). Every draw
+/// past the first [`DRAWS_PER_LIST`] repeats one of them with both root CBVs changed since the previous draw; the
+/// depth test (`LESS`) rejects every repeated fragment, so the frame does not change.
+pub const FLAG_DRAWS_SHIFT: u32 = 8;
 /// All draws of a frame.
 pub const DRAWS: u32 = THREADS * DRAWS_PER_LIST;
 /// Descriptors of the guest's shader-visible heap.

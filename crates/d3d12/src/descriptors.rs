@@ -183,6 +183,24 @@ impl Record {
     pub fn load(&self) -> Option<Desc> {
         self.read(|| ()).map(|s| s.desc)
     }
+
+    /// The resource of the render target (`false`) or depth (`true`) view held now, `None` for any other view: the
+    /// same snapshot rule as [`Record::read`] over the two words such a view fills ([`encode`]), which lie on the
+    /// record's first cache line.
+    fn target(&self) -> Option<(bool, *const Res)> {
+        for _ in 0..READ_TRIES {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 & 1 == 0 {
+                let (kind, res) = (self.w[0].load(Ordering::Relaxed) & 0xFF, self.w[1].load(Ordering::Relaxed));
+                fence(Ordering::Acquire);
+                if self.seq.load(Ordering::Relaxed) == s1 {
+                    return matches!(kind, 4 | 5).then_some((kind == 5, res as *const Res));
+                }
+            }
+            std::hint::spin_loop();
+        }
+        None
+    }
 }
 
 /// A guest descriptor heap.
@@ -219,6 +237,21 @@ impl Heap {
         let heap = unsafe { heap.as_ref()? };
         let index = (handle - heap.records.as_ptr() as u64) / u64::from(INCREMENT);
         (index < u64::from(heap.len)).then_some((heap, index as u32))
+    }
+
+    /// The resource of the render target (`false`) or depth (`true`) view at CPU handle `handle`, read as
+    /// `OMSetRenderTargets` and the clears read it: at the call. One cache line: the record names its heap (set at
+    /// creation, never cleared), which is all [`Heap::at`] could add for a handle inside that heap.
+    ///
+    /// # Safety
+    /// `handle` is 0 or a handle this frontend handed out from a heap that is still alive.
+    pub unsafe fn target(handle: u64) -> Option<(bool, *const Res)> {
+        if handle == 0 || handle % u64::from(INCREMENT) != 0 {
+            return None;
+        }
+        // SAFETY: caller contract: a live record.
+        let rec = unsafe { &*(handle as *const Record) };
+        (rec.heap.load(Ordering::Relaxed) != 0).then(|| rec.target()).flatten()
     }
 
     /// Record `index`.

@@ -98,8 +98,9 @@ pub trait Interface: Send + Sync + Sized + 'static {
     }
 }
 
-/// The header every COM object starts with, followed by its body.
-#[repr(C)]
+/// The header every COM object starts with, followed by its body. One cache line holds the header and the first 48
+/// bytes of the body: an object keeps there what its hottest calls touch (spec 21 R6).
+#[repr(C, align(64))]
 pub struct Com<T> {
     vtbl: *const usize,
     refs: AtomicU32,
@@ -129,6 +130,21 @@ impl<T: Interface> Com<T> {
         // SAFETY: caller contract: a live COM object starts with its vtable pointer.
         let vtbl = unsafe { *p.cast::<*const usize>() };
         if vtbl != T::vtable().as_ptr() {
+            return None;
+        }
+        // SAFETY: the vtable identifies the type; the object is live (caller contract).
+        Some(unsafe { &*p.cast::<Self>() })
+    }
+
+    /// As [`Com::from`], against a vtable the caller already holds: `table` is `T`'s table, or null while none was
+    /// built (no `T` exists yet, so `p` is not one).
+    ///
+    /// # Safety
+    /// As [`Com::from`].
+    #[inline]
+    pub unsafe fn from_table<'a>(p: *mut c_void, table: *const usize) -> Option<&'a Self> {
+        // SAFETY: caller contract: a live COM object starts with its vtable pointer.
+        if p.is_null() || table.is_null() || unsafe { *p.cast::<*const usize>() } != table {
             return None;
         }
         // SAFETY: the vtable identifies the type; the object is live (caller contract).
