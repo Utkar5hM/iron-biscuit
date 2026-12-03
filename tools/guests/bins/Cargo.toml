@@ -1,4 +1,4 @@
-# The two Slice 6 guest executables (spec 17 §7), in their own workspace so `panic = "abort"` (which stable Rust
+# The Slice 6 (spec 17 §7) and Slice 7 (spec 19 §7) guest executables, in their own workspace so `panic = "abort"` (which stable Rust
 # needs to link a `#![no_std]` PE) never reaches the main workspace. Built by `tools/guests/build.rs` into its
 # `OUT_DIR`, never committed; not a member of the root workspace.
 [workspace]
@@ -27,7 +27,7 @@ panic = "abort"
 
 [package]
 name = "biscuit-guest-bins"
-description = "Slice 6 PE64 guest fixtures (Stage 6C), built from source by tools/guests/build.rs. Not part of the runtime."
+description = "Slice 6 and 7 PE64 guest fixtures, built from source by tools/guests/build.rs. Not part of the runtime."
 version = "0.0.0"
 edition = "2024"
 rust-version = "1.85"
@@ -46,6 +46,13 @@ bench = false
 [[bin]]
 name = "guest1-trap"
 path = "src/trap/main.rs"
+test = false
+bench = false
+
+# The Slice 7 D3D12 guest: four recording threads, three queues, alias publish and present (spec 19 §7).
+[[bin]]
+name = "guest2"
+path = "src/guest2/main.rs"
 test = false
 bench = false
 

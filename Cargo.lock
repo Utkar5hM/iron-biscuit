@@ -165,6 +165,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "biscuit-slice7-load"
+version = "0.0.0"
+dependencies = [
+ "ash",
+ "biscuit-d3d12",
+ "biscuit-gpu",
+ "biscuit-guests",
+ "biscuit-os",
+ "biscuit-svc",
+ "windows-sys",
+]
+
+[[package]]
 name = "biscuit-stream"
 version = "0.0.0"
 dependencies = [

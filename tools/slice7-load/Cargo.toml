@@ -1,0 +1,26 @@
+[package]
+name = "biscuit-slice7-load"
+description = "Slice 7 gate harness (Stage 7C): the source-built D3D12 guest on a live device, its frames compared byte-exact with a native Vulkan render of the same scene, planted faults and telemetry. Not part of the runtime."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "slice7-load"
+path = "src/main.rs"
+
+[dependencies]
+ash.workspace = true
+biscuit-d3d12 = { path = "../../crates/d3d12" }
+biscuit-gpu = { path = "../../crates/gpu" }
+biscuit-guests = { path = "../guests" }
+biscuit-os = { path = "../../crates/os" }
+biscuit-svc = { path = "../../crates/svc" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
+
+[lints]
+workspace = true
