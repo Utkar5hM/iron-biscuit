@@ -117,18 +117,17 @@ impl GuestQ {
     /// An owner command buffer (pre copies, transfer halves, present blit), begun.
     fn cb(&mut self, d: &ash::Device) -> Option<vk::CommandBuffer> {
         if self.spare.is_empty() {
-            // `done` can predate a blocking acquire (present blit): reuse what retired since before the pool grows.
+            // `done` can predate a blocking acquire (present blit): reuse what retired since. Else one call doubles the
+            // pool (as many as are in flight), so a peak first reached after warm-up finds spares.
             // SAFETY: a query (never a wait) of this queue's live timeline semaphore.
             self.recycle(unsafe { d.get_semaphore_counter_value(self.tl.semaphore()) }.unwrap_or(0));
         }
-        let cb = match self.spare.pop() {
-            Some(cb) => cb,
-            None => {
-                let info = vk::CommandBufferAllocateInfo::default().command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1);
-                // SAFETY: owner-only pool (owner lock).
-                unsafe { d.allocate_command_buffers(&info) }.ok()?.pop()?
-            }
-        };
+        if self.spare.is_empty() {
+            let info = vk::CommandBufferAllocateInfo::default().command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY);
+            // SAFETY: owner-only pool (owner lock).
+            self.spare = unsafe { d.allocate_command_buffers(&info.command_buffer_count(self.pending.len().max(1) as u32)) }.ok()?;
+        }
+        let cb = self.spare.pop()?;
         let begin = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         // SAFETY: a buffer of a `RESET_COMMAND_BUFFER` pool that is not pending (spare); begin resets it.
         if unsafe { d.begin_command_buffer(cb, &begin) }.is_err() {
