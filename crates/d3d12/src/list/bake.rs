@@ -991,11 +991,13 @@ fn call(l: &List, rec: &mut Rec, code: u32, arg: u32, p: &[u64]) -> Result<(), H
 
 /// Replays the recorded calls `w` into `rec`, up to the first refusal. The recording first grows to hold what the
 /// stretch can add ([`STRETCH`]): a no-op unless a recording of this list ran this long before, so the steady state
-/// allocates nothing; past [`RecordCaps::MAX`] the list is refused whole (`E_OUTOFMEMORY`, counted at execution).
+/// allocates nothing; past [`RecordCaps::MAX`], or when the host cannot allocate the growth, the list is refused whole
+/// (`E_OUTOFMEMORY`, counted at execution).
 pub(super) fn replay(l: &List, rec: &mut Rec, w: &[u64]) {
-    let caps = rec.rl.grow(STRETCH);
-    if rec.desc_heap.capacity() < caps.descs as usize {
-        rec.desc_heap.reserve_exact(caps.descs as usize - rec.desc_heap.len());
+    let Ok(caps) = rec.rl.grow(STRETCH) else { return rec.fail(E_OUTOFMEMORY) };
+    let more = (caps.descs as usize).saturating_sub(rec.desc_heap.len());
+    if rec.desc_heap.capacity() < caps.descs as usize && rec.desc_heap.try_reserve_exact(more).is_err() {
+        return rec.fail(E_OUTOFMEMORY);
     }
     let mut at = 0;
     while rec.error == S_OK && at < w.len() {
