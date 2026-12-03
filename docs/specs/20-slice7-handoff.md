@@ -6,7 +6,7 @@ Provenance: **[A]** Vulkan 1.4 specification, Microsoft Direct3D 12 documentatio
 `DirectX-Headers` vtable order and IIDs, MIT `Xbox-GDK-Samples @ b1e77b6` (source-level call names only), AMD RDNA2 ISA
 guide; **[M]** our harnesses (`slice7-load`, `guest2`, `oracle gfx-diff`). No proprietary SDK, header, binary or retail
 title is an input; `crates/bind` is strictly empty (zero diff).
-Gate: RFC §14 row 7. Status: technical checks PASS on RTX 5070 and AMD RDNA2 iGPU; awaiting owner sign-off before Slice 8.
+Gate: RFC §14 row 7. Status: PASS on RTX 5070 and AMD RDNA2 iGPU; signed off by the owner.
 
 ## 1. Baseline and scope
 Commits `7d5980d..b9a1de7` (41): Stage 7A Spec 19 (`e828301`..`42c9009`); Stage 7B workers A (frontend, F1-F3, G1-G3, X6),
@@ -94,7 +94,7 @@ Reported only (no threshold; Spec 19 §8):
 The roadmap's aspirational `<=250 ns/draw` warm recording figure is not met; Spec 19 §8 made recording latency
 report-only, and record cost is the first optimization target for Slice 8.
 
-Sign-off: Gate 7 technical checks PASS on RTX 5070 and AMD RDNA2 iGPU; awaiting owner sign-off before Slice 8.
+Sign-off: Gate 7 PASS on RTX 5070 and AMD RDNA2 iGPU; signed off by the owner.
 
 ## 7. Open items and deferred
 - **Open**: the event form of `SetEventOnCompletion` treats a failed timeline read as "not reached", so after device
