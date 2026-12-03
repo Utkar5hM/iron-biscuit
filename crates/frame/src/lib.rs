@@ -8,10 +8,12 @@
 //!   embedded-sampler intern table.
 //! - [`track`]: per-submission page set (I3 `required_epoch` merge) and per-slot alias hazards (I10).
 //! - [`record`]: lock-free thread-local recording summaries and the page alias bitmap, merged by `track`.
+//! - [`family`]: queue family ownership of guest pages and images, and the ownership transfers a merge needs.
 
 #![forbid(unsafe_code)]
 
 pub mod cbv;
+pub mod family;
 pub mod record;
 pub mod slots;
 pub mod track;

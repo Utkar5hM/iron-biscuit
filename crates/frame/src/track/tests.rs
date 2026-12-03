@@ -1,6 +1,7 @@
 //! Tests of the per-submission tracker (I3 merge, I10 alias guard, window and un-aliased run ordering).
 
 use super::*;
+use crate::family::FamilyMap;
 use biscuit_mem::pool::PagePool;
 use biscuit_mem::remap::{BindBatch, BindError, BindQueue, RemapOp, Target};
 
@@ -19,6 +20,19 @@ fn page(n: u32) -> GuestPage {
 
 fn at(value: u64) -> Point {
     Point { queue: MAIN, value }
+}
+
+/// Every exposed entry `from` holds for `slot` was waited for by `by` (spec 19 F4: it stays exposed to other queues).
+fn covered(w: &SlotWriters, slot: Slot, from: QueueId, by: QueueId) -> bool {
+    let st = &w.queues[from.index()];
+    [st.exposed_writes.get(&slot), st.exposed_reads.get(&slot)].into_iter().flatten().all(|e| e.waited & bit(by) != 0)
+}
+
+/// `merge_recorded` on family 0 over a 1024-page family map with no stale lists: the batch and its syncs.
+fn merge<'w>(w: &'w mut SlotWriters, queue: QueueId, lists: &[&RecordList], table: &PageTable, remap: &Remap, aliases: &AliasBitmap) -> (Batch<'w>, Vec<CommandSync>) {
+    let mut out = MergeOut::new();
+    let b = w.merge_recorded(queue, 0, lists, table, remap, aliases, &FamilyMap::new(1 << 12, 0), |_, _| false, &mut out);
+    (b, out.syncs)
 }
 
 #[test]
@@ -215,10 +229,10 @@ fn i10_cross_queue() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(m.stats(), BatchStats { draws: 4, rejected: 0, barriers: 1, foreign_waits: 2 });
     m.barrier();
     let _ = m.finish(at(1), &mut table);
-    // Waited up to Q1:12 then a barrier: Q1's exposed entries at or below 12 are covered, Q1:9 on slot 4 too (the
-    // wait covers all of Q1 up to 12). Q1's own entries stay: main's wait does not order Q1's later accesses. The
-    // barrier covered main's own earlier writes, which stay exposed to Q1.
-    assert_eq!((writers.exposed_write(s3, q1), writers.exposed_write(s4, q1), writers.exposed_reads(s5, q1)), (None, None, None));
+    // Waited up to Q1:12 then a barrier: Q1's exposed entries at or below 12 are covered for main, Q1:9 on slot 4
+    // too (the wait covers all of Q1 up to 12); they stay exposed to other queues. Q1's own entries stay: main's
+    // wait does not order Q1's later accesses. The barrier covered main's own earlier writes, which stay exposed to Q1.
+    assert!(covered(&writers, s3, q1, MAIN) && covered(&writers, s4, q1, MAIN) && covered(&writers, s5, q1, MAIN));
     assert_eq!((writers.unsynced(s3, q1), writers.pending_reads(s5, q1)), (Some((a, q1_at(5))), Some((Some(e), q1_at(12)))));
     assert_eq!((writers.unsynced(s3, MAIN), writers.unsynced(s5, MAIN)), (None, None));
     assert_eq!(writers.exposed_write(s5, MAIN), Some((Some(f), at(1))));
@@ -236,7 +250,7 @@ fn i10_cross_queue() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(m.wait(&remap), RetireAt::NOW.after(q1_at(20)));
     m.barrier();
     let _ = m.finish(at(3), &mut table);
-    assert_eq!(writers.exposed_write(s4, q1), None);
+    assert!(covered(&writers, s4, q1, MAIN));
     Ok(())
 }
 
@@ -347,17 +361,14 @@ fn recorded_lists_merge_across_threads() -> Result<(), Box<dyn std::error::Error
     let (l0, l1) = (l0.map_err(|_| "thread")?.map_err(dbg)?, l1.map_err(|_| "thread")?.map_err(dbg)?);
     assert_eq!(l0.runs(), 20_001, "one run per range, never one entry per page");
     let mut writers = SlotWriters::new();
-    let (batch, syncs) = writers.merge_recorded(MAIN, &[&l0, &l1], &table, &remap, &bitmap);
+    let (batch, syncs) = merge(&mut writers, MAIN, &[&l0, &l1], &table, &remap, &bitmap);
     let hazard = Err(DrawError::AliasWriteHazard { slot, first: a, second: b });
-    let expect = [
-        CommandSync { list: 1, command: 0, result: Ok(DrawSync { barrier: true }) },
-        CommandSync { list: 1, command: 1, result: hazard },
-    ];
-    assert_eq!(syncs, expect, "cross-list WAW gets a barrier; two aliases in one command are refused");
-    assert_eq!(batch.stats(), BatchStats { draws: 10_003, rejected: 1, barriers: 1, foreign_waits: 0 });
-    // I3 over the coalesced runs: page 100's bind epoch. Pages: two aliases, 1024 + 1 un-aliased.
+    // Two aliases written in one command refuse list 1 whole (spec 19 C6): none of it is tracked.
+    assert_eq!(syncs, [CommandSync { list: 1, command: 1, result: hazard }]);
+    assert_eq!(batch.stats(), BatchStats { draws: 10_001, rejected: 1, barriers: 0, foreign_waits: 0 });
+    // I3 over the coalesced runs: page 100's bind epoch. Pages: one alias (list 0), 1024 + 1 un-aliased.
     assert_eq!(batch.wait(&remap), RetireAt::NOW.after(Point { queue: bind, value: 3 }));
-    assert_eq!(batch.pages(), 2 + 1024 + 1);
+    assert_eq!(batch.pages(), 1 + 1024 + 1);
     let p = at(9);
     let _ = batch.finish(p, &mut table);
     assert_eq!(table.get(page(100)).map(|r| r.users.value(MAIN)), Some(9));
@@ -376,7 +387,7 @@ fn unaliased_write_promoted_when_aliased() {
     let mut l = RecordList::new();
     assert_eq!(l.record(&[Use::write(a.addr(), 64)], &bitmap), Ok(0));
     let mut writers = SlotWriters::new();
-    let (batch, syncs) = writers.merge_recorded(MAIN, &[&l], &table, &remap, &bitmap);
+    let (batch, syncs) = merge(&mut writers, MAIN, &[&l], &table, &remap, &bitmap);
     assert!(syncs.is_empty());
     let _ = batch.finish(at(7), &mut table);
     assert_eq!((writers.unsynced(slot, MAIN), writers.has_entries(slot), writers.last_writer(slot)), (None, false, Some(at(7))));
@@ -413,7 +424,7 @@ fn alias_published_after_record_is_rechecked() -> Result<(), DrawError> {
     bitmap.set(a);
     bitmap.set(b);
     let mut writers = SlotWriters::new();
-    let (batch, syncs) = writers.merge_recorded(MAIN, &[&l], &table, &remap, &bitmap);
+    let (batch, syncs) = merge(&mut writers, MAIN, &[&l], &table, &remap, &bitmap);
     assert_eq!(syncs, [CommandSync { list: 0, command: 1, result: Ok(DrawSync { barrier: true }) }]);
     assert_eq!(batch.stats().barriers, 1);
     Ok(())
@@ -509,14 +520,15 @@ fn draw_window_alias_hazards() -> Result<(), Box<dyn std::error::Error>> {
     // Q1 waited for it, then a barrier: covered for other queues.
     o.barrier();
     let _ = o.finish(Point { queue: q1, value: 1 }, &mut table);
-    assert_eq!((writers.exposed_write(slot, MAIN), writers.exposed_reads(slot, MAIN)), (None, None));
+    assert!(covered(&writers, slot, MAIN, q1));
     let mut done = Completed::default();
     done.observe(q1, 1);
     writers.prune(&done);
-    assert!(!writers.has_entries(slot), "Q1's own read through B completed");
+    assert_eq!(writers.pending_reads(slot, q1), None, "Q1's own read through B completed");
+    assert!(writers.has_entries(slot), "main's write stays exposed to queues that never waited for it");
     let mut o = Batch::new(q1, &mut writers);
     assert_eq!(o.draw_window(&[], Access::Write, &table, &remap), Ok(DrawSync { barrier: false }));
-    assert_eq!(o.wait(&remap), RetireAt::NOW, "main's window and slot accesses were waited for");
+    assert_eq!(o.wait(&remap), RetireAt::NOW.after(at(7)), "Q1's slot-level wait does not cover main's window write");
     Ok(())
 }
 
@@ -549,16 +561,16 @@ fn window_and_unaliased_runs_order_each_other() -> Result<(), Box<dyn std::error
     assert_eq!(t.draw_window(&[], Access::Write, &table, &remap), Ok(DrawSync { barrier: false }));
     let _ = t.finish(at(7), &mut table);
     let reads = list(&[&[(c, false, false)]]);
-    let (b, syncs) = writers.merge_recorded(MAIN, &[&reads], &table, &remap, &bitmap);
+    let (b, syncs) = merge(&mut writers, MAIN, &[&reads], &table, &remap, &bitmap);
     assert_eq!(syncs, [CommandSync { list: 0, command: 0, result: Ok(DrawSync { barrier: true }) }]);
     drop(b);
-    let (b, syncs) = writers.merge_recorded(q1, &[&reads], &table, &remap, &bitmap);
+    let (b, syncs) = merge(&mut writers, q1, &[&reads], &table, &remap, &bitmap);
     assert_eq!((syncs.len(), b.wait(&remap)), (0, RetireAt::NOW.after(at(7))));
     drop(b);
     // Within one merge: an un-aliased write run, then (after the window barrier) a window access sees it.
     let mut fresh = SlotWriters::new();
     let writes = list(&[&[(c, true, false)]]);
-    let (b, syncs) = fresh.merge_recorded(MAIN, &[&writes], &table, &remap, &bitmap);
+    let (b, syncs) = merge(&mut fresh, MAIN, &[&writes], &table, &remap, &bitmap);
     assert!(syncs.is_empty());
     let _ = b.finish(at(8), &mut table);
     // Next submission on main: the quiet write is seeded, so a window read asks for the barrier; Q1 waits for it.
@@ -583,7 +595,7 @@ fn unaliased_write_on_resolved_read_page_is_recorded() {
     let bitmap = AliasBitmap::new(64);
     let l = list(&[&[(a, false, true)], &[(a, true, false)]]);
     let mut writers = SlotWriters::new();
-    let (batch, syncs) = writers.merge_recorded(MAIN, &[&l], &table, &remap, &bitmap);
+    let (batch, syncs) = merge(&mut writers, MAIN, &[&l], &table, &remap, &bitmap);
     assert!(syncs.is_empty());
     let _ = batch.finish(at(7), &mut table);
     assert_eq!(table.get(a).and_then(|r| r.last_writer), Some(at(7)));
@@ -605,7 +617,7 @@ fn unaliased_read_promoted_when_aliased() -> Result<(), Box<dyn std::error::Erro
     table.entry(a).slot = Some(slot);
     let bitmap = AliasBitmap::new(64);
     let mut writers = SlotWriters::new();
-    let (batch, _) = writers.merge_recorded(MAIN, &[&list(&[&[(a, false, false)]])], &table, &remap, &bitmap);
+    let (batch, _) = merge(&mut writers, MAIN, &[&list(&[&[(a, false, false)]])], &table, &remap, &bitmap);
     let _ = batch.finish(at(7), &mut table);
     assert_eq!((writers.pending_reads(slot, MAIN), writers.has_entries(slot)), (None, false));
     writers.refresh(&mut table, a);
@@ -658,9 +670,108 @@ fn own_barrier_keeps_write_exposed_to_other_queues() -> Result<(), Box<dyn std::
     assert_eq!(o.draw(&[Use::read(b.addr(), 16)], &table, &remap), Ok(DrawSync { barrier: false }));
     o.barrier();
     let _ = o.finish(Point { queue: q1, value: 1 }, &mut table);
-    assert_eq!(writers.exposed_write(slot, MAIN), None);
+    assert!(covered(&writers, slot, MAIN, q1));
     let mut o = Batch::new(q1, &mut writers);
     assert_eq!(o.draw(&[Use::write(b.addr(), 16)], &table, &remap), Ok(DrawSync { barrier: false }));
     assert_eq!(o.wait(&remap), RetireAt::NOW);
+    Ok(())
+}
+
+/// Spec 19 F4: a wait by one queue (then its barrier) covers an exposed entry for that queue only. Q0 writes the slot
+/// through A; Q1 reads through B (waits, barrier); Q2, first used afterwards, reading through B still waits for Q0.
+/// Q0 write, Q1 write through the other alias, Q2 read waits for Q1. `prune` and `forget_slot` keep their rules.
+#[test]
+fn third_queue_still_waits_after_another_queue_waited() -> Result<(), Box<dyn std::error::Error>> {
+    let (q1, q2) = (QueueId::new(1).ok_or("queue")?, QueueId::new(2).ok_or("queue")?);
+    let (mut table, remap, slot) = aliased();
+    let (a, b) = (page(4), page(5));
+    let q_at = |queue, value| Point { queue, value };
+    let mut writers = SlotWriters::new();
+    let mut t = Batch::new(MAIN, &mut writers);
+    assert_eq!(t.draw(&[Use::write(a.addr(), 16)], &table, &remap), Ok(DrawSync { barrier: false }));
+    let _ = t.finish(at(7), &mut table);
+    let mut o = Batch::new(q1, &mut writers);
+    assert_eq!(o.draw(&[Use::read(b.addr(), 16)], &table, &remap), Ok(DrawSync { barrier: false }));
+    assert_eq!(o.wait(&remap), RetireAt::NOW.after(at(7)));
+    o.barrier();
+    let _ = o.finish(q_at(q1, 1), &mut table);
+    let mut n = Batch::new(q2, &mut writers);
+    assert_eq!(n.draw(&[Use::read(b.addr(), 16)], &table, &remap), Ok(DrawSync { barrier: false }));
+    assert_eq!(n.wait(&remap), RetireAt::NOW.after(at(7)), "Q1's wait does not order Q2");
+    drop(n);
+    let mut o = Batch::new(q1, &mut writers);
+    assert_eq!(o.draw(&[Use::write(b.addr(), 16)], &table, &remap), Ok(DrawSync { barrier: false }));
+    assert_eq!(o.wait(&remap), RetireAt::NOW, "Q1 already waited for Q0:7");
+    drop(o);
+    // Completion is not visibility: the write stays exposed to Q2; a reclaimed slot forgets it.
+    let mut done = Completed::default();
+    done.observe(MAIN, 7);
+    writers.prune(&done);
+    let mut n = Batch::new(q2, &mut writers);
+    assert_eq!(n.draw(&[Use::read(b.addr(), 16)], &table, &remap), Ok(DrawSync { barrier: false }));
+    assert_eq!(n.wait(&remap), RetireAt::NOW.after(at(7)));
+    drop(n);
+    writers.forget_slot(slot);
+    let mut n = Batch::new(q2, &mut writers);
+    assert_eq!(n.draw(&[Use::read(b.addr(), 16)], &table, &remap), Ok(DrawSync { barrier: false }));
+    assert_eq!(n.wait(&remap), RetireAt::NOW);
+    drop(n);
+    // Q0 write through A, Q1 write through B (waits for it), Q2 read through A waits for Q1.
+    let mut fresh = SlotWriters::new();
+    let mut t = Batch::new(MAIN, &mut fresh);
+    assert_eq!(t.draw(&[Use::write(a.addr(), 16)], &table, &remap), Ok(DrawSync { barrier: false }));
+    let _ = t.finish(at(8), &mut table);
+    let mut o = Batch::new(q1, &mut fresh);
+    assert_eq!(o.draw(&[Use::write(b.addr(), 16)], &table, &remap), Ok(DrawSync { barrier: false }));
+    assert_eq!(o.wait(&remap), RetireAt::NOW.after(at(8)));
+    o.barrier();
+    let _ = o.finish(q_at(q1, 2), &mut table);
+    let mut n = Batch::new(q2, &mut fresh);
+    assert_eq!(n.draw(&[Use::read(a.addr(), 16)], &table, &remap), Ok(DrawSync { barrier: false }));
+    assert_eq!(n.wait(&remap), RetireAt::NOW.after(q_at(q1, 2)));
+    Ok(())
+}
+
+/// Spec 19 F4, window-wide: the same two orders with `draw_window` accesses. A wait raised by slot-level accesses
+/// alone never covers a window entry.
+#[test]
+fn third_queue_still_waits_after_another_queue_waited_window() -> Result<(), Box<dyn std::error::Error>> {
+    let (q1, q2) = (QueueId::new(1).ok_or("queue")?, QueueId::new(2).ok_or("queue")?);
+    let (mut table, remap, _) = aliased();
+    let b = page(5);
+    let mut writers = SlotWriters::new();
+    let mut t = Batch::new(MAIN, &mut writers);
+    assert_eq!(t.draw_window(&[], Access::Write, &table, &remap), Ok(DrawSync { barrier: false }));
+    let _ = t.finish(at(7), &mut table);
+    let mut o = Batch::new(q1, &mut writers);
+    assert_eq!(o.draw_window(&[], Access::Read, &table, &remap), Ok(DrawSync { barrier: false }));
+    assert_eq!(o.wait(&remap), RetireAt::NOW.after(at(7)));
+    o.barrier();
+    let _ = o.finish(Point { queue: q1, value: 1 }, &mut table);
+    let mut n = Batch::new(q2, &mut writers);
+    assert_eq!(n.draw_window(&[], Access::Read, &table, &remap), Ok(DrawSync { barrier: false }));
+    assert_eq!(n.wait(&remap).value(MAIN), 7, "Q1's wait does not order Q2");
+    drop(n);
+    let mut n = Batch::new(q2, &mut writers);
+    assert_eq!(n.draw(&[Use::read(b.addr(), 16)], &table, &remap), Ok(DrawSync { barrier: false }));
+    assert_eq!(n.wait(&remap).value(MAIN), 7);
+    drop(n);
+    let mut o = Batch::new(q1, &mut writers);
+    assert_eq!(o.draw_window(&[], Access::Write, &table, &remap), Ok(DrawSync { barrier: false }));
+    assert_eq!(o.wait(&remap).value(MAIN), 0, "Q1's window access waited for it");
+    drop(o);
+    // Q0 window write, Q1 window write (waits), Q2 window read waits for Q1.
+    let mut fresh = SlotWriters::new();
+    let mut t = Batch::new(MAIN, &mut fresh);
+    assert_eq!(t.draw_window(&[], Access::Write, &table, &remap), Ok(DrawSync { barrier: false }));
+    let _ = t.finish(at(8), &mut table);
+    let mut o = Batch::new(q1, &mut fresh);
+    assert_eq!(o.draw_window(&[], Access::Write, &table, &remap), Ok(DrawSync { barrier: false }));
+    assert_eq!(o.wait(&remap).value(MAIN), 8);
+    o.barrier();
+    let _ = o.finish(Point { queue: q1, value: 2 }, &mut table);
+    let mut n = Batch::new(q2, &mut fresh);
+    assert_eq!(n.draw_window(&[], Access::Read, &table, &remap), Ok(DrawSync { barrier: false }));
+    assert_eq!(n.wait(&remap).value(q1), 2);
     Ok(())
 }
