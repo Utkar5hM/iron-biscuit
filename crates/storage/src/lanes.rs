@@ -24,7 +24,7 @@ use biscuit_gpu::{DetileMode, DetilePipeline, Device, EntropyHook, Lane, Place, 
 use biscuit_mem::ring::{Ring, RingError};
 use biscuit_mem::timeline::{Completed, Point, RetireAt};
 use biscuit_stream::stream::{StagingRing, StreamError};
-use biscuit_stream::tile::{ChipCfg, Format, Surface, SwizzleMode};
+use biscuit_stream::tile::{ChipCfg, Dim, Format, Surface, SwizzleMode};
 use ash::vk;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -231,7 +231,7 @@ fn surface(t: &BiscuitTile, img: &Img) -> Result<Surface, StorageError> {
     if t.width != img.extent.width || t.height != img.extent.height || t.mips != img.mips || t.depth_or_slices != img.layers {
         return Err(StorageError::SizeMismatch);
     }
-    let s = Surface { mode, format, width_px: t.width, height_px: t.height, slices: t.depth_or_slices, mips: t.mips, pbx: t.pbx, chip: ChipCfg::NAVI21_0X444 };
+    let s = Surface { mode, format, width_px: t.width, height_px: t.height, slices: t.depth_or_slices, mips: t.mips, pbx: t.pbx, chip: ChipCfg::NAVI21_0X444, dim: Dim::D2, samples: 1 };
     s.layout().map_err(|_| StorageError::Unsupported)?;
     Ok(s)
 }
