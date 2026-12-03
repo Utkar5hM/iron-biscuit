@@ -1472,7 +1472,7 @@ fn present_on(rt: &Runtime, qi: usize, res: &Res, src: vk::Extent2D) -> Hresult 
         (sc, o.done)
     };
     crate::rt::cpu_wait();
-    let acquired = sc.acquire(&done, ACQUIRE_NS);
+    let acquired = rt.watch.observe(sc.acquire(&done, ACQUIRE_NS));
     let mut o = lock(&rt.owner);
     let _submit = Section::enter(Section::SUBMIT, &rt.stats);
     let hr = match acquired {

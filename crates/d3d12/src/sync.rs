@@ -382,11 +382,15 @@ impl Watch {
     /// `vkSignalSemaphore` requires [A]; the watcher waits for one above the value it read with the list locked, so a
     /// registration or a stop made after that read always ends the wait.
     fn ring(&self) {
-        if let Some((d, sem, value)) = lock(&self.bell).as_mut() {
+        let rung = lock(&self.bell).as_mut().map(|(d, sem, value)| {
             *value += 1;
             // SAFETY: a live timeline semaphore of this device with no pending GPU signal; the value rises. On a lost
             // device this may fail: a watcher with events registered waits at most `POLL`, so loss still wakes them.
-            let _ = unsafe { d.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(*sem).value(*value)) };
+            unsafe { d.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(*sem).value(*value)) }
+        });
+        // Latched with the bell released: `lose` rings again (a no-op once latched).
+        if rung == Some(Err(vk::Result::ERROR_DEVICE_LOST)) {
+            self.lose();
         }
     }
 
