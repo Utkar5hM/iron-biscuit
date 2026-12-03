@@ -1,0 +1,22 @@
+[package]
+name = "biscuit"
+description = "Guest command line (spec 24 A2, A3): `inspect` audits a PE32+ guest's imports, `run` boots it through the loader with its directory mounted read-only and every write under an overlay."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "biscuit"
+path = "src/main.rs"
+
+[dependencies]
+biscuit-d3d12 = { path = "../../crates/d3d12" }
+biscuit-gpu = { path = "../../crates/gpu" }
+biscuit-os = { path = "../../crates/os" }
+biscuit-storage = { path = "../../crates/storage" }
+biscuit-svc = { path = "../../crates/svc" }
+
+[lints]
+workspace = true

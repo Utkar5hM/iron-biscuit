@@ -41,6 +41,8 @@ pub struct ImportEntry {
 /// Every import of one file, in file order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImportReport {
+    /// `SizeOfImage` of the file (its machine is x64 and its optional header PE32+, or [`imports`] refused it).
+    pub image_size: u32,
     /// Static imports first, then delay imports.
     pub entries: Vec<ImportEntry>,
 }
@@ -94,7 +96,7 @@ pub fn imports(bytes: &[u8]) -> Result<ImportReport, LoadError> {
         .into_iter()
         .map(|i| ImportEntry { dll: i.dll, kind: if i.delay { ImportKind::Delay } else { ImportKind::Static }, key: i.key })
         .collect();
-    Ok(ImportReport { entries })
+    Ok(ImportReport { image_size: hdr.size_of_image, entries })
 }
 
 /// Classifies every import of `r` against `reg` ([`Registry::coverage`]).
