@@ -47,6 +47,11 @@ const STRETCH: RecordCaps = {
     let commands = CALL_WORDS as u32 / 3 + 1;
     RecordCaps { items: CALL_WORDS as u32, runs: commands * (MAX_USES as u32 + 1), descs: commands * MAX_USES as u32, cuts: 0 }
 };
+// A new recording holds one stretch without growing.
+const _: () = {
+    let d = RecordCaps::DEFAULT;
+    assert!(STRETCH.items <= d.items && STRETCH.runs <= d.runs && STRETCH.descs <= d.descs);
+};
 
 // Dirty bits of `Rec::dirty` (spec 21 R3): state a setter stored and the next draw has not flushed. Root arguments
 // carry their own bits per bind point (`Bind::dirty`).
