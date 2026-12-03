@@ -1,23 +1,36 @@
 //! The harness's device shim: it hands the frontend a device whose function table forwards to the loader's, except
-//! for the commands below.
+//! for the commands below. It is installed only for validated runs and the two plants that act on Vulkan commands;
+//! the production (layers-off) runs use the loader's table untouched and never wait on the host.
 //!
-//! Under `--validate`, `vkQueueBindSparse` is followed by a host wait on the timeline values it signals, and later
-//! `vkQueueSubmit2` waits on those semaphores (satisfied by then) are removed. Synchronization validation does not see
-//! signals of sparse binds: a batch that waits a bind epoch would stay unresolved in its model together with all
-//! batches ordered after it, and hazards would go unreported. Execution order is unchanged; only validated runs differ.
+//! Validation-only bind settling (`--validate`): synchronization validation does not model signals of sparse binds
+//! (`vkQueueBindSparse`), so a batch that waits a bind epoch would stay unresolved in its model together with every
+//! batch ordered after it, and hazards would go unreported [M] (Stage 7C). Each bind is followed by a host wait on the
+//! exact timeline values it signals; a later `vkQueueSubmit2` wait on one of those semaphores is removed only when
+//! its value is at or below a value already reached on the host, so execution order is unchanged. A bind wait that
+//! does not complete is counted and fails the run instead of being stripped.
 //!
-//! Two planted faults are injected the same way, by dropping exactly the barrier under test:
+//! Plants, each dropping exactly the barrier under test:
 //! - `--plant-skip-alias-barrier`: the owner's per-queue alias barrier buffer (`Submitter::prepare_segments`, the
 //!   only buffer begun with `SIMULTANEOUS_USE`) records nothing, so a flagged segment starts with no barrier;
 //! - `--plant-qfot-drop-release`: every release half (a barrier between two families whose destination stage is
 //!   `NONE`) is not recorded; its acquire and its semaphore wait stay.
+//!
+//! Causal alias detector (every shimmed run, clean or planted). Synchronization validation does not detect hazards
+//! of aliased memory and has no dedicated support for sparse resources [A] (Khronos `Vulkan-ValidationLayers`
+//! `docs/syncval_usage.md`, Known Limitations, read 2026-12-03), so a cross-alias write then read in the sparse window
+//! is invisible to it. The shim counts the barriers that actually reach the driver per command buffer since its
+//! last begin. An alias barrier buffer is placed only before a segment whose head the tracker flagged as a cross-alias
+//! hazard (spec 19 D3). It is an unordered hazard when that buffer reaches the queue with no barrier in it, and no
+//! command buffer between the batch-leading buffer (the owner's `pre`, which ends with a full barrier) and it
+//! carried a barrier either: the flagged head then runs unordered against every command since the batch started. A
+//! flagged head right after `pre` is excluded (its conflict is with an earlier batch, which `pre` orders).
 
 use crate::cli::Plant;
 use ash::vk;
 use ash::vk::Handle;
 use biscuit_gpu::Device;
 use std::ffi::{CStr, c_char};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 type Raw = unsafe extern "system" fn();
@@ -31,8 +44,80 @@ struct Originals {
     device: vk::Device,
 }
 
-/// Semaphores sparse binds signal.
-static BIND_SEMAPHORES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static ORIGINALS: OnceLock<Originals> = OnceLock::new();
+static SKIP_ALIAS: AtomicBool = AtomicBool::new(false);
+static DROP_RELEASE: AtomicBool = AtomicBool::new(false);
+static SETTLE_BINDS: AtomicBool = AtomicBool::new(false);
+static DROPPED: AtomicU64 = AtomicU64::new(0);
+static PLACED: AtomicU64 = AtomicU64::new(0);
+static HAZARDS: AtomicU64 = AtomicU64::new(0);
+static BINDS: AtomicU64 = AtomicU64::new(0);
+static BIND_FAILS: AtomicU64 = AtomicU64::new(0);
+/// Alias barrier buffers (begun with `SIMULTANEOUS_USE`; owner thread only, never on a recording path).
+static ALIAS_BUFFERS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// Per bind semaphore, the highest value reached on the host.
+static SETTLED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// Longest host wait for one bind signal.
+const BIND_NS: u64 = 10_000_000_000;
+
+/// Barriers forwarded per command buffer since its last begin: an open-addressed table of atomics, so the recording
+/// threads' `vkBeginCommandBuffer` and `vkCmdPipelineBarrier2` never allocate (the allocation probe counts them).
+const MARKS: usize = 8192;
+static KEYS: [AtomicU64; MARKS] = [const { AtomicU64::new(0) }; MARKS];
+static COUNTS: [AtomicU32; MARKS] = [const { AtomicU32::new(0) }; MARKS];
+/// Set when the table is full: the detector's counts are then unknown and the run fails.
+static OVERFLOW: AtomicBool = AtomicBool::new(false);
+
+fn mark(cb: u64) -> Option<&'static AtomicU32> {
+    let start = (cb.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 51) as usize % MARKS;
+    for k in 0..MARKS {
+        let i = (start + k) % MARKS;
+        match KEYS[i].compare_exchange(0, cb, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(&COUNTS[i]),
+            Err(found) if found == cb => return Some(&COUNTS[i]),
+            Err(_) => {}
+        }
+    }
+    OVERFLOW.store(true, Ordering::Relaxed);
+    None
+}
+
+fn forwarded(cb: u64) -> u32 {
+    mark(cb).map_or(0, |c| c.load(Ordering::Acquire))
+}
+
+/// Sparse bind batches whose signals were host-waited, and those whose wait did not complete.
+pub fn settled() -> (u64, u64) {
+    (BINDS.load(Ordering::Relaxed), BIND_FAILS.load(Ordering::Relaxed))
+}
+
+/// Times a submission carried an alias barrier buffer (the owner's segment barriers, spec 19 D3).
+pub fn placed() -> u64 {
+    PLACED.load(Ordering::Relaxed)
+}
+
+/// Barriers not recorded since [`arm`].
+pub fn dropped() -> u64 {
+    DROPPED.load(Ordering::Relaxed)
+}
+
+/// Unordered cross-alias heads seen by the causal detector; `None` when its table overflowed (unknown).
+pub fn hazards() -> Option<u64> {
+    (!OVERFLOW.load(Ordering::Relaxed)).then(|| HAZARDS.load(Ordering::Relaxed))
+}
+
+/// The causal detector over one submit info's command buffers (see the module notes).
+fn detect(cbs: &[u64], alias: &[u64]) {
+    for (i, cb) in cbs.iter().enumerate() {
+        if !alias.contains(cb) {
+            continue;
+        }
+        PLACED.fetch_add(1, Ordering::Relaxed);
+        if i >= 2 && forwarded(*cb) == 0 && cbs[1..i].iter().all(|&c| forwarded(c) == 0) {
+            HAZARDS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
 
 unsafe extern "system" fn submit(queue: vk::Queue, n: u32, infos: *const vk::SubmitInfo2<'_>, fence: vk::Fence) -> vk::Result {
     let Some(o) = ORIGINALS.get() else { return vk::Result::ERROR_UNKNOWN };
@@ -46,32 +131,23 @@ unsafe extern "system" fn submit(queue: vk::Queue, n: u32, infos: *const vk::Sub
         let alias = ALIAS_BUFFERS.lock().unwrap_or_else(PoisonError::into_inner);
         for i in infos {
             // SAFETY: as above: each info's command buffer array holds its count of entries.
-            let cbs = (0..i.command_buffer_info_count as usize).map(|k| unsafe { *i.p_command_buffer_infos.add(k) });
-            PLACED.fetch_add(cbs.filter(|c| alias.contains(&c.command_buffer.as_raw())).count() as u64, Ordering::Relaxed);
+            let cbs: Vec<u64> = (0..i.command_buffer_info_count as usize).map(|k| unsafe { *i.p_command_buffer_infos.add(k) }.command_buffer.as_raw()).collect();
+            detect(&cbs, &alias);
         }
     }
-    let settled = BIND_SEMAPHORES.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let settled = SETTLED.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let reached = |w: &vk::SemaphoreSubmitInfo<'_>| settled.iter().any(|&(s, v)| s == w.semaphore.as_raw() && w.value <= v);
     let waits: Vec<Vec<vk::SemaphoreSubmitInfo<'_>>> = infos
         .iter()
         .map(|i| {
             // SAFETY: as above: each info's wait array holds its count of entries.
             let all = (0..i.wait_semaphore_info_count as usize).map(|k| unsafe { *i.p_wait_semaphore_infos.add(k) });
-            all.filter(|w| !settled.contains(&w.semaphore.as_raw())).collect()
+            all.filter(|w| !reached(w)).collect()
         })
         .collect();
     let patched: Vec<vk::SubmitInfo2<'_>> = infos.iter().zip(&waits).map(|(i, w)| vk::SubmitInfo2 { wait_semaphore_info_count: w.len() as u32, p_wait_semaphore_infos: w.as_ptr(), ..*i }).collect();
-    // SAFETY: the caller's infos with only wait entries removed; `waits` and `patched` outlive the call.
+    // SAFETY: the caller's infos with only already-reached waits removed; `waits` and `patched` outlive the call.
     unsafe { (o.submit)(queue, n, patched.as_ptr(), fence) }
-}
-
-static SETTLE_BINDS: AtomicBool = AtomicBool::new(false);
-static BINDS: AtomicU64 = AtomicU64::new(0);
-/// Longest host wait for one bind signal.
-const BIND_NS: u64 = 10_000_000_000;
-
-/// Sparse bind batches whose signals were host-waited.
-pub fn settled() -> u64 {
-    BINDS.load(Ordering::Relaxed)
 }
 
 unsafe extern "system" fn bind(queue: vk::Queue, n: u32, infos: *const vk::BindSparseInfo<'_>, fence: vk::Fence) -> vk::Result {
@@ -93,14 +169,17 @@ unsafe extern "system" fn bind(queue: vk::Queue, n: u32, infos: *const vk::BindS
                 let count = info.signal_semaphore_count.min(t.signal_semaphore_value_count);
                 let wait = vk::SemaphoreWaitInfo { semaphore_count: count, p_semaphores: info.p_signal_semaphores, p_values: t.p_signal_semaphore_values, ..vk::SemaphoreWaitInfo::default() };
                 // SAFETY: the semaphores and values the caller just submitted for signalling.
-                if unsafe { (o.wait)(o.device, &wait, BIND_NS) } == vk::Result::SUCCESS {
+                if unsafe { (o.wait)(o.device, &wait, BIND_NS) } != vk::Result::SUCCESS {
+                    BIND_FAILS.fetch_add(1, Ordering::Relaxed);
+                } else {
                     BINDS.fetch_add(1, Ordering::Relaxed);
-                    let mut seen = BIND_SEMAPHORES.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut seen = SETTLED.lock().unwrap_or_else(PoisonError::into_inner);
                     for j in 0..count as usize {
-                        // SAFETY: as above: `count` signal semaphores.
-                        let raw = unsafe { *info.p_signal_semaphores.add(j) }.as_raw();
-                        if !seen.contains(&raw) {
-                            seen.push(raw);
+                        // SAFETY: as above: `count` signal semaphores and values.
+                        let (raw, value) = unsafe { ((*info.p_signal_semaphores.add(j)).as_raw(), *t.p_signal_semaphore_values.add(j)) };
+                        match seen.iter_mut().find(|e| e.0 == raw) {
+                            Some(e) => e.1 = e.1.max(value),
+                            None => seen.push((raw, value)),
                         }
                     }
                 }
@@ -111,28 +190,13 @@ unsafe extern "system" fn bind(queue: vk::Queue, n: u32, infos: *const vk::BindS
     r
 }
 
-static ORIGINALS: OnceLock<Originals> = OnceLock::new();
-static SKIP_ALIAS: AtomicBool = AtomicBool::new(false);
-static DROP_RELEASE: AtomicBool = AtomicBool::new(false);
-static DROPPED: AtomicU64 = AtomicU64::new(0);
-static ALIAS_BUFFERS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-
-static PLACED: AtomicU64 = AtomicU64::new(0);
-
-/// Times a submission carried an alias barrier buffer (the owner's segment barriers, spec 19 D3).
-pub fn placed() -> u64 {
-    PLACED.load(Ordering::Relaxed)
-}
-
-/// Barriers not recorded since [`arm`].
-pub fn dropped() -> u64 {
-    DROPPED.load(Ordering::Relaxed)
-}
-
 unsafe extern "system" fn begin(cb: vk::CommandBuffer, info: *const vk::CommandBufferBeginInfo<'_>) -> vk::Result {
     // SAFETY: the Vulkan contract: a readable begin info.
     if unsafe { info.as_ref() }.is_some_and(|i| i.flags.contains(vk::CommandBufferUsageFlags::SIMULTANEOUS_USE)) {
         ALIAS_BUFFERS.lock().unwrap_or_else(PoisonError::into_inner).push(cb.as_raw());
+    }
+    if let Some(c) = mark(cb.as_raw()) {
+        c.store(0, Ordering::Release);
     }
     let Some(o) = ORIGINALS.get() else { return vk::Result::ERROR_UNKNOWN };
     // SAFETY: the caller's own arguments.
@@ -164,16 +228,19 @@ unsafe extern "system" fn barrier(cb: vk::CommandBuffer, info: *const vk::Depend
         }
     }
     if let Some(o) = ORIGINALS.get() {
+        if let Some(c) = mark(cb.as_raw()) {
+            c.fetch_add(1, Ordering::AcqRel);
+        }
         // SAFETY: the caller's own arguments.
         unsafe { (o.barrier)(cb, info) };
     }
 }
 
-/// Replaces `dev`'s function table when the run is validated or the plant needs it. Call before the frontend takes
-/// `dev`; once per process.
-pub fn arm(dev: &mut Device, plant: Option<Plant>, validated: bool) -> Result<(), &'static str> {
+/// Replaces `dev`'s function table when the run is validated or the plant acts on Vulkan commands. Call before the
+/// frontend takes `dev`; once per process. Returns whether the shim is installed.
+pub fn arm(dev: &mut Device, plant: Option<Plant>, validated: bool) -> Result<bool, &'static str> {
     if !validated && !matches!(plant, Some(Plant::SkipAliasBarrier | Plant::QfotDropRelease)) {
-        return Ok(());
+        return Ok(false);
     }
     let gdpa = dev.instance.fp_v1_0().get_device_proc_addr;
     let handle = dev.device.handle();
@@ -198,7 +265,6 @@ pub fn arm(dev: &mut Device, plant: Option<Plant>, validated: bool) -> Result<()
     SKIP_ALIAS.store(plant == Some(Plant::SkipAliasBarrier), Ordering::Relaxed);
     DROP_RELEASE.store(plant == Some(Plant::QfotDropRelease), Ordering::Relaxed);
     SETTLE_BINDS.store(validated, Ordering::Relaxed);
-    PLACED.store(0, Ordering::Relaxed);
     let load = move |name: &CStr| -> *const std::ffi::c_void {
         if name == c"vkBeginCommandBuffer" {
             begin as vk::PFN_vkBeginCommandBuffer as *const _
@@ -214,5 +280,5 @@ pub fn arm(dev: &mut Device, plant: Option<Plant>, validated: bool) -> Result<()
     };
     // SAFETY: the same device handle; every entry is the loader's own except the four forwarding wrappers above.
     dev.device = unsafe { ash::Device::load_with(load, handle) };
-    Ok(())
+    Ok(true)
 }

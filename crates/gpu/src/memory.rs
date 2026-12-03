@@ -118,6 +118,16 @@ impl BoundBuffer {
     /// As [`BoundBuffer::new`] with `usage` (which must include `SHADER_DEVICE_ADDRESS`). `Invalid` when it does not,
     /// or when `memory_type` is not one of the device's memory types.
     pub fn with_usage(dev: &Device, bytes: u64, memory_type: u32, usage: vk::BufferUsageFlags) -> Result<Self> {
+        Self::create(dev, bytes, memory_type, usage, &[])
+    }
+
+    /// As [`BoundBuffer::new`], `CONCURRENT` over `families` when it names two or more (a buffer several queue
+    /// families use with no ownership transfer, such as a staging ring every guest queue copies from).
+    pub fn concurrent(dev: &Device, bytes: u64, memory_type: u32, families: &[u32]) -> Result<Self> {
+        Self::create(dev, bytes, memory_type, usage(), families)
+    }
+
+    fn create(dev: &Device, bytes: u64, memory_type: u32, usage: vk::BufferUsageFlags, families: &[u32]) -> Result<Self> {
         if memory_type >= dev.memory.memory_type_count || memory_type >= 32 {
             return Err(Error::Invalid("memory type index out of range"));
         }
@@ -128,8 +138,12 @@ impl BoundBuffer {
             return Err(Error::Invalid("bound buffer size is zero"));
         }
         let d = &dev.device;
+        let mut info = vk::BufferCreateInfo::default().size(bytes).usage(usage);
+        if families.len() > 1 {
+            info = info.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(families);
+        }
         // SAFETY: valid create info; destroyed by `destroy` or on the failure paths below.
-        let buffer = unsafe { d.create_buffer(&vk::BufferCreateInfo::default().size(bytes).usage(usage), None)? };
+        let buffer = unsafe { d.create_buffer(&info, None)? };
         // SAFETY: live buffer.
         let req = unsafe { d.get_buffer_memory_requirements(buffer) };
         if req.memory_type_bits & (1 << memory_type) == 0 {

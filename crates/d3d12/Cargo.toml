@@ -20,7 +20,7 @@ windows-sys.workspace = true
 
 [features]
 # Planted-fault hooks for the gate harnesses (spec 14 precedent); never in production builds.
-fault-injection = ["biscuit-gpu/fault-injection", "biscuit-os/fault-injection"]
+fault-injection = ["biscuit-frame/fault-injection", "biscuit-gpu/fault-injection", "biscuit-os/fault-injection"]
 
 [lints]
 workspace = true

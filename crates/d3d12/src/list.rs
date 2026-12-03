@@ -20,7 +20,7 @@ use crate::pso::{Pso, RootData, Used};
 use crate::queue::{Grave, bury};
 use crate::rootsig::VERTEX_SLOTS;
 use crate::rt::{Descriptors, HostRange, Runtime, Stats, texel_bytes};
-use crate::resource::Res;
+use crate::resource::{HEAP_READBACK, Res};
 use ash::vk;
 use biscuit_frame::record::{RecordCaps, RecordList};
 use biscuit_frame::track::{DrawError, Use};
@@ -450,6 +450,15 @@ const ALL_MEMORY: vk::MemoryBarrier2<'static> = vk::MemoryBarrier2 {
     _marker: std::marker::PhantomData,
 };
 
+/// Device writes made available and visible to the host domain: a host wait on the list's signal then sees the
+/// READBACK bytes ([A] Vulkan 1.4: a fence or semaphore host wait alone does not make device writes visible to the
+/// host; a dependency with destination `HOST` / `HOST_READ` is required).
+const TO_HOST: vk::MemoryBarrier2<'static> = vk::MemoryBarrier2 {
+    dst_stage_mask: vk::PipelineStageFlags2::HOST,
+    dst_access_mask: vk::AccessFlags2::HOST_READ,
+    ..ALL_MEMORY
+};
+
 /// A global memory barrier (outside any rendering).
 fn memory_barrier(l: &List, cb: vk::CommandBuffer) {
     let b = [ALL_MEMORY];
@@ -642,6 +651,10 @@ fn resolve(l: &List, rec: &mut Rec, compute: bool, s: &mut Scratch) -> Result<Bo
         let ok = match (u.kind, record.load()) {
             (DescKind::StorageBuffer, Desc::Buffer { va, size, uav }) => {
                 let h = rt.host(va, size).ok_or(E_INVALIDARG)?;
+                // UPLOAD and READBACK are never shader-writable ([A] PC): no `H` write escapes the READBACK rule.
+                if uav && !h.window {
+                    return Err(E_INVALIDARG);
+                }
                 s.use_(h, va, size, uav)?;
                 if !heap_backend {
                     let info = vk::DescriptorBufferInfo { buffer: h.buffer, offset: h.offset, range: size };
@@ -857,8 +870,12 @@ unsafe fn res<'a>(p: *mut c_void) -> Option<&'a Res> {
     unsafe { Com::<Res>::from(p) }.map(|r| &r.body)
 }
 
-/// Records a copy range: in `W` as a use, an `H` destination as an external write.
+/// Records a copy range: in `W` as a use, an `H` destination as an external write. An `H` range is a copy source in
+/// UPLOAD and a copy destination in READBACK only ([A] PC heap rules); anything else is `E_INVALIDARG`.
 fn copy_use(rec: &mut Rec, s: &mut Scratch, r: &Res, h: HostRange, va: u64, len: u64, write: bool) -> Result<(), Hresult> {
+    if !h.window && write != (r.heap_type == HEAP_READBACK) {
+        return Err(E_INVALIDARG);
+    }
     s.use_(h, va, len, write)?;
     if !h.window && write && !add_ext(rec, r, true) {
         return Err(E_OUTOFMEMORY);
@@ -1357,6 +1374,13 @@ unsafe extern "system" fn close(this: *mut c_void) -> Hresult {
         E_FAIL
     } else {
         end_rendering(l, rec);
+        // A list that wrote READBACK (an `H` buffer destination) ends with the host-domain barrier.
+        // SAFETY: resources a list touches stay alive while it records (PC rule).
+        if rec.ext.iter().any(|e| e.write && unsafe { e.res.as_ref() }.is_some_and(|r| r.texture().is_none())) {
+            let b = [TO_HOST];
+            // SAFETY: the current segment is recording, outside rendering.
+            unsafe { l.rt.dev.device.cmd_pipeline_barrier2(rec.cb, &vk::DependencyInfo::default().memory_barriers(&b)) };
+        }
         // SAFETY: the current segment is recording, outside rendering.
         if unsafe { l.rt.dev.device.end_command_buffer(rec.cb) }.is_err() {
             rec.fail(E_OUTOFMEMORY);

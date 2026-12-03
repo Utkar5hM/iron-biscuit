@@ -4,9 +4,12 @@
 //! Vulkan render of the same scene from authored GLSL on the same device and with the kernel's CPU definition.
 //!
 //! Every device runs in its own child process, one at a time, the discrete GPU first. `--validate` (implied by
-//! `--plant-skip-alias-barrier` and `--plant-qfot-drop-release`) runs the child under the Khronos validation layer with
-//! synchronization validation. A planted run exits 1 with `PLANT DETECTED`; its clean twin is the same command without
-//! the plant flag. `--plant-third-queue` and `--plant-desc-inplace` need core hooks that do not exist (exit 4).
+//! `--plant-skip-alias-barrier`, `--plant-qfot-drop-release` and `--plant-third-queue`) runs the child under the
+//! Khronos validation layer with synchronization validation. A planted run exits 1 with `PLANT DETECTED`; its clean
+//! twin is the same command without the plant flag. `--plant-third-queue` and `--plant-desc-inplace` arm the
+//! `biscuit-frame` fault switches (F4 waiter mask off, F2 rename off); a plant whose switch never changed an outcome
+//! is `PLANT NOT EXERCISED` (a failure), never a detection. `--plant-desc-inplace` runs the heap backend; a device
+//! without `VK_EXT_descriptor_heap` reports it blocked (exit 4).
 
 mod cli;
 mod host;
@@ -18,6 +21,7 @@ mod window;
 
 use ash::vk;
 use biscuit_d3d12::rt::Config;
+use biscuit_frame::fault::{self, Fault};
 use biscuit_gpu::heap::root::RootBackend;
 use biscuit_gpu::{Candidate, Choice, Device, Window};
 use biscuit_guests::GUEST2_EXE;
@@ -148,6 +152,11 @@ fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8
     let engine = Engine::new()?;
     let xmem = engine.0.clone();
     let com = args.plant == Some(Plant::ComSlot);
+    let switch = match args.plant {
+        Some(Plant::ThirdQueue) => Some(Fault::ThirdQueue),
+        Some(Plant::DescInPlace) => Some(Fault::DescInPlace),
+        _ => None,
+    };
     std::fs::create_dir_all(work)?;
     let expected = if com { Vec::new() } else { native::expected(c.uuid, work)? };
     let win = if args.swapchain { Some(window::AppWindow::new(RT as i32, RT as i32)?) } else { None };
@@ -156,27 +165,24 @@ fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8
         Some(w) => unsafe { Device::new_presenting(Choice::Uuid(c.uuid), Window::Win32 { hinstance: w.hinstance(), hwnd: w.hwnd() }) }?,
         None => Device::new(Choice::Uuid(c.uuid))?,
     };
+    if args.plant == Some(Plant::DescInPlace) && dev.binding.heap.is_none() {
+        println!("plant-desc-inplace: BLOCKED, this device has no VK_EXT_descriptor_heap (only the heap backend renames slots)");
+        return Ok(Outcome::Blocked);
+    }
     let cfg = config(&dev, args, work)?;
     let coherency = dev.coherency();
     println!(
-        "device: {} ({}); backend {:?}; coherency: device reports {coherency:?}, requested {}, the frontend uploads through the staging ring; queue families DIRECT {} COMPUTE {} COPY {}",
+        "device: {} ({}); backend {:?}; coherency: device reports {coherency:?}, guest-view publishes are staged on every device; queue families DIRECT {} COMPUTE {} COPY {}",
         dev.name,
         dev.driver,
         cfg.backend,
-        match args.coherency {
-            Some(true) => "device",
-            Some(false) => "staged",
-            None => "default",
-        },
         dev.guest_queue(biscuit_gpu::GuestQueue::Direct).family,
         dev.guest_queue(biscuit_gpu::GuestQueue::Compute).family,
         dev.guest_queue(biscuit_gpu::GuestQueue::Copy).family,
     );
-    plant::arm(&mut dev, args.plant, args.validate)?;
-    // `PipelineCompiler` accepts only heap-sourced bindings on a device with the descriptor heap, so the push backend
-    // runs with the capability hidden from the frontend.
-    if cfg.backend == RootBackend::Push {
-        dev.binding.heap = None;
+    let shimmed = plant::arm(&mut dev, args.plant, args.validate)?;
+    if let Some(f) = switch {
+        fault::arm(f, true);
     }
     let frames = if args.plant.is_some() { args.frames.min(PLANT_FRAMES) } else { args.frames };
     biscuit_d3d12::install(dev, xmem.clone(), cfg).map_err(|e| format!("install: {e:?}"))?;
@@ -194,6 +200,10 @@ fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8
     };
     let (log, allocs, regions) = host::finish();
     let report = biscuit_d3d12::uninstall().ok_or("no runtime to uninstall")?;
+    let hits = switch.map(|f| {
+        fault::arm(f, false);
+        fault::hits(f)
+    });
     // SAFETY: the guest joined its threads (or failed before the harness unloads it at exit).
     unsafe { image.process_detach() };
     // SAFETY: no thread runs or returns into the image any more.
@@ -205,8 +215,16 @@ fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8
     println!("frames: {} of {frames} compared, {} differ{}", log.frames, log.wrong_frames, log.first_wrong.as_ref().map_or(String::new(), |w| format!(" ({w})")));
     println!("frontend: {report:?}");
     println!("recording and descriptor paths: {allocs} Rust allocations in {regions} armed regions");
-    if args.validate {
-        println!("validation shim: {} sparse bind signals host-waited; {} segment alias barriers placed by the owner", plant::settled(), plant::placed());
+    let (binds, bind_fails) = plant::settled();
+    let hazards = plant::hazards();
+    if shimmed {
+        println!(
+            "validation shim: {binds} sparse bind signals host-waited (validation only), {bind_fails} did not complete; {} segment alias barriers placed by the owner; causal alias detector: {} unordered cross-alias heads",
+            plant::placed(),
+            hazards.map_or("unknown (table full)".to_owned(), |n| n.to_string())
+        );
+    } else {
+        println!("validation shim: not installed (loader dispatch; no host wait anywhere in submission)");
     }
     println!("window records at exit: views {} placeholders {} sections {} pending binds {}; traps {} probes {}", books.views, books.placeholders, books.sections, books.pending_binds, process.traps(), process.probes());
     telemetry(&log);
@@ -219,11 +237,21 @@ fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8
                 return Ok(Outcome::Fail);
             }
         }
+        if let Some(n) = hits {
+            println!("{}: the fault switch changed {n} outcomes ({})", p.name(), if p == Plant::ThirdQueue { "foreign waits skipped" } else { "in-flight slots rewritten in place" });
+            if n == 0 {
+                println!("{}: PLANT NOT EXERCISED", p.name());
+                return Ok(Outcome::Fail);
+            }
+        }
         if p == Plant::DropPublish {
             println!("{}: {} publishes accepted and dropped", p.name(), log.dropped_publishes);
         }
-        let seen = log.wrong_frames > 0;
-        println!("{}: readback {}", p.name(), if seen { "differs: PLANT DETECTED" } else { "is byte exact: PLANT NOT DETECTED by readback" });
+        let parity = if log.wrong_frames > 0 { "differs from the native render" } else { "is byte exact with the native render" };
+        // SyncVal cannot see cross-alias hazards in the sparse window: the causal detector is this plant's evidence.
+        let causal = p == Plant::SkipAliasBarrier && hazards.is_some_and(|n| n > 0);
+        let seen = log.wrong_frames > 0 || causal;
+        println!("{}: readback {parity}; causal detector {causal}: {}", p.name(), if seen { "PLANT DETECTED" } else { "PLANT NOT DETECTED by readback or causal detector" });
         return Ok(if seen { Outcome::Detected } else { Outcome::NotDetected });
     }
     let mut problems = Vec::new();
@@ -240,6 +268,8 @@ fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8
     expect(frames <= 8 || regions > 0, "the allocation probe never armed");
     expect(books.views == 0 && books.placeholders == 0 && books.sections == 0 && books.pending_binds == 0, "window records leaked");
     expect(process.traps() == 0 && process.probes() == 0, "a loader trap or probe");
+    expect(bind_fails == 0, "a validation-only bind wait did not complete");
+    expect(!shimmed || hazards == Some(0), "the causal alias detector saw an unordered cross-alias head (or overflowed)");
     for p in &problems {
         println!("problem: {p}");
     }
@@ -326,17 +356,23 @@ fn spawn(args: &Args, index: usize) -> Res<Outcome> {
             if seen { Outcome::Detected } else { Outcome::NotDetected }
         }
         Some(p) => {
-            // 1 = the readback differs; 3 = byte exact, where only a validator report of the planted kind counts.
-            let readback = status == Some(1) && text.contains("PLANT DETECTED");
+            if status == Some(4) {
+                println!("{}: exit 4: BLOCKED", p.name());
+                return Ok(Outcome::Blocked);
+            }
+            // 1 = the child saw it (readback or causal detector); 3 = not seen there, where only a validator report of
+            // the planted kind counts: the unmatched-acquire VUID for a dropped release, a hazard otherwise.
+            let child = status == Some(1) && text.contains("PLANT DETECTED");
+            let unmatched = ids.keys().any(|k| k.starts_with("VUID-vkQueueSubmit2-") && k.ends_with("-03879"));
             let layer = args.validate
                 && loaded >= 1
                 && match p {
-                    Plant::SkipAliasBarrier => hazard > 0,
-                    Plant::QfotDropRelease => vuid > 0,
+                    Plant::SkipAliasBarrier | Plant::ThirdQueue => hazard > 0,
+                    Plant::QfotDropRelease => unmatched,
                     _ => false,
                 };
-            let seen = exercised && matches!(status, Some(1 | 3)) && (readback || layer);
-            println!("{}: exit {status:?}, readback {readback}, validator {layer}: {}", p.name(), if seen { "PLANT DETECTED" } else { "PLANT NOT DETECTED" });
+            let seen = exercised && matches!(status, Some(1 | 3)) && (child || layer);
+            println!("{}: exit {status:?}, child {child}, validator {layer}: {}", p.name(), if seen { "PLANT DETECTED" } else { "PLANT NOT DETECTED" });
             if seen { Outcome::Detected } else { Outcome::NotDetected }
         }
     })
@@ -345,11 +381,6 @@ fn spawn(args: &Args, index: usize) -> Res<Outcome> {
 fn run(args: &Args) -> Res<Outcome> {
     if std::env::var_os(CHILD).is_some() {
         return child(args);
-    }
-    if let Some(p @ (Plant::ThirdQueue | Plant::DescInPlace)) = args.plant {
-        let hook = if p == Plant::ThirdQueue { "biscuit-frame track: a fault-injection switch for the F4 waiter mask" } else { "biscuit-frame slots: a fault-injection switch that keeps GuestSlotTable::write in place" };
-        println!("{}: BLOCKED, the core has no hook ({hook}); nothing was run", p.name());
-        return Ok(Outcome::Blocked);
     }
     // One device per process, one process at a time.
     let mut worst: Option<Outcome> = None;

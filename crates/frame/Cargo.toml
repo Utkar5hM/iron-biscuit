@@ -10,5 +10,10 @@ publish.workspace = true
 [dependencies]
 biscuit-mem = { path = "../mem" }
 
+[features]
+# Planted-fault switches for the Slice 7 gate harness (spec 19 §7: third queue, descriptor in place); never in
+# production builds.
+fault-injection = []
+
 [lints]
 workspace = true

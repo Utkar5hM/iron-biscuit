@@ -187,7 +187,9 @@ impl Owner {
         binder.set_bind_timeline(BIND_Q, bind_tl.semaphore());
         let mut pool = PagePool::new();
         pool.add_slab(slab.pages()).map_err(|_| invalid("page pool"))?;
-        let ring_mem = BoundBuffer::new(dev, RING_BYTES, host_memory_type(dev).ok_or(invalid("no host-coherent memory"))?)?;
+        // Upload copies run on whichever guest queue executes: `CONCURRENT` over the guest families.
+        let (families, n) = dev.guest_families();
+        let ring_mem = BoundBuffer::concurrent(dev, RING_BYTES, host_memory_type(dev).ok_or(invalid("no host-coherent memory"))?, &families[..n])?;
         let swapchain = match cfg.present {
             Some(extent) => Some(Swapchain::new(dev, extent)?),
             None => None,
@@ -479,14 +481,23 @@ impl Owner {
             return;
         }
         let mut waits = batch.wait(&self.remap);
-        // Images: first use initializes the layout; another family's image needs a transfer.
+        // Images: first use initializes the layout; another family's image needs a transfer. `H` writes (READBACK
+        // destinations): the placement's last writes on any queue.
         let mut imgs: Vec<&Texture> = Vec::new();
+        let mut host_writes: Vec<&Place> = Vec::new();
         for r in &accepted {
             for e in &r.ext {
                 // SAFETY: resources a list touches are kept alive by the guest until the list completes (PC rule).
-                let Some(t) = (unsafe { e.res.as_ref() }).and_then(Res::texture) else { continue };
-                if !imgs.iter().any(|x| x.id == t.id) {
-                    imgs.push(t);
+                let Some(res) = (unsafe { e.res.as_ref() }) else { continue };
+                if let Some(t) = res.texture() {
+                    if !imgs.iter().any(|x| x.id == t.id) {
+                        imgs.push(t);
+                    }
+                } else if let Some(p) = res.place.as_deref().filter(|p| e.write && p.host.is_some()) {
+                    if !host_writes.iter().any(|x| std::ptr::eq(*x, p)) {
+                        waits = waits.merge(p.written());
+                        host_writes.push(p);
+                    }
                 }
             }
         }
@@ -580,6 +591,9 @@ impl Owner {
             self.ring.close(RetireAt::NOW.after(point));
         }
         batch.finish(point, &mut self.table);
+        for p in &host_writes {
+            p.wrote_at(point);
+        }
         self.families.commit(&self.merge);
         for t in &imgs {
             let _ = self.families.claim_image(t.id, family as u8);

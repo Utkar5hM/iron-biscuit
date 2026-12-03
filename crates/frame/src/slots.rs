@@ -271,8 +271,16 @@ fn pack(generation: u32, host: Option<u32>) -> u64 {
     (u64::from(generation) << 32) | host.map_or(0, |h| u64::from(h) + 1)
 }
 
+/// Set in a guest entry while one writer decides between rewriting its host slot in place and renaming (the claim of
+/// [`GuestSlotTable::write`]). Host slots stay below `2^31 - 1`, so the bit never belongs to a slot number.
+const CLAIM: u64 = 1 << 31;
+
 fn unpack(v: u64) -> (u32, Option<u32>) {
-    ((v >> 32) as u32, (v as u32).checked_sub(1))
+    ((v >> 32) as u32, ((v & !CLAIM) as u32).checked_sub(1))
+}
+
+fn claimed(v: u64) -> bool {
+    v & CLAIM != 0
 }
 
 /// A bounded multi-producer ring of host slot indices (one sequence word per cell). Capacity is a power of two at
@@ -374,7 +382,7 @@ impl GuestSlotTable {
         let first = reserved.checked_next_multiple_of(align).ok_or(SlotError::Layout)?;
         let stride = size.checked_next_multiple_of(align).ok_or(SlotError::Layout)?;
         let n = heap_bytes.checked_sub(first).ok_or(SlotError::Layout)? / stride;
-        let n = u32::try_from(n).unwrap_or(u32::MAX - 1).min(u32::MAX - 1);
+        let n = u32::try_from(n).unwrap_or(u32::MAX).min((CLAIM - 2) as u32);
         if n == 0 {
             return Err(SlotError::Layout);
         }
@@ -460,23 +468,43 @@ impl GuestSlotTable {
 
     /// The guest writes `index` (any thread): returns where the new descriptor goes. On error (`Exhausted`, `Race`,
     /// `GuestIndex`) the index keeps its old contents and handle. Wait-free apart from the free-stack pop.
+    ///
+    /// I9 against the owner's stamp ([`GuestSlotTable::used_at`]): the writer first claims the entry (sets [`CLAIM`]
+    /// with a compare-exchange), only then reads the slot's last reader, then publishes the new contents. The owner
+    /// stamps the slot first, then re-checks the entry and refuses a claimed or changed one. In the single total
+    /// order of these `SeqCst` operations either the owner's re-check precedes the claim, so the writer sees the
+    /// stamp and renames, or it follows it, so the owner refuses the handle (`GuestStale`): a slot a submission may
+    /// still read is never rewritten in place. While claimed, `resolve` still returns the old contents (a list
+    /// recorded against them is refused at execute), and every other writer, `copy` and `clear` see `Race`.
     pub fn write(&self, index: u32) -> Result<GuestWrite, SlotError> {
         let entry = self.entry(index)?;
         let cur = entry.load(Ordering::SeqCst);
-        let (generation, host) = unpack(cur);
-        let done = self.done.load(Ordering::Acquire);
-        let in_place = host.filter(|&h| self.reads.get(h as usize).is_some_and(|r| r.load(Ordering::SeqCst) <= done));
-        let (slot, old) = match in_place {
-            Some(h) => (h, None),
-            None => (self.pop_free().ok_or(SlotError::Exhausted(Vec::new()))?, host),
-        };
-        let generation = generation.wrapping_add(1);
-        if entry.compare_exchange(cur, pack(generation, Some(slot)), Ordering::SeqCst, Ordering::Relaxed).is_err() {
-            if old.is_some() || host.is_none() {
-                self.push_free(slot);
-            }
+        if claimed(cur) {
             return Err(SlotError::Race);
         }
+        let (generation, host) = unpack(cur);
+        entry.compare_exchange(cur, cur | CLAIM, Ordering::SeqCst, Ordering::Relaxed).map_err(|_| SlotError::Race)?;
+        let done = self.done.load(Ordering::SeqCst);
+        #[allow(unused_mut)]
+        let mut in_place = host.filter(|&h| self.reads.get(h as usize).is_some_and(|r| r.load(Ordering::SeqCst) <= done));
+        #[cfg(feature = "fault-injection")]
+        if in_place.is_none() && host.is_some() && crate::fault::armed(crate::fault::Fault::DescInPlace) {
+            crate::fault::hit(crate::fault::Fault::DescInPlace);
+            in_place = host;
+        }
+        let (slot, old) = match in_place {
+            Some(h) => (h, None),
+            None => match self.pop_free() {
+                Some(s) => (s, host),
+                None => {
+                    // Only the claimer stores a claimed entry: the old contents and handle come back unchanged.
+                    entry.store(cur, Ordering::SeqCst);
+                    return Err(SlotError::Exhausted(Vec::new()));
+                }
+            },
+        };
+        let generation = generation.wrapping_add(1);
+        entry.store(pack(generation, Some(slot)), Ordering::SeqCst);
         let renamed = old.map(|o| self.retire(o));
         Ok(GuestWrite { handle: GuestDesc { index, generation }, slot: DescSlot { index: slot, generation: 0 }, offset: self.slot_offset(slot), renamed })
     }
@@ -493,7 +521,11 @@ impl GuestSlotTable {
     /// from (still holding `src`'s contents: a rename only retires behind the GPU) and the write. `src == dst` and an
     /// unwritten `src` are `GuestIndex`.
     pub fn copy(&self, src: u32, dst: u32) -> Result<(DescSlot, GuestWrite), SlotError> {
-        let (_, from) = unpack(self.entry(src)?.load(Ordering::Acquire));
+        let v = self.entry(src)?.load(Ordering::Acquire);
+        if claimed(v) {
+            return Err(SlotError::Race);
+        }
+        let (_, from) = unpack(v);
         let from = from.filter(|_| src != dst).ok_or(SlotError::GuestIndex(src))?;
         Ok((DescSlot { index: from, generation: 0 }, self.write(dst)?))
     }
@@ -506,8 +538,9 @@ impl GuestSlotTable {
     }
 
     fn current(&self, h: GuestDesc) -> Result<u32, SlotError> {
-        let (generation, host) = unpack(self.entry(h.index)?.load(Ordering::SeqCst));
-        host.filter(|_| generation == h.generation).ok_or(SlotError::GuestStale(h))
+        let v = self.entry(h.index)?.load(Ordering::SeqCst);
+        let (generation, host) = unpack(v);
+        host.filter(|_| generation == h.generation && !claimed(v)).ok_or(SlotError::GuestStale(h))
     }
 
     /// Host heap offset of `h`'s contents; `GuestStale` once the index was overwritten or cleared.
@@ -521,7 +554,7 @@ impl GuestSlotTable {
     }
 
     /// Owner only: records that submission `seq` (from 1, increasing) reads `h`, so a later overwrite renames.
-    /// Stamps first, then re-checks the handle: a write that raced in is reported as `GuestStale`.
+    /// Stamps first, then re-checks the handle: a write that raced in (claimed or published) is `GuestStale`.
     pub fn used_at(&self, h: GuestDesc, seq: u64) -> Result<(), SlotError> {
         let slot = self.current(h)?;
         if let Some(r) = self.reads.get(slot as usize) {
@@ -538,6 +571,9 @@ impl GuestSlotTable {
     pub fn clear(&self, index: u32) -> Result<u64, SlotError> {
         let entry = self.entry(index)?;
         let cur = entry.load(Ordering::SeqCst);
+        if claimed(cur) {
+            return Err(SlotError::Race);
+        }
         let (generation, host) = unpack(cur);
         entry.compare_exchange(cur, pack(generation.wrapping_add(1), None), Ordering::SeqCst, Ordering::Relaxed).map_err(|_| SlotError::Race)?;
         Ok(host.map_or(0, |h| self.retire(h)))

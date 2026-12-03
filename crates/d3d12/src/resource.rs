@@ -4,7 +4,8 @@
 //! address. DEFAULT heaps are `W`: an `Xmem::map_device` view, bound in the sparse window at the next boundary,
 //! GPU-only (`Map` is `E_INVALIDARG` [A] PC). UPLOAD and READBACK heaps are `H`: physical pages mapped at the guest
 //! address and imported as a `HostBuffer`; `Map` returns the guest address itself and `Unmap` is a no-op (the
-//! imported pages are coherent). Textures are their own `VkImage` (GPU address 0) and are tracked by image id.
+//! import is host-coherent or refused). UPLOAD is GPU read-only and READBACK a copy destination only [A] PC; a list
+//! that writes READBACK makes its writes visible to the host before its signal (`list.rs`, `Close`). Textures are their own `VkImage` (GPU address 0) and are tracked by image id.
 //!
 //! Struct layouts **[A]\*** from `d3d12.h` v1.619.5 (x64): `D3D12_HEAP_PROPERTIES` 20 bytes, `D3D12_HEAP_DESC` 48,
 //! `D3D12_RESOURCE_DESC` 56.
@@ -18,13 +19,14 @@ use biscuit_gpu::{ResidentImage, TextureDesc, TextureSpec};
 use biscuit_mem::page::PAGE_SIZE;
 use biscuit_os::{MapReq, Phys};
 use std::ffi::c_void;
-use std::sync::atomic::AtomicBool;
+use biscuit_mem::timeline::{MAX_QUEUES, Point, QueueId, RetireAt};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// `D3D12_HEAP_TYPE` **[A]**.
 const HEAP_DEFAULT: u32 = 1;
 const HEAP_UPLOAD: u32 = 2;
-const HEAP_READBACK: u32 = 3;
+pub(crate) const HEAP_READBACK: u32 = 3;
 /// `D3D12_RESOURCE_DIMENSION` **[A]**.
 const DIM_BUFFER: u32 = 1;
 const DIM_TEX2D: u32 = 3;
@@ -105,6 +107,9 @@ pub struct Place {
     pub ty: u32,
     /// `H` backing: the physical pages and the imported buffer.
     pub host: Option<(Phys, HostBuffer, Box<HostPlace>)>,
+    /// `H` only: per queue id, the last submitted value that wrote the placement (READBACK copy destinations), the
+    /// one cross-queue edge of an `H` range (spec 19 D4). Owner only.
+    last_write: [AtomicU64; MAX_QUEUES],
 }
 
 impl Place {
@@ -122,7 +127,7 @@ impl Place {
                 return Err(E_OUTOFMEMORY);
             }
             rt.place_window(va, bytes);
-            return Ok(Arc::new(Self { rt: rt.clone(), va, bytes, ty, host: None }));
+            return Ok(Arc::new(Self { rt: rt.clone(), va, bytes, ty, host: None, last_write: Default::default() }));
         }
         let undo = |phys: Option<Phys>, mapped: bool| {
             if mapped {
@@ -155,7 +160,24 @@ impl Place {
         };
         let place = Box::new(HostPlace { base: va, bytes, buffer: buf.buffer, bda: buf.bda });
         rt.place_host(&place);
-        Ok(Arc::new(Self { rt: rt.clone(), va, bytes, ty, host: Some((phys, buf, place)) }))
+        Ok(Arc::new(Self { rt: rt.clone(), va, bytes, ty, host: Some((phys, buf, place)), last_write: Default::default() }))
+    }
+
+    /// Owner only: the points a new write of this placement waits for (write after write across queues).
+    pub fn written(&self) -> RetireAt {
+        let mut at = RetireAt::NOW;
+        for (i, v) in self.last_write.iter().enumerate() {
+            let value = v.load(Ordering::Acquire);
+            if let (Some(queue), true) = (QueueId::new(i as u8), value != 0) {
+                at = at.after(Point { queue, value });
+            }
+        }
+        at
+    }
+
+    /// Owner only: a submission at `point` wrote this placement.
+    pub fn wrote_at(&self, point: Point) {
+        self.last_write[point.queue.index()].fetch_max(point.value, Ordering::AcqRel);
     }
 }
 

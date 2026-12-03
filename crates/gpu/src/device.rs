@@ -245,6 +245,23 @@ impl Device {
         }
     }
 
+    /// The distinct families of the DIRECT, COMPUTE and COPY guest queues (DIRECT's first), and how many there are.
+    /// A buffer every guest queue uses with no ownership transfer (the `H` imports, the staging ring) is `CONCURRENT`
+    /// over them when there are several ([A] Vulkan 1.4: an `EXCLUSIVE` range used by a second family without a
+    /// transfer has undefined contents).
+    pub fn guest_families(&self) -> ([u32; 3], usize) {
+        let mut out = [self.family; 3];
+        let mut n = 1;
+        for kind in [GuestQueue::Compute, GuestQueue::Copy] {
+            let f = self.guest_queue(kind).family;
+            if !out[..n].contains(&f) {
+                out[n] = f;
+                n += 1;
+            }
+        }
+        (out, n)
+    }
+
     /// One [`Submitter`] plus its timeline for a guest queue of type `kind` signalling `id` (spec 19 G5): the
     /// submitter's segment barrier is prepared and the timeline registered under `id`. Register the other timelines it
     /// waits on with [`Submitter::set_timeline`]. Destroy the timeline after the submitter's last submission completed.

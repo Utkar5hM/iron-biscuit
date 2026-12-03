@@ -170,6 +170,7 @@ version = "0.0.0"
 dependencies = [
  "ash",
  "biscuit-d3d12",
+ "biscuit-frame",
  "biscuit-gpu",
  "biscuit-guests",
  "biscuit-os",

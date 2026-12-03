@@ -1114,7 +1114,18 @@ pub struct PipelineCompiler {
 
 impl PipelineCompiler {
     /// Loads (or starts) the L2 cache of `dev` under `dir` (`None`: memory only) and starts `workers` threads.
+    /// Layouts use the descriptor heap whenever the device has it.
     pub fn new(dev: &Device, dir: Option<&Path>, workers: u32) -> Result<Self> {
+        Self::with_heap(dev, dir, workers, dev.binding.heap.is_some())
+    }
+
+    /// As [`PipelineCompiler::new`], with the descriptor backend chosen by the caller: `heap` false plans push or
+    /// set layouts even on a device with `VK_EXT_descriptor_heap` (spec 19 G2 push fallback); `heap` true without the
+    /// extension is `Invalid`.
+    pub fn with_heap(dev: &Device, dir: Option<&Path>, workers: u32, heap: bool) -> Result<Self> {
+        if heap && dev.binding.heap.is_none() {
+            return Err(Error::Invalid("descriptor heap not enabled"));
+        }
         if workers == 0 {
             return Err(Error::Invalid("a pipeline compiler needs at least one worker"));
         }
@@ -1140,7 +1151,7 @@ impl PipelineCompiler {
         };
         let b = &dev.binding;
         let ctx = Ctx {
-            heap_push: b.heap.map(|h| h.max_push_data),
+            heap_push: b.heap.filter(|_| heap).map(|h| h.max_push_data),
             push_descriptors: dev.push_descriptor.as_ref().and(b.max_push_descriptors),
             partially_bound: b.indexing.partially_bound,
             sampled_update_after_bind: b.indexing.sampled_image_update_after_bind,

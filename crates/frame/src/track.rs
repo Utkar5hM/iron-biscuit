@@ -62,6 +62,19 @@ fn bit(queue: QueueId) -> u8 {
     1 << queue.index()
 }
 
+/// True when `queue` skips an exposed entry whose waiter mask is `waited`: it waited for it itself (spec 19 F4). With
+/// the third-queue plant armed (feature `fault-injection`), the baseline two-queue rule instead: skipped by every
+/// queue once any queue waited.
+fn hidden(waited: u8, queue: QueueId) -> bool {
+    let own = waited & bit(queue) != 0;
+    #[cfg(feature = "fault-injection")]
+    if !own && waited != 0 && crate::fault::armed(crate::fault::Fault::ThirdQueue) {
+        crate::fault::hit(crate::fault::Fault::ThirdQueue);
+        return true;
+    }
+    own
+}
+
 /// How a command accesses a range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
@@ -771,7 +784,7 @@ impl SlotWriters {
             let st = &self.queues[q.index()];
             let reads = if write { st.exposed_reads.get(&slot) } else { None };
             for e in [st.exposed_writes.get(&slot), reads].into_iter().flatten() {
-                if e.page != Some(page) && e.waited & bit(queue) == 0 {
+                if e.page != Some(page) && !hidden(e.waited, queue) {
                     wait = wait.after(Point { queue: q, value: e.value });
                 }
             }
@@ -786,7 +799,7 @@ impl SlotWriters {
         for q in queues().filter(|&q| q != queue) {
             let w = &self.queues[q.index()].window;
             for e in [w.exposed_write, w.exposed_read.filter(|_| write)].into_iter().flatten() {
-                if e.waited & bit(queue) == 0 {
+                if !hidden(e.waited, queue) {
                     wait = wait.after(Point { queue: q, value: e.value });
                 }
             }
@@ -802,7 +815,7 @@ impl SlotWriters {
         for q in queues().filter(|&q| q != queue) {
             let st = &self.queues[q.index()];
             let reads = st.exposed_reads.values().filter(|_| write);
-            let value = st.exposed_writes.values().chain(reads).filter(|e| e.waited & bit(queue) == 0).map(|e| e.value).max().unwrap_or(0);
+            let value = st.exposed_writes.values().chain(reads).filter(|e| !hidden(e.waited, queue)).map(|e| e.value).max().unwrap_or(0);
             wait = wait.after(Point { queue: q, value });
         }
         wait

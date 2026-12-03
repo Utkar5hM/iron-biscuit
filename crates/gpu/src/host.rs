@@ -1,7 +1,8 @@
 //! Placement `H` (spec 19 G3): a buffer over imported host pages (`VK_EXT_external_memory_host` **[A]**,
 //! `minImportedHostPointerAlignment` measured in spec 05 **[M]**). The guest's UPLOAD and READBACK heaps are views of
 //! the Slice 6 window whose CPU pages the GPU reads and writes in place: no copy, no write ring. The pages stay owned
-//! by the caller and must outlive the buffer; nothing here frees them.
+//! by the caller and must outlive the buffer; nothing here frees them. The import is `HOST_COHERENT` or refused:
+//! nothing flushes or invalidates the guest's direct accesses (**[A]** Vulkan 1.4 host access to device memory).
 
 use crate::caps::pick;
 use crate::device::{Device, Error, Result};
@@ -39,17 +40,24 @@ impl HostBuffer {
         unsafe { (ext.fp().get_memory_host_pointer_properties_ext)(ext.device(), handle, ptr.cast(), &mut props) }.result()?;
         let d = &dev.device;
         let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle);
-        let info = vk::BufferCreateInfo::default().size(bytes).usage(crate::memory::usage()).push_next(&mut external);
+        // Every guest queue reads UPLOAD and writes READBACK with no ownership transfer: `CONCURRENT` over their
+        // families when there are several.
+        let (families, n) = dev.guest_families();
+        let mut info = vk::BufferCreateInfo::default().size(bytes).usage(crate::memory::usage()).push_next(&mut external);
+        if n > 1 {
+            info = info.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&families[..n]);
+        }
         // SAFETY: valid create info; destroyed below on failure or by `destroy`.
         let buffer = unsafe { d.create_buffer(&info, None)? };
         // SAFETY: live buffer.
         let req = unsafe { d.get_buffer_memory_requirements(buffer) };
         let hv = vk::MemoryPropertyFlags::HOST_VISIBLE;
         let bits = req.memory_type_bits & props.memory_type_bits;
-        let Some(ty) = pick(&dev.memory, bits, &[(hv | vk::MemoryPropertyFlags::HOST_COHERENT, vk::MemoryPropertyFlags::empty()), (hv, vk::MemoryPropertyFlags::empty())]) else {
+        // Coherent only: the guest reads and writes these pages directly, with no flush or invalidate to place.
+        let Some(ty) = pick(&dev.memory, bits, &[(hv | vk::MemoryPropertyFlags::HOST_COHERENT, vk::MemoryPropertyFlags::empty())]) else {
             // SAFETY: unused buffer.
             unsafe { d.destroy_buffer(buffer, None) };
-            return Err(Error::Invalid("no host-visible memory type accepts the imported pointer"));
+            return Err(Error::Invalid("no host-coherent memory type accepts the imported pointer"));
         };
         let mut import = vk::ImportMemoryHostPointerInfoEXT::default().handle_type(handle).host_pointer(ptr.cast());
         let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);

@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 ash.workspace = true
 biscuit-d3d12 = { path = "../../crates/d3d12" }
+biscuit-frame = { path = "../../crates/frame", features = ["fault-injection"] }
 biscuit-gpu = { path = "../../crates/gpu" }
 biscuit-guests = { path = "../guests" }
 biscuit-os = { path = "../../crates/os" }

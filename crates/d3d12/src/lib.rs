@@ -102,7 +102,8 @@ pub fn install(dev: Device, xmem: Arc<Xmem>, cfg: Config) -> Result<(), InstallE
             RootBackend::Heap => Descriptors::Heap(Box::new(DescriptorHeaps::new(&dev, cfg.resource_heap_bytes, cfg.sampler_heap_bytes)?)),
             RootBackend::Push => Descriptors::Push(Box::new(PushImages::new(&dev)?)),
         };
-        let compiler = PipelineCompiler::new(&dev, cfg.l2_dir.as_deref(), cfg.workers)?;
+        // The configured backend, not the device's capability: `Push` on a heap-capable device plans push layouts.
+        let compiler = PipelineCompiler::with_heap(&dev, cfg.l2_dir.as_deref(), cfg.workers, cfg.backend == RootBackend::Heap)?;
         Ok((owner, desc, compiler))
     })();
     let (owner, desc, compiler) = match built {
