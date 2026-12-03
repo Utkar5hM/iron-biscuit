@@ -1427,7 +1427,8 @@ mod tests {
             std::thread::spawn(move || e.stop())
         };
         assert_eq!(e.wait(queued[0]), PipelineState::Failed(CANCELLED), "queued work is cancelled before the join");
-        assert_eq!(e.poll(queued[1]), PipelineState::Failed(CANCELLED));
+        // `stop` cancels queued jobs one by one, so the second is awaited too (polling it raced under load).
+        assert_eq!(e.wait(queued[1]), PipelineState::Failed(CANCELLED));
         assert_eq!(e.poll(first), PipelineState::Pending, "in flight");
         e.shared.backend.release();
         assert!(stopper.join().is_ok());
