@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 mod alloc;
-pub use alloc::{Allocator, create_allocator};
+pub use alloc::{ALLOC_BUFFERS, Allocator, create_allocator};
 
 /// Most image and `H` uses one list records (beyond them the list is `E_OUTOFMEMORY`).
 pub const MAX_EXT: usize = 512;
@@ -89,6 +89,8 @@ pub struct Rec {
     pub generation: u64,
     cb: vk::CommandBuffer,
     rendering: bool,
+    /// A render pass instance of this recording ended: the next one's loads wait for its stores.
+    ended: bool,
     gfx: Bind,
     cmp: Bind,
     pso: *const Com<Pso>,
@@ -110,8 +112,9 @@ impl Rec {
         Self {
             alloc: std::ptr::null(),
             rl: RecordList::with_caps(caps),
-            segs: Vec::with_capacity(caps.cuts as usize + 1),
-            heads: Vec::with_capacity(caps.cuts as usize + 1),
+            // One allocator buffer per segment: never more than `ALLOC_BUFFERS`, so these never grow.
+            segs: Vec::with_capacity(ALLOC_BUFFERS as usize),
+            heads: Vec::with_capacity(ALLOC_BUFFERS as usize),
             ext: Vec::with_capacity(MAX_EXT),
             desc_heap: Vec::with_capacity(caps.descs as usize),
             heaps: [std::ptr::null(); MAX_LIST_HEAPS],
@@ -121,6 +124,7 @@ impl Rec {
             generation: 0,
             cb: vk::CommandBuffer::null(),
             rendering: false,
+            ended: false,
             gfx: Bind::new(),
             cmp: Bind::new(),
             pso: std::ptr::null(),
@@ -150,6 +154,7 @@ impl Rec {
         self.closed = false;
         self.cb = vk::CommandBuffer::null();
         self.rendering = false;
+        self.ended = false;
         self.gfx = Bind::new();
         self.cmp = Bind::new();
         self.pso = std::ptr::null();
@@ -177,12 +182,15 @@ impl Rec {
         }
     }
 
-    /// Drops the list's allocator reference and recording claim.
+    /// Drops the list's allocator reference, and its recording claim while it holds one: `Close` already gave the
+    /// claim back, and another list may hold it now.
     fn drop_alloc(&mut self) {
         let a = std::mem::replace(&mut self.alloc, std::ptr::null());
         // SAFETY: the list's own reference.
         if let Some(a) = unsafe { a.as_ref() } {
-            a.body.recording.store(false, Ordering::Release);
+            if !self.closed {
+                a.body.recording.store(false, Ordering::Release);
+            }
             // SAFETY: we own that reference and drop it here.
             unsafe { a.release() };
         }
@@ -410,6 +418,7 @@ fn end_rendering(l: &List, rec: &mut Rec) {
         // SAFETY: a render pass instance begun on this buffer by `ensure_rendering`.
         unsafe { l.rt.dev.device.cmd_end_rendering(rec.cb) };
         rec.rendering = false;
+        rec.ended = true;
     }
 }
 
@@ -462,6 +471,29 @@ fn ensure_rendering(l: &List, rec: &mut Rec) -> bool {
         None => None,
     };
     let Some(extent) = extent else { return false };
+    if std::mem::take(&mut rec.ended) {
+        // Two dynamic rendering instances have no implicit dependency ([A] Vulkan 1.4): the earlier stores (in an
+        // earlier segment after a cut, whether or not the owner places an alias barrier) precede these loads.
+        let mut b = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+            .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+            .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_READ | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE); 2];
+        let fragment_tests = vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS;
+        let ds = vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE;
+        b[1] = vk::MemoryBarrier2::default()
+            .src_stage_mask(fragment_tests)
+            .src_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+            .dst_stage_mask(fragment_tests)
+            .dst_access_mask(ds);
+        let b = match (rec.n_rtv > 0, depth.is_some()) {
+            (true, true) => &b[..],
+            (true, false) => &b[..1],
+            (false, _) => &b[1..],
+        };
+        // SAFETY: recording outside rendering.
+        unsafe { l.rt.dev.device.cmd_pipeline_barrier2(rec.cb, &vk::DependencyInfo::default().memory_barriers(b)) };
+    }
     let mut info = vk::RenderingInfo::default()
         .render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent })
         .layer_count(1)

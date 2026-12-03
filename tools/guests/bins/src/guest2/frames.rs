@@ -450,7 +450,7 @@ fn kernel(s: &State, which: usize, tables: &[u32], v: u32, armed: bool) -> Resul
     Ok(())
 }
 
-fn compute_work(s: &State, v: u32, armed: bool) -> Result<(), Failed> {
+fn compute_work(s: &State, v: u32, armed: bool, first: bool) -> Result<(), Failed> {
     hr!(d3d::reset_allocator(s.alloc_compute));
     // The alias view is published before the first compute submission of the frame.
     publish_view(s, Stream::PublishFirst, v)?;
@@ -468,8 +468,9 @@ fn compute_work(s: &State, v: u32, armed: bool) -> Result<(), Failed> {
     kernel(s, 3, &[T_PUBLISH_1], v, armed)?;
     publish_view(s, Stream::PublishSecond, v)?;
     kernel(s, 4, &[T_PUBLISH_2], v, armed)?;
-    // Written through one alias, read through the other, no guest barrier: the owner places it.
-    kernel(s, 5, &[T_ALIAS_WRITE, T_ALIAS_READ], v, armed)
+    // Written through one alias, read through the other, no guest barrier: the owner places it. The aliased read
+    // cuts a segment, so this list is armed from its first use (the allocator's buffers exist before any recording).
+    kernel(s, 5, &[T_ALIAS_WRITE, T_ALIAS_READ], v, armed || first)
 }
 
 fn direct_work(s: &State, frame: u32, value: u64) -> Result<(), Failed> {
@@ -519,7 +520,7 @@ fn one_frame(h: &Host2, s: &State, frame: u32) -> Result<bool, Failed> {
     submit(s.qy, &[s.copy]);
     hr!(d3d::signal(s.qy, s.fy, value));
     hr!(d3d::wait(s.qc, s.fy, value));
-    compute_work(s, v, frame >= WARM)?;
+    compute_work(s, v, frame >= WARM, frame == 0)?;
     hr!(d3d::signal(s.qc, s.fc, value));
     hr!(d3d::wait(s.qd, s.fc, value));
     direct_work(s, frame, value)?;
@@ -609,11 +610,45 @@ fn probe_sampler(device: Obj) -> Result<(), Failed> {
     Ok(())
 }
 
+/// First use, armed: resetting a closed list while another list of the same allocator records is refused (the closed
+/// list gave its claim back and must not release the recorder's), and the allocator's preallocated command buffers
+/// end in a refusal, never a grow.
+fn probe_lists(device: Obj) -> Result<(), Failed> {
+    const E_INVALIDARG: i32 = 0x8007_0057_u32 as i32;
+    const E_OUTOFMEMORY: i32 = 0x8007_000E_u32 as i32;
+    let (mut a, mut closed, mut open) = (null_mut(), null_mut(), null_mut());
+    hr!(d3d::create_allocator(device, d3d::COPY, &mut a));
+    hr!(d3d::create_list(device, d3d::COPY, a, &mut closed));
+    hr!(d3d::close(closed));
+    hr!(d3d::create_list(device, d3d::COPY, a, &mut open));
+    probe(true);
+    let stolen = d3d::reset(closed, a);
+    let done = d3d::close(open);
+    let mut refused = 0;
+    for _ in 0..1024 {
+        refused = d3d::reset(open, a);
+        if refused != 0 || d3d::close(open) != 0 {
+            break;
+        }
+    }
+    let reset = d3d::reset_allocator(a);
+    probe(false);
+    for o in [closed, open, a] {
+        d3d::release(o);
+    }
+    ensure!(stolen == E_INVALIDARG);
+    hr!(done);
+    ensure!(refused == E_OUTOFMEMORY);
+    hr!(reset);
+    Ok(())
+}
+
 pub fn run(h: &Host2) -> Result<(), Failed> {
     // SAFETY: no recording thread exists yet: this thread has exclusive access to `STATE`.
     let s = unsafe { &mut *STATE.get() };
     create_objects(s)?;
     probe_sampler(s.device)?;
+    probe_lists(s.device)?;
     let compiled_from = qpc();
     create_pipelines(s)?;
     if h.flags & FLAG_PRESENT != 0 {

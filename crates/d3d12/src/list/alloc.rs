@@ -16,6 +16,10 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+/// Command buffers one allocator holds, allocated with it: every segment of every list recorded on it between two
+/// `Reset`s takes one, and one more is `E_OUTOFMEMORY` (never a grow on a recording thread).
+pub const ALLOC_BUFFERS: u32 = 64;
+
 /// `ID3D12CommandAllocator`.
 pub struct Allocator {
     /// The runtime.
@@ -41,19 +45,13 @@ pub struct Allocator {
 unsafe impl Sync for Allocator {}
 
 impl Allocator {
-    /// A command buffer from the pool (reused after `Reset`), begun. No `ONE_TIME_SUBMIT`: a closed list may execute
-    /// again once its previous execution completed ([A] PC).
+    /// A preallocated command buffer (reused after `Reset`), begun; `None` once all [`ALLOC_BUFFERS`] are taken. No
+    /// `ONE_TIME_SUBMIT`: a closed list may execute again once its previous execution completed ([A] PC).
     pub(crate) fn take(&self) -> Option<vk::CommandBuffer> {
         // SAFETY: the caller is the thread that holds `recording` (see the `Sync` note).
         let (free, used) = unsafe { &mut *self.cbs.get() };
-        let cb = match free.pop() {
-            Some(cb) => cb,
-            None => {
-                let info = vk::CommandBufferAllocateInfo::default().command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1);
-                // SAFETY: the pool is live and externally synchronized by the `recording` flag.
-                unsafe { self.rt.dev.device.allocate_command_buffers(&info) }.ok()?.pop()?
-            }
-        };
+        let cb = free.pop()?;
+        // Within capacity: `free` and `used` partition the `ALLOC_BUFFERS` buffers.
         used.push(cb);
         // SAFETY: a buffer of this pool in the initial state (fresh or after a pool reset).
         unsafe { self.rt.dev.device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()) }.ok()?;
@@ -142,12 +140,19 @@ pub fn create_allocator(rt: &Arc<Runtime>, kind: GuestQueue) -> Result<*mut c_vo
     let info = vk::CommandPoolCreateInfo::default().queue_family_index(family);
     // SAFETY: valid create info; destroyed by `Drop`.
     let pool = unsafe { rt.dev.device.create_command_pool(&info, None) }.map_err(|_| E_OUTOFMEMORY)?;
+    let info = vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(ALLOC_BUFFERS);
+    // SAFETY: a live pool of this device, not shared yet. The vector holds all `ALLOC_BUFFERS` (`Reset` refills it).
+    let Ok(free) = (unsafe { rt.dev.device.allocate_command_buffers(&info) }) else {
+        // SAFETY: nothing was allocated from it.
+        unsafe { rt.dev.device.destroy_command_pool(pool, None) };
+        return Err(E_OUTOFMEMORY);
+    };
     Ok(Com::create(Allocator {
         rt: rt.clone(),
         kind,
         pool,
         recording: AtomicBool::new(false),
-        cbs: UnsafeCell::new((Vec::new(), Vec::new())),
+        cbs: UnsafeCell::new((free, Vec::with_capacity(ALLOC_BUFFERS as usize))),
         last: Default::default(),
         generation: AtomicU64::new(0),
         resetting: AtomicBool::new(false),
