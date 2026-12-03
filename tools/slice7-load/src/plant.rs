@@ -2,6 +2,10 @@
 //! for the commands below. It is installed only for validated runs and the two plants that act on Vulkan commands;
 //! the production (layers-off) runs use the loader's table untouched and never wait on the host.
 //!
+//! It also feeds the independent causal trackers (`causal.rs`: cross-alias order and descriptor identity in flight):
+//! sparse binds, buffer copies, push descriptors (`vkCmdPushDescriptorSetKHR`), heap descriptor writes
+//! (`vkWriteResourceDescriptorsEXT`), timeline queries and submissions, each observed as the runtime issued it.
+//!
 //! Validation-only bind settling (`--validate`): synchronization validation does not model signals of sparse binds
 //! (`vkQueueBindSparse`), so a batch that waits a bind epoch would stay unresolved in its model together with every
 //! batch ordered after it, and hazards would go unreported [M] (Stage 7C). Each bind is followed by a host wait on the
@@ -25,10 +29,11 @@
 //! carried a barrier either: the flagged head then runs unordered against every command since the batch started. A
 //! flagged head right after `pre` is excluded (its conflict is with an earlier batch, which `pre` orders).
 
+use crate::causal;
 use crate::cli::Plant;
 use ash::vk;
 use ash::vk::Handle;
-use biscuit_gpu::Device;
+use biscuit_gpu::{Device, ext};
 use std::ffi::{CStr, c_char};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -41,8 +46,17 @@ struct Originals {
     bind: vk::PFN_vkQueueBindSparse,
     wait: vk::PFN_vkWaitSemaphores,
     submit: vk::PFN_vkQueueSubmit2,
+    copy: vk::PFN_vkCmdCopyBuffer,
+    counter: vk::PFN_vkGetSemaphoreCounterValue,
+    gdpa: vk::PFN_vkGetDeviceProcAddr,
     device: vk::Device,
 }
+
+type PushSet = vk::PFN_vkCmdPushDescriptorSetKHR;
+type WriteResources = unsafe extern "system" fn(vk::Device, u32, *const ext::ResourceDescriptorInfo, *const ext::HostAddressRange) -> vk::Result;
+
+static PUSH: OnceLock<PushSet> = OnceLock::new();
+static WRITE: OnceLock<WriteResources> = OnceLock::new();
 
 static ORIGINALS: OnceLock<Originals> = OnceLock::new();
 static SKIP_ALIAS: AtomicBool = AtomicBool::new(false);
@@ -127,6 +141,13 @@ unsafe extern "system" fn submit(queue: vk::Queue, n: u32, infos: *const vk::Sub
     }
     // SAFETY: the Vulkan contract: `n` readable submit infos.
     let infos = unsafe { std::slice::from_raw_parts(infos, n as usize) };
+    for i in infos {
+        // SAFETY: as above: a non-empty info's first command buffer.
+        let leading = i.command_buffer_info_count > 0 && forwarded(unsafe { (*i.p_command_buffer_infos).command_buffer }.as_raw()) > 0;
+        // The runtime's own waits, before any settled bind wait is removed below.
+        // SAFETY: as above.
+        unsafe { causal::submitted(queue, i, leading) };
+    }
     {
         let alias = ALIAS_BUFFERS.lock().unwrap_or_else(PoisonError::into_inner);
         for i in infos {
@@ -154,7 +175,14 @@ unsafe extern "system" fn bind(queue: vk::Queue, n: u32, infos: *const vk::BindS
     let Some(o) = ORIGINALS.get() else { return vk::Result::ERROR_UNKNOWN };
     // SAFETY: the caller's own arguments.
     let r = unsafe { (o.bind)(queue, n, infos, fence) };
-    if r != vk::Result::SUCCESS || !SETTLE_BINDS.load(Ordering::Relaxed) {
+    if r != vk::Result::SUCCESS {
+        return r;
+    }
+    for k in 0..n as usize {
+        // SAFETY: the Vulkan contract: `n` readable bind infos.
+        unsafe { causal::bound(&*infos.add(k)) };
+    }
+    if !SETTLE_BINDS.load(Ordering::Relaxed) {
         return r;
     }
     for k in 0..n as usize {
@@ -198,6 +226,7 @@ unsafe extern "system" fn begin(cb: vk::CommandBuffer, info: *const vk::CommandB
     if let Some(c) = mark(cb.as_raw()) {
         c.store(0, Ordering::Release);
     }
+    causal::begin_commands(cb);
     let Some(o) = ORIGINALS.get() else { return vk::Result::ERROR_UNKNOWN };
     // SAFETY: the caller's own arguments.
     unsafe { (o.begin)(cb, info) }
@@ -236,6 +265,93 @@ unsafe extern "system" fn barrier(cb: vk::CommandBuffer, info: *const vk::Depend
     }
 }
 
+unsafe extern "system" fn copy(cb: vk::CommandBuffer, src: vk::Buffer, dst: vk::Buffer, n: u32, regions: *const vk::BufferCopy) {
+    if n > 0 {
+        // SAFETY: the Vulkan contract: `n` readable regions.
+        causal::copy(cb, src, dst, unsafe { std::slice::from_raw_parts(regions, n as usize) });
+    }
+    if let Some(o) = ORIGINALS.get() {
+        // SAFETY: the caller's own arguments.
+        unsafe { (o.copy)(cb, src, dst, n, regions) };
+    }
+}
+
+unsafe extern "system" fn counter(device: vk::Device, semaphore: vk::Semaphore, value: *mut u64) -> vk::Result {
+    let Some(o) = ORIGINALS.get() else { return vk::Result::ERROR_UNKNOWN };
+    // SAFETY: the caller's own arguments.
+    let r = unsafe { (o.counter)(device, semaphore, value) };
+    if r == vk::Result::SUCCESS {
+        // SAFETY: the successful query wrote `value`.
+        causal::observed(semaphore, unsafe { *value });
+    }
+    r
+}
+
+unsafe extern "system" fn push_set(cb: vk::CommandBuffer, point: vk::PipelineBindPoint, layout: vk::PipelineLayout, set: u32, n: u32, writes: *const vk::WriteDescriptorSet<'_>) {
+    for k in 0..n as usize {
+        // SAFETY: the Vulkan contract: `n` readable writes.
+        let w = unsafe { &*writes.add(k) };
+        if w.descriptor_type == vk::DescriptorType::STORAGE_BUFFER && !w.p_buffer_info.is_null() {
+            for j in 0..w.descriptor_count as usize {
+                // SAFETY: as above: a buffer write holds `descriptor_count` buffer infos.
+                let b = unsafe { *w.p_buffer_info.add(j) };
+                causal::pushed(cb, b.buffer, b.offset);
+            }
+        }
+    }
+    if let Some(f) = PUSH.get() {
+        // SAFETY: the caller's own arguments.
+        unsafe { f(cb, point, layout, set, n, writes) };
+    }
+}
+
+unsafe extern "system" fn write_resources(device: vk::Device, n: u32, infos: *const ext::ResourceDescriptorInfo, ranges: *const ext::HostAddressRange) -> vk::Result {
+    let Some(f) = WRITE.get() else { return vk::Result::ERROR_UNKNOWN };
+    // SAFETY: the caller's own arguments.
+    let r = unsafe { f(device, n, infos, ranges) };
+    if r == vk::Result::SUCCESS {
+        for k in 0..n as usize {
+            // SAFETY: the command's contract: `n` readable destination ranges.
+            causal::descriptor_written(unsafe { (*ranges.add(k)).address } as u64);
+        }
+    }
+    r
+}
+
+/// `vkGetDeviceProcAddr` as `ash` calls it to build the push-descriptor table: the wrapper for the one command.
+unsafe extern "system" fn proc_addr(device: vk::Device, name: *const c_char) -> vk::PFN_vkVoidFunction {
+    // SAFETY: a NUL-terminated command name.
+    if unsafe { CStr::from_ptr(name) } == c"vkCmdPushDescriptorSetKHR" {
+        // SAFETY: the caller casts this back to the named command's signature, which `push_set` has.
+        return Some(unsafe { std::mem::transmute::<PushSet, Raw>(push_set) });
+    }
+    // SAFETY: the loader's own resolver with the caller's arguments.
+    ORIGINALS.get().and_then(|o| unsafe { (o.gdpa)(device, name) })
+}
+
+/// Routes the descriptor commands of both backends through the shim.
+fn wrap_descriptors(dev: &mut Device, find: impl Fn(&CStr) -> Result<Raw, &'static str>) -> Result<(), &'static str> {
+    if dev.push_descriptor.is_some() {
+        // SAFETY: the loader returned it under exactly this name.
+        let real = unsafe { std::mem::transmute::<Raw, PushSet>(find(c"vkCmdPushDescriptorSetKHR")?) };
+        PUSH.set(real).map_err(|_| "a planted device is already armed")?;
+        // SAFETY: only `vkGetDeviceProcAddr` is resolved through this table, and nothing else of it is ever called
+        // (`ash` fills the unresolved entries with stubs that panic).
+        let table = unsafe {
+            ash::Instance::load_with(
+                |name| if name == c"vkGetDeviceProcAddr" { proc_addr as vk::PFN_vkGetDeviceProcAddr as *const _ } else { std::ptr::null() },
+                dev.instance.handle(),
+            )
+        };
+        dev.push_descriptor = Some(ash::khr::push_descriptor::Device::new(&table, &dev.device));
+    }
+    if let Some(fns) = dev.heap_fns.as_mut() {
+        WRITE.set(fns.write_resource_descriptors).map_err(|_| "a planted device is already armed")?;
+        fns.write_resource_descriptors = write_resources;
+    }
+    Ok(())
+}
+
 /// Replaces `dev`'s function table when the run is validated or the plant acts on Vulkan commands. Call before the
 /// frontend takes `dev`; once per process. Returns whether the shim is installed.
 pub fn arm(dev: &mut Device, plant: Option<Plant>, validated: bool) -> Result<bool, &'static str> {
@@ -250,6 +366,7 @@ pub fn arm(dev: &mut Device, plant: Option<Plant>, validated: bool) -> Result<bo
     let (b, p) = (find(c"vkBeginCommandBuffer")?, find(c"vkCmdPipelineBarrier2")?);
     let (s, w) = (find(c"vkQueueBindSparse")?, find(c"vkWaitSemaphores")?);
     let q = find(c"vkQueueSubmit2")?;
+    let (c, v) = (find(c"vkCmdCopyBuffer")?, find(c"vkGetSemaphoreCounterValue")?);
     // SAFETY: the loader returned these under exactly these names, so each has that command's signature.
     let originals = unsafe {
         Originals {
@@ -258,6 +375,9 @@ pub fn arm(dev: &mut Device, plant: Option<Plant>, validated: bool) -> Result<bo
             bind: std::mem::transmute::<Raw, vk::PFN_vkQueueBindSparse>(s),
             wait: std::mem::transmute::<Raw, vk::PFN_vkWaitSemaphores>(w),
             submit: std::mem::transmute::<Raw, vk::PFN_vkQueueSubmit2>(q),
+            copy: std::mem::transmute::<Raw, vk::PFN_vkCmdCopyBuffer>(c),
+            counter: std::mem::transmute::<Raw, vk::PFN_vkGetSemaphoreCounterValue>(v),
+            gdpa,
             device: handle,
         }
     };
@@ -274,11 +394,16 @@ pub fn arm(dev: &mut Device, plant: Option<Plant>, validated: bool) -> Result<bo
             bind as vk::PFN_vkQueueBindSparse as *const _
         } else if name == c"vkQueueSubmit2" {
             submit as vk::PFN_vkQueueSubmit2 as *const _
+        } else if name == c"vkCmdCopyBuffer" {
+            copy as vk::PFN_vkCmdCopyBuffer as *const _
+        } else if name == c"vkGetSemaphoreCounterValue" {
+            counter as vk::PFN_vkGetSemaphoreCounterValue as *const _
         } else {
             get(name.as_ptr()).map_or(std::ptr::null(), |f| f as *const _)
         }
     };
-    // SAFETY: the same device handle; every entry is the loader's own except the four forwarding wrappers above.
+    // SAFETY: the same device handle; every entry is the loader's own except the forwarding wrappers above.
     dev.device = unsafe { ash::Device::load_with(load, handle) };
+    wrap_descriptors(dev, find)?;
     Ok(true)
 }

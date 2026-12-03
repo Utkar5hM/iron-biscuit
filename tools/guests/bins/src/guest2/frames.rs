@@ -16,6 +16,8 @@ const PAGE_NOACCESS: u32 = 1;
 const PAGE_READWRITE: u32 = 4;
 const SEC_COMMIT: u32 = 0x800_0000;
 const WAIT_MS: u32 = 60_000;
+
+mod third;
 /// Frames before the allocation probe is armed (capacities and caches warm up).
 const WARM: u32 = 8;
 
@@ -25,7 +27,8 @@ const UP_SHARED: u64 = 0x2000;
 const UP_X: u64 = 0x4000;
 const UP_Y: u64 = 0x5000;
 const UP_SENTINEL: u64 = 0x6000;
-const UP_BYTES: u64 = 0x7000;
+const UP_SCENE: u64 = 0x7000;
+const UP_BYTES: u64 = 0x8000;
 const REGION: u64 = 4 * REGION_WORDS as u64;
 
 // Shader-visible heap indices: one (input SRV, output UAV) pair per table.
@@ -35,7 +38,6 @@ const T_PUBLISH_1: u32 = 4;
 const T_PUBLISH_2: u32 = 6;
 const T_ALIAS_WRITE: u32 = 8;
 const T_ALIAS_READ: u32 = 10;
-const DESCRIPTORS: u32 = 12;
 
 // `outs[i]`: rename A, rename B, publish 1, publish 2, alias read.
 const OUTS: usize = 5;
@@ -100,6 +102,7 @@ struct State {
     mapped: *const u8,
     present: Obj,
     threads: [Thread; THREADS as usize],
+    third: third::Third,
 }
 
 static STATE: Shared<State> = Shared::new(
@@ -155,10 +158,15 @@ fn handle(s: &State, index: u32) -> u64 {
     s.table + u64::from(index) * s.step
 }
 
+/// Writes the (input SRV, output UAV) pair of `table`, telling the host which identity each index takes.
 fn pair(s: &State, table: u32, input: Obj, first: u64, output: Obj, out_first: u64) {
     let n = REGION_WORDS as u32;
+    note(N_DESC, u64::from(table), d3d::gpu_va(input) + 4 * first);
     d3d::srv(s.device, input, first, n, handle(s, table));
+    note(N_DESC_DONE, u64::from(table), 0);
+    note(N_DESC, u64::from(table + 1), d3d::gpu_va(output) + 4 * out_first);
     d3d::uav(s.device, output, out_first, n, handle(s, table + 1));
+    note(N_DESC_DONE, u64::from(table + 1), 0);
 }
 
 fn list(s: &State, ty: u32, alloc: Obj) -> Result<Obj, Failed> {
@@ -234,6 +242,7 @@ fn create_objects(s: &mut State) -> Result<(), Failed> {
     adopt(s.sections[0], d3d::gpu_va(s.alias[0]))?;
     adopt(s.sections[1], d3d::gpu_va(s.alias[1]))?;
     adopt(s.sections[1], d3d::gpu_va(s.alias[2]))?;
+    s.third = third::create(s)?;
     let at = d3d::VirtualAlloc2(null_mut(), null_mut(), PAGE as usize, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, null_mut(), 0);
     ensure!(!at.is_null());
     s.view = at as u64;
@@ -391,6 +400,7 @@ fn write_upload(s: &State, v: u32) {
         fill(s.up.add(UP_X as usize), n, |i| input(Stream::X, v, i));
         fill(s.up.add(UP_Y as usize), n, |i| input(Stream::Y, v, i));
         fill(s.up.add(UP_SENTINEL as usize), n, |_| SENTINEL);
+        fill(s.up.add(UP_SCENE as usize), n, |i| input(Stream::Scene, v, i));
     }
 }
 
@@ -434,7 +444,9 @@ fn kernel(s: &State, which: usize, tables: &[u32], v: u32, armed: bool) -> Resul
     probe(false);
     hr!(reset);
     hr!(closed);
+    note(N_READS, tables.iter().fold(0, |m, &t| m | 3 << t), 0);
     submit(s.qc, &[l]);
+    note(N_READS_DONE, 0, 0);
     Ok(())
 }
 
@@ -501,6 +513,8 @@ fn one_frame(h: &Host2, s: &State, frame: u32) -> Result<bool, Failed> {
     // Values 0 and 1 are the creation value and the setup signal.
     let value = u64::from(frame) + 2;
     write_upload(s, v);
+    // First, before this frame orders any queue behind another: only the owner's own waits order the scene.
+    third::run(s)?;
     record_copy(s)?;
     submit(s.qy, &[s.copy]);
     hr!(d3d::signal(s.qy, s.fy, value));
@@ -514,6 +528,7 @@ fn one_frame(h: &Host2, s: &State, frame: u32) -> Result<bool, Failed> {
         hr!(d3d::present(s.present, &plane));
     }
     hr!(d3d::block_until(s.fd, value));
+    third::collect(s);
     // SAFETY: the host's callback; the READBACK buffer is mapped for `READBACK_BYTES` and its writer completed.
     Ok(unsafe { (h.frame)(frame, s.mapped, READBACK_BYTES as u64) } == 0)
 }
@@ -549,6 +564,7 @@ fn teardown(s: &State) -> Result<(), Failed> {
     }
     d3d::BiscuitD3D12Shutdown();
     d3d::release(s.present);
+    third::release(&s.third)?;
     for o in s.kernel.into_iter().chain([s.prologue, s.epilogue, s.alloc_compute, s.alloc_direct]) {
         d3d::release(o);
     }

@@ -4,13 +4,17 @@
 //! Vulkan render of the same scene from authored GLSL on the same device and with the kernel's CPU definition.
 //!
 //! Every device runs in its own child process, one at a time, the discrete GPU first. `--validate` (implied by
-//! `--plant-skip-alias-barrier`, `--plant-qfot-drop-release` and `--plant-third-queue`) runs the child under the
-//! Khronos validation layer with synchronization validation. A planted run exits 1 with `PLANT DETECTED`; its clean
-//! twin is the same command without the plant flag. `--plant-third-queue` and `--plant-desc-inplace` arm the
-//! `biscuit-frame` fault switches (F4 waiter mask off, F2 rename off); a plant whose switch never changed an outcome
-//! is `PLANT NOT EXERCISED` (a failure), never a detection. `--plant-desc-inplace` runs the heap backend; a device
-//! without `VK_EXT_descriptor_heap` reports it blocked (exit 4).
+//! `--plant-skip-alias-barrier`, `--plant-qfot-drop-release`, `--plant-third-queue` and `--plant-desc-inplace`) runs
+//! the child under the Khronos validation layer with synchronization validation, behind the device shim and its causal
+//! trackers. A planted run exits 1 with `PLANT DETECTED`; its clean twin is the same command without the plant flag
+//! (plus `--validate`). `--plant-third-queue` and `--plant-desc-inplace` arm the `biscuit-frame` fault switches (F4
+//! waiter mask off, F2 rename off) and are detected only when the switch changed an outcome (else `PLANT NOT
+//! EXERCISED`, a failure) and a tracker or a readback saw the invariant broken. `--plant-desc-inplace` runs either
+//! backend (see `causal.rs` for what the push backend can and cannot show). `--plant-third-queue` needs a COMPUTE host
+//! queue distinct from DIRECT's and COPY's (else blocked, exit 4). `--two-pass` is the persistent cache check.
 
+mod cache;
+mod causal;
 mod cli;
 mod host;
 mod native;
@@ -23,7 +27,7 @@ use ash::vk;
 use biscuit_d3d12::rt::Config;
 use biscuit_frame::fault::{self, Fault};
 use biscuit_gpu::heap::root::RootBackend;
-use biscuit_gpu::{Candidate, Choice, Device, Window};
+use biscuit_gpu::{Candidate, Choice, Device, GuestQueue, Window};
 use biscuit_guests::GUEST2_EXE;
 use biscuit_guests::slice7::*;
 use biscuit_os::{BasePolicy, LoadOptions, Process, ProcessOptions, TRAP_EXIT, Xmem, XmemConfig, clear_xmem, install_xmem};
@@ -101,14 +105,14 @@ impl Drop for Engine {
     }
 }
 
-fn config(dev: &Device, args: &Args, work: &std::path::Path) -> Res<Config> {
+fn config(dev: &Device, args: &Args, caches: &std::path::Path) -> Res<Config> {
     let heap = dev.binding.heap;
-    let backend = match (args.backend, args.plant) {
-        (Backend::Push, _) => RootBackend::Push,
-        (Backend::Heap, _) if heap.is_none() => return Err("this device has no VK_EXT_descriptor_heap".into()),
-        (Backend::Heap, _) => RootBackend::Heap,
-        (Backend::Auto, _) if heap.is_some() => RootBackend::Heap,
-        (Backend::Auto, _) => RootBackend::Push,
+    let backend = match args.backend {
+        Backend::Push => RootBackend::Push,
+        Backend::Heap if heap.is_none() => return Err("this device has no VK_EXT_descriptor_heap".into()),
+        Backend::Heap => RootBackend::Heap,
+        Backend::Auto if heap.is_some() => RootBackend::Heap,
+        Backend::Auto => RootBackend::Push,
     };
     let (mut resource, mut sampler) = (0, 0);
     if let Some(c) = heap {
@@ -117,8 +121,8 @@ fn config(dev: &Device, args: &Args, work: &std::path::Path) -> Res<Config> {
     }
     Ok(Config {
         backend,
-        l1_dir: work.join("l1"),
-        l2_dir: Some(work.join("l2")),
+        l1_dir: caches.to_path_buf(),
+        l2_dir: Some(caches.to_path_buf()),
         workers: 2,
         resource_heap_bytes: resource,
         sampler_heap_bytes: sampler,
@@ -165,22 +169,26 @@ fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8
         Some(w) => unsafe { Device::new_presenting(Choice::Uuid(c.uuid), Window::Win32 { hinstance: w.hinstance(), hwnd: w.hwnd() }) }?,
         None => Device::new(Choice::Uuid(c.uuid))?,
     };
-    if args.plant == Some(Plant::DescInPlace) && dev.binding.heap.is_none() {
-        println!("plant-desc-inplace: BLOCKED, this device has no VK_EXT_descriptor_heap (only the heap backend renames slots)");
+    let [direct, compute, copy] = [GuestQueue::Direct, GuestQueue::Compute, GuestQueue::Copy].map(|k| dev.guest_queue(k));
+    // The third-queue scene's observer (COMPUTE) is unordered with the other two only on a host queue of its own.
+    let third_observer = compute.queue != direct.queue && compute.queue != copy.queue;
+    if args.plant == Some(Plant::ThirdQueue) && !third_observer {
+        println!("plant-third-queue: BLOCKED, the COMPUTE guest queue shares its host queue with DIRECT or COPY");
         return Ok(Outcome::Blocked);
     }
-    let cfg = config(&dev, args, work)?;
+    let run_cache = cache::from_env();
+    let caches = run_cache.as_ref().map_or_else(|| work.join("cache"), |(dir, _)| dir.clone());
+    let cfg = config(&dev, args, &caches)?;
+    let push = cfg.backend == RootBackend::Push;
     let coherency = dev.coherency();
     println!(
-        "device: {} ({}); backend {:?}; coherency: device reports {coherency:?}, guest-view publishes are staged on every device; queue families DIRECT {} COMPUTE {} COPY {}",
-        dev.name,
-        dev.driver,
-        cfg.backend,
-        dev.guest_queue(biscuit_gpu::GuestQueue::Direct).family,
-        dev.guest_queue(biscuit_gpu::GuestQueue::Compute).family,
-        dev.guest_queue(biscuit_gpu::GuestQueue::Copy).family,
+        "device: {} ({}); backend {:?}; coherency: device reports {coherency:?}, guest-view publishes are staged on every device; queue families DIRECT {} COMPUTE {} COPY {}; COMPUTE host queue of its own {third_observer}",
+        dev.name, dev.driver, cfg.backend, direct.family, compute.family, copy.family,
     );
     let shimmed = plant::arm(&mut dev, args.plant, args.validate)?;
+    if shimmed {
+        causal::begin(xmem.base(), push.then_some(DESCRIPTORS))?;
+    }
     if let Some(f) = switch {
         fault::arm(f, true);
     }
@@ -199,6 +207,7 @@ fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8
         entry(&table)
     };
     let (log, allocs, regions) = host::finish();
+    let trace = causal::finish();
     let report = biscuit_d3d12::uninstall().ok_or("no runtime to uninstall")?;
     let hits = switch.map(|f| {
         fault::arm(f, false);
@@ -214,6 +223,10 @@ fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8
     println!("guest2: result {code}, checks {:?}, HRESULT failures {:?}", log.result, log.hresults);
     println!("frames: {} of {frames} compared, {} differ{}", log.frames, log.wrong_frames, log.first_wrong.as_ref().map_or(String::new(), |w| format!(" ({w})")));
     println!("frontend: {report:?}");
+    println!(
+        "runtime: presents {} presents_dropped {} fatal {}; readback_lists {} (the guest's own parity copies: epilogue and the two third-queue readers; the runtime reads nothing back); teardown {:?}",
+        report.presents, report.presents_dropped, report.fatal, report.readback_lists, report.teardown
+    );
     println!("recording and descriptor paths: {allocs} Rust allocations in {regions} armed regions");
     let (binds, bind_fails) = plant::settled();
     let hazards = plant::hazards();
@@ -228,6 +241,26 @@ fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8
     }
     println!("window records at exit: views {} placeholders {} sections {} pending binds {}; traps {} probes {}", books.views, books.placeholders, books.sections, books.pending_binds, process.traps(), process.probes());
     telemetry(&log);
+    let storage = if push { "mirror slot offsets" } else { "driver descriptor addresses" };
+    if let Some((alias, desc, overflow)) = &trace {
+        println!(
+            "alias tracker: {} cross-queue accesses through another address checked, {} unordered{}",
+            alias.checked,
+            alias.violations,
+            alias.first.as_ref().map_or(String::new(), |f| format!(" (first: {f})"))
+        );
+        println!(
+            "descriptor tracker ({storage}): {} index reads pinned, {} identity changes in flight, {} writes into storage in flight, recorded pushes confirmed {} unconfirmed {}, unattributed {}, overflow {overflow}{}",
+            desc.reads,
+            desc.mutations,
+            desc.violations,
+            desc.confirmed,
+            desc.unconfirmed,
+            desc.unattributed,
+            desc.first.as_ref().map_or(String::new(), |f| format!(" (first: {f})"))
+        );
+    }
+    let (alias, desc, overflow) = trace.unwrap_or_default();
 
     if let Some(p) = args.plant {
         if matches!(p, Plant::SkipAliasBarrier | Plant::QfotDropRelease) {
@@ -238,7 +271,12 @@ fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8
             }
         }
         if let Some(n) = hits {
-            println!("{}: the fault switch changed {n} outcomes ({})", p.name(), if p == Plant::ThirdQueue { "foreign waits skipped" } else { "in-flight slots rewritten in place" });
+            let what = match p {
+                Plant::ThirdQueue => "foreign waits skipped by the production tracker",
+                _ if push => "in-flight slots rewritten in place by the mirror table; production push takes no slot",
+                _ => "in-flight slots rewritten in place by the production table",
+            };
+            println!("{}: the fault switch changed {n} outcomes ({what})", p.name());
             if n == 0 {
                 println!("{}: PLANT NOT EXERCISED", p.name());
                 return Ok(Outcome::Fail);
@@ -248,9 +286,26 @@ fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8
             println!("{}: {} publishes accepted and dropped", p.name(), log.dropped_publishes);
         }
         let parity = if log.wrong_frames > 0 { "differs from the native render" } else { "is byte exact with the native render" };
-        // SyncVal cannot see cross-alias hazards in the sparse window: the causal detector is this plant's evidence.
-        let causal = p == Plant::SkipAliasBarrier && hazards.is_some_and(|n| n > 0);
-        let seen = log.wrong_frames > 0 || causal;
+        if p == Plant::DescInPlace && push && log.wrong_frames > 0 {
+            println!("{}: push descriptors are snapshots, so no byte may differ: unexpected failure", p.name());
+            return Ok(Outcome::Fail);
+        }
+        // SyncVal cannot see cross-alias hazards in the sparse window, nor a descriptor mutated in flight: the causal
+        // trackers are the evidence of those plants.
+        let causal = match p {
+            Plant::SkipAliasBarrier => hazards.is_some_and(|n| n > 0),
+            Plant::ThirdQueue => !overflow && alias.violations > 0,
+            Plant::DescInPlace => !overflow && desc.violations > 0 && desc.mutations > 0 && desc.unattributed == 0 && (!push || (desc.confirmed > 0 && desc.unconfirmed == 0)),
+            _ => false,
+        };
+        let seen = match p {
+            Plant::ThirdQueue => {
+                println!("{}: observer region differs in {} frames", p.name(), log.observer_wrong);
+                causal || log.observer_wrong > 0
+            }
+            Plant::DescInPlace => causal,
+            _ => log.wrong_frames > 0 || causal,
+        };
         println!("{}: readback {parity}; causal detector {causal}: {}", p.name(), if seen { "PLANT DETECTED" } else { "PLANT NOT DETECTED by readback or causal detector" });
         return Ok(if seen { Outcome::Detected } else { Outcome::NotDetected });
     }
@@ -264,12 +319,30 @@ fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8
     expect(log.frames == frames && log.wrong_frames == 0, "not every frame was byte exact");
     expect(report.lists_refused == 0 && report.refused_calls == 0, "the frontend refused a list or a call");
     expect(report.presents == if args.swapchain { u64::from(frames) } else { 0 }, "present count");
+    expect(args.swapchain || report.presents_dropped == 0, "the offscreen twin dropped a present");
+    expect(report.fatal == 0, "a fatal Vulkan failure");
+    expect(report.submit_waits == 0 && report.record_locks == 0, "a CPU wait in submission or a lock in recording");
+    expect(report.calls_skipped == 0 && report.unsignalled_waits == 0, "a recording call was skipped or a queue wait refused");
+    expect(report.readback_lists == u64::from(frames) * READBACK_LISTS, "a readback list beyond the guest's own parity copies");
+    let t = report.teardown;
+    expect(t.destroyed && t.objects == 0 && t.queues == 0 && t.slot_tables == 0 && t.images == 0 && t.ring_bytes == 0, "uninstall left host objects behind");
     expect(allocs == 0, "the recording or descriptor path allocated");
     expect(frames <= 8 || regions > 0, "the allocation probe never armed");
     expect(books.views == 0 && books.placeholders == 0 && books.sections == 0 && books.pending_binds == 0, "window records leaked");
     expect(process.traps() == 0 && process.probes() == 0, "a loader trap or probe");
     expect(bind_fails == 0, "a validation-only bind wait did not complete");
     expect(!shimmed || hazards == Some(0), "the causal alias detector saw an unordered cross-alias head (or overflowed)");
+    if shimmed {
+        expect(!overflow, "a causal tracker overflowed: its counts are unknown");
+        expect(alias.violations == 0, "the alias tracker saw an unordered cross-alias access");
+        expect(!third_observer || alias.checked >= u64::from(log.frames), "the alias tracker did not check every frame's observer");
+        expect(desc.violations == 0 && desc.unattributed == 0, "the descriptor tracker saw storage rewritten in flight (or lost a write)");
+        expect(desc.mutations > 0, "no descriptor identity changed while a reader was in flight");
+        expect(!push || (desc.confirmed > 0 && desc.unconfirmed == 0), "the recorded pushes did not hold the declared identities");
+    }
+    if let Some((_, pass)) = &run_cache {
+        problems.extend(cache::check(*pass, &report).into_iter().map(str::to_owned));
+    }
     for p in &problems {
         println!("problem: {p}");
     }
@@ -292,15 +365,45 @@ fn child(args: &Args) -> Res<Outcome> {
     outcome
 }
 
+/// One device: one child, or a cold and a warm child over one cache directory (`--two-pass`).
+fn device(args: &Args, index: usize) -> Res<Outcome> {
+    if !args.two_pass {
+        return spawn(args, index, None);
+    }
+    let root = args.cache_dir.clone().unwrap_or_else(|| std::env::temp_dir().join(format!("biscuit-slice7-cache-{}", std::process::id())));
+    let dir = root.join(format!("device-{index}"));
+    // Never emptied here: whatever is already there is the caller's.
+    if dir.exists() && std::fs::read_dir(&dir)?.next().is_some() {
+        return Err(format!("{} is not empty: the cold pass needs an empty cache", dir.display()).into());
+    }
+    std::fs::create_dir_all(&dir)?;
+    let mut outcome = Outcome::Pass;
+    for pass in [cache::Pass::Cold, cache::Pass::Warm] {
+        println!("-- {} pass over {} --", pass.name(), dir.display());
+        outcome = spawn(args, index, Some((&dir, pass)))?;
+        if outcome != Outcome::Pass {
+            break;
+        }
+    }
+    if args.cache_dir.is_none() {
+        // The temporary directory this function named after its own process.
+        std::fs::remove_dir_all(&root)?;
+    }
+    Ok(outcome)
+}
+
 /// One device in a child process, under the validation layer when asked, and the verdict on its output.
-fn spawn(args: &Args, index: usize) -> Res<Outcome> {
+fn spawn(args: &Args, index: usize, cache_pass: Option<(&std::path::Path, cache::Pass)>) -> Res<Outcome> {
     let mut argv: Vec<String> = std::env::args().skip(1).collect();
     if let Some(i) = argv.iter().position(|a| a == "--device") {
         argv.drain(i..(i + 2).min(argv.len()));
     }
     argv.extend(["--device".into(), index.to_string()]);
     let mut cmd = std::process::Command::new(std::env::current_exe()?);
-    cmd.args(argv).env(CHILD, "1").env("VK_LOADER_LAYERS_DISABLE", "~implicit~");
+    cmd.args(argv).env(CHILD, "1").env("VK_LOADER_LAYERS_DISABLE", "~implicit~").env_remove(cache::DIR).env_remove(cache::PASS);
+    if let Some((dir, pass)) = cache_pass {
+        cmd.env(cache::DIR, dir).env(cache::PASS, pass.name());
+    }
     if args.validate {
         cmd.env("VK_INSTANCE_LAYERS", "VK_LAYER_KHRONOS_validation")
             .env("VK_KHRONOS_VALIDATION_VALIDATE_SYNC", "true")
@@ -367,7 +470,7 @@ fn spawn(args: &Args, index: usize) -> Res<Outcome> {
             let layer = args.validate
                 && loaded >= 1
                 && match p {
-                    Plant::SkipAliasBarrier | Plant::ThirdQueue => hazard > 0,
+                    Plant::SkipAliasBarrier => hazard > 0,
                     Plant::QfotDropRelease => unmatched,
                     _ => false,
                 };
@@ -385,7 +488,7 @@ fn run(args: &Args) -> Res<Outcome> {
     // One device per process, one process at a time.
     let mut worst: Option<Outcome> = None;
     for (index, _) in select(&args.device)? {
-        let o = spawn(args, index)?;
+        let o = device(args, index)?;
         println!("device done: {}", match o {
             Outcome::Pass => "PASS",
             Outcome::Detected => "PLANT DETECTED",

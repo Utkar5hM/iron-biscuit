@@ -1,6 +1,7 @@
 //! The host half of the `guest2` fixture ABI: the callbacks, the byte comparison of every frame, the telemetry
 //! samples and the allocation probe of the recording and descriptor paths.
 
+use crate::causal;
 use crate::window::AppWindow;
 use biscuit_guests::slice7::*;
 use biscuit_os::Xmem;
@@ -17,6 +18,14 @@ thread_local! {
 static ALLOCS: AtomicU64 = AtomicU64::new(0);
 /// Armed regions entered (a probe that never armed proves nothing).
 static REGIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Runs the harness's own instrumentation with the probe off: the shim's bookkeeping is not the runtime's.
+pub fn unprobed<R>(f: impl FnOnce() -> R) -> R {
+    let armed = ARMED.try_with(|a| a.replace(false)).unwrap_or(false);
+    let r = f();
+    let _ = ARMED.try_with(|a| a.set(armed));
+    r
+}
 
 fn count() {
     if ARMED.try_with(Cell::get).unwrap_or(false) {
@@ -64,6 +73,8 @@ pub struct Log {
     pub expected: Vec<Vec<u8>>,
     pub frames: u32,
     pub wrong_frames: u32,
+    /// Frames whose third-queue observer region differs.
+    pub observer_wrong: u32,
     /// The first difference, described.
     pub first_wrong: Option<String>,
     pub stop_on_wrong: bool,
@@ -121,6 +132,9 @@ unsafe extern "system" fn publish(addr: u64, bytes: u64) -> u32 {
 }
 
 unsafe extern "system" fn note(key: u32, a: u64, b: u64) {
+    if matches!(key, N_DESC | N_DESC_DONE | N_READS | N_READS_DONE) {
+        return causal::note(key, a, b);
+    }
     with(|l| match key {
         N_RESULT => l.result = Some((a, b)),
         N_RECORD => l.records.push((a, b)),
@@ -138,7 +152,16 @@ fn place(at: usize) -> String {
         let t = at / 4;
         return format!("render target texel ({}, {})", t % RT as usize, t / RT as usize);
     }
-    let names = ["shared (COPY, COMPUTE, DIRECT)", "rename before rewrite", "rename after rewrite", "publish before frame", "publish mid-frame", "alias write then read"];
+    let names = [
+        "shared (COPY, COMPUTE, DIRECT)",
+        "rename before rewrite",
+        "rename after rewrite",
+        "publish before frame",
+        "publish mid-frame",
+        "alias write then read",
+        "third-queue first reader (COPY)",
+        "third-queue observer (COMPUTE)",
+    ];
     let w = (at - RT_BYTES) / 4;
     format!("{} word {}", names.get(w / REGION_WORDS).copied().unwrap_or("?"), w % REGION_WORDS)
 }
@@ -160,6 +183,8 @@ unsafe extern "system" fn frame(n: u32, data: *const u8, bytes: u64) -> u32 {
         let Some(want) = l.expected.get((n % VARIANTS) as usize) else { return true };
         if got != want.as_slice() {
             l.wrong_frames += 1;
+            let observer = RT_BYTES + OBSERVER * REGION_WORDS * 4..RT_BYTES + (OBSERVER + 1) * REGION_WORDS * 4;
+            l.observer_wrong += u32::from(got.get(observer.clone()) != want.get(observer));
             if l.first_wrong.is_none() {
                 let at = got.iter().zip(want).position(|(a, b)| a != b).unwrap_or(0);
                 let diff = got.iter().zip(want).filter(|(a, b)| a != b).count();

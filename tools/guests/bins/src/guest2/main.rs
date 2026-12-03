@@ -2,6 +2,8 @@
 //! exports of `biscuit_d3d12.dll` and the PC COM surface, and takes a [`Host2`] table as its entry argument.
 //!
 //! `MODE2_FRAMES`, per frame:
+//! - first, the third-queue alias scene (`frames/third.rs`): DIRECT writes, COPY reads, COMPUTE observes, each
+//!   through its own address of one section, with no guest fence between them;
 //! - COPY queue: UPLOAD to the shared buffer, the two rename inputs and the output sentinels; COMPUTE waits its fence.
 //! - COMPUTE queue: the tail kernel (ceil-divided dispatch, bounds predicates, a convergent group barrier) over the
 //!   shared buffer; a descriptor pair rewritten while its list is in flight (rename); an alias view published before

@@ -22,6 +22,14 @@ pub const N_PSO: u32 = 4;
 pub const N_QPF: u32 = 5;
 /// An HRESULT that was not `S_OK`: `a` = source line, `b` = value.
 pub const N_HRESULT: u32 = 6;
+/// A shader-visible descriptor write starts: `a` = heap index, `b` = guest address of the new view.
+pub const N_DESC: u32 = 7;
+/// That write returned: `a` = heap index.
+pub const N_DESC_DONE: u32 = 8;
+/// The next `ExecuteCommandLists` reads these heap indices: `a` = bit mask.
+pub const N_READS: u32 = 9;
+/// That `ExecuteCommandLists` returned.
+pub const N_READS_DONE: u32 = 10;
 
 /// Render target edge in texels.
 pub const RT: u32 = 256;
@@ -35,10 +43,19 @@ pub const THREADS: u32 = 4;
 pub const DRAWS_PER_LIST: u32 = 3;
 /// All draws of a frame.
 pub const DRAWS: u32 = THREADS * DRAWS_PER_LIST;
+/// Descriptors of the guest's shader-visible heap.
+pub const DESCRIPTORS: u32 = 12;
 /// Words of one compute input or output region.
 pub const REGION_WORDS: usize = 1024;
-/// Output regions in the readback after the render target: shared, rename A, rename B, publish 1, publish 2, alias.
-pub const OUTPUTS: usize = 6;
+/// Output regions in the readback after the render target: shared, rename A, rename B, publish 1, publish 2, alias,
+/// third-queue scene first reader, third-queue scene observer.
+pub const OUTPUTS: usize = 8;
+/// The output region of the third-queue scene's observer (its first reader's is the one before).
+pub const OBSERVER: usize = 7;
+/// Lists per frame that copy into a READBACK buffer: the epilogue and the third-queue scene's two readers.
+pub const READBACK_LISTS: u64 = 3;
+/// Serialised page copies the third-queue scene's writer runs before its write, so an unordered read arrives first.
+pub const SCENE_COPIES: u32 = 64;
 /// Whole readback in bytes.
 pub const READBACK_BYTES: usize = RT_BYTES + OUTPUTS * REGION_WORDS * 4;
 /// The word every output region holds before its dispatch.
@@ -71,6 +88,8 @@ pub enum Stream {
     PublishFirst,
     /// Alias view, mid-frame publish.
     PublishSecond,
+    /// The third-queue scene: written through one alias, read through two others.
+    Scene,
 }
 
 /// Word `i` of input stream `s` in variant `v`.

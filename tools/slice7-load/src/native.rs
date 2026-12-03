@@ -86,6 +86,10 @@ fn outputs(v: u32) -> Vec<u32> {
     let mut out: Vec<u32> = streams.iter().flat_map(|&s| region(&|i| input(s, v, i))).collect();
     let first = region(&|i| input(Stream::X, v, i));
     out.extend(region(&|i| first[i as usize]));
+    // The third-queue scene copies, with no kernel: its first reader and its observer both see the writer's words.
+    for _ in 0..2 {
+        out.extend((0..REGION_WORDS as u32).map(|i| input(Stream::Scene, v, i)));
+    }
     out
 }
 
