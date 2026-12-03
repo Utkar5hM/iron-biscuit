@@ -1375,9 +1375,12 @@ mod tests {
         f.block_mut(b1).merge = Some(Merge::Selection(b3));
         assert!(fold_branches(&mut f));
         let n = f.blocks.len();
-        let phi = f.blocks.iter().flat_map(|b| &b.insts).find(|i| matches!(i.op, IrOp::Phi(_))).unwrap();
-        let IrOp::Phi(ps) = &phi.op else { unreachable!() };
-        assert_eq!((ps.len(), phi.args.as_slice()), (1, &[v][..]));
+        let phi = f.blocks.iter().flat_map(|b| &b.insts).find(|i| matches!(i.op, IrOp::Phi(_)));
+        let (ps, args) = match phi {
+            Some(Inst { op: IrOp::Phi(ps), args, .. }) => (ps.as_slice(), args.as_slice()),
+            _ => (&[][..], &[][..]),
+        };
+        assert_eq!((ps.len(), args), (1, &[v][..]));
         assert!(ps.iter().all(|p| p.index() < n) && n == 5);
     }
 }
