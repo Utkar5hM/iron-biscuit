@@ -415,10 +415,9 @@ pub fn c1_summary(target: &str, rows: &[OptRow], mut lift_p50: Vec<f64>) {
     let over = |a: usize, b: usize| 100.0 * (a as f64 - b as f64) / b.max(1) as f64;
     let worst = rows.iter().max_by(|a, b| over(a.1, a.2).total_cmp(&over(b.1, b.2)));
     let worst = worst.map_or(String::from("n/a"), |r| format!("{} {}/{} ({:+.1}%)", r.0, r.1, r.2, over(r.1, r.2)));
-    let n = lift_p50.len();
+    let n = rows.len();
     println!(
-        "c1 {target}: modules={} words={ours} spirv-opt-O={opt} ({:+.1}%) worst={worst} | lift p50-of-modules={:.1}us          p99-of-modules={:.1}us n={n}",
-        rows.len(),
+        "c1 {target}: modules={n} words={ours} spirv-opt-O={opt} ({:+.1}%) worst={worst} | lift_us p50={:.1} p99={:.1}",
         over(ours, opt),
         pct(&mut lift_p50, 0.5),
         pct(&mut lift_p50, 0.99)
