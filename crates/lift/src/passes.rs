@@ -1351,4 +1351,36 @@ mod tests {
         let e = lowered(&mut store(Some(vsharp(0, 64, raw)), 0), &loose(None));
         assert!(matches!(e, Err(LiftError::ResourceUnresolved { .. })), "{e:?}");
     }
+
+    /// A constant inner selection whose taken arm returns leaves its merge (which only branches on to the live
+    /// outer merge) unreachable: the outer merge phi drops that edge instead of naming a removed block.
+    #[test]
+    fn fold_drops_phi_edge_from_dead_merge() {
+        let mut f = Function::new();
+        let [b1, b2, b3, b4, b5] = [(); 5].map(|_| f.add_block());
+        let mut b = f.at(Function::ENTRY);
+        let x = b.op(IrOp::PushLoad(0), &[], Ty::U32);
+        let (zero, k, u, v) = (b.u32(0), b.bool(true), b.u32(1), b.u32(2));
+        let c = b.icmp(IntCmp::Eq, x, zero);
+        b.term(Terminator::CondBranch { cond: c, t: b1, f: b4 });
+        for (at, t) in [(b1, Terminator::CondBranch { cond: k, t: b2, f: b3 }), (b3, Terminator::Branch(b5))] {
+            b.switch_to(at);
+            b.term(t);
+        }
+        b.switch_to(b4);
+        b.term(Terminator::Branch(b5));
+        b.switch_to(b5);
+        b.op(IrOp::Phi(vec![b3, b4]), &[u, v], Ty::U32);
+        f.block_mut(Function::ENTRY).merge = Some(Merge::Selection(b5));
+        f.block_mut(b1).merge = Some(Merge::Selection(b3));
+        assert!(fold_branches(&mut f));
+        let n = f.blocks.len();
+        let phi = f.blocks.iter().flat_map(|b| &b.insts).find(|i| matches!(i.op, IrOp::Phi(_)));
+        let (ps, args) = match phi {
+            Some(Inst { op: IrOp::Phi(ps), args, .. }) => (ps.as_slice(), args.as_slice()),
+            _ => (&[][..], &[][..]),
+        };
+        assert_eq!((ps.len(), args), (1, &[v][..]));
+        assert!(ps.iter().all(|p| p.index() < n) && n == 5);
+    }
 }

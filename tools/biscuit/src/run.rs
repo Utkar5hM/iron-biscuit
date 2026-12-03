@@ -1,7 +1,8 @@
 //! `biscuit run <guest-dir> --overlay <dir> [--device <sel>]`: the Slice 8 boot sequence (spec 24 §2) without a
-//! fixture host table. The guest directory is the read-only asset root, every write (guest files, the lift and
-//! pipeline caches, the loader's TLS donors under `<overlay>/.biscuit`) lands under the overlay, and both roots are
-//! refused inside a source tree before anything is created.
+//! fixture host table. The guest directory is the read-only asset root and every write lands under the overlay: guest
+//! files in `<overlay>/guest` (the guest's only write root), the lift and pipeline caches and the loader's TLS donors
+//! in `<overlay>/host`, out of the guest's reach. Every root is refused inside a source tree or overlapping the guest
+//! directory before anything is created.
 //!
 //! Prints one ladder line per host step as it completes: `parsed`, `mapped`, `bound shim=N forward=N trap=N`,
 //! `mounted`, `entered`, `exited code=N`, then on a clean exit the counters of the frontend `Report`. The guest's
@@ -84,12 +85,12 @@ fn device(sel: Option<&str>) -> Res<Device> {
         _ => &[],
     };
     let all = biscuit_gpu::list()?;
-    let found = all.iter().enumerate().find(|(i, c)| {
-        let uuid: String = c.uuid.iter().map(|b| format!("{b:02x}")).collect();
-        let name = c.name.to_ascii_lowercase();
-        uuid == sel || sel.parse() == Ok(*i) || words.iter().any(|w| name.contains(w)) || (words.is_empty() && name.contains(sel))
-    });
-    let (_, c) = found.ok_or_else(|| format!("no device matches `{sel}`"))?;
+    // UUID, then position, then name, each over every device: a position never matches a name holding that digit.
+    let named = |name: String| if words.is_empty() { name.contains(sel) } else { words.iter().any(|w| name.contains(w)) };
+    let found = (all.iter().find(|c| c.uuid.iter().map(|b| format!("{b:02x}")).collect::<String>() == sel))
+        .or_else(|| sel.parse().ok().and_then(|i: usize| all.get(i)))
+        .or_else(|| all.iter().find(|c| named(c.name.to_ascii_lowercase())));
+    let c = found.ok_or_else(|| format!("no device matches `{sel}`"))?;
     Ok(Device::new(Choice::Uuid(c.uuid))?)
 }
 
@@ -109,26 +110,31 @@ fn config(dev: &Device, caches: &Path) -> Config {
 /// Runs the command.
 pub fn run(raw: &[String]) -> Res<()> {
     let a = args(raw)?;
-    // Both roots first: a refusal creates nothing.
+    // Every root first: a refusal creates nothing. The mount (which creates the guest overlay) follows the read-only
+    // parse and precedes every other side effect.
     let dir = outside_source_tree(&a.dir, PathRole::Assets).map_err(mount_err)?;
     let overlay = outside_source_tree(&a.overlay, PathRole::Overlay).map_err(mount_err)?;
+    let guest = outside_source_tree(overlay.join("guest"), PathRole::Overlay).map_err(mount_err)?;
+    let host = outside_source_tree(overlay.join("host"), PathRole::Overlay).map_err(mount_err)?;
+    if [&overlay, &guest, &host].iter().any(|p| dir.starts_with(p) || p.starts_with(&dir)) {
+        return Err(mount_err(MountError::Overlap).into());
+    }
     if !dir.is_dir() {
         return Err(format!("{}: not a guest directory", dir.display()).into());
     }
     let exe = guest_exe(&dir)?;
     let (bytes, report) = parse(&exe)?;
     stage(PARSED, &format!(" size={:#x} imports={}", report.image_size, report.entries.len()));
+    let mount = Arc::new(Mount::new(&dir, &guest).map_err(mount_err)?);
 
     // The guest window is reserved before any Vulkan device exists (spec 17 §5.1).
     let xmem = Arc::new(Xmem::new(XmemConfig { window_bytes: WINDOW_BYTES, lowest: 0, phys_budget: WINDOW_BYTES })?);
     install_xmem(xmem.clone())?;
     let dev = device(a.device.as_deref())?;
     println!("device: {} ({})", dev.name, dev.driver);
-    let host = overlay.join(".biscuit");
     let cfg = config(&dev, &host.join("cache"));
     biscuit_d3d12::install(dev, xmem, cfg).map_err(|e| format!("install: {e:?}"))?;
     let mut reg = registry()?;
-    let mount = Arc::new(Mount::new(&dir, &overlay).map_err(mount_err)?);
     let storage = match biscuit_d3d12::stream_sink() {
         Some(sink) => biscuit_storage::register(&mut reg, sink, mount.clone()).map_err(|e| format!("storage: {e:?}")).map(|()| true)?,
         None => false,

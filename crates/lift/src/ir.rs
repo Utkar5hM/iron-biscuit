@@ -1062,7 +1062,8 @@ impl Function {
         self.reorder(&order);
     }
 
-    /// Keeps only blocks in `order`, in that order, remapping every block reference (phi lists included).
+    /// Keeps only blocks in `order`, in that order, remapping every block reference (phi lists included). A phi
+    /// entry whose predecessor is dropped goes with its argument: a dropped block is dead, so its edge is too.
     pub fn reorder(&mut self, order: &[usize]) {
         let mut map = vec![u32::MAX; self.blocks.len()];
         for (new, old) in order.iter().enumerate() {
@@ -1081,6 +1082,11 @@ impl Function {
             });
             for inst in &mut b.insts {
                 if let IrOp::Phi(preds) = &mut inst.op {
+                    if preds.iter().any(|p| map[p.index()] == u32::MAX) {
+                        let mut kept = preds.iter().map(|p| map[p.index()] != u32::MAX).collect::<Vec<_>>().into_iter();
+                        inst.args.retain(|_| kept.next().unwrap_or(true));
+                        preds.retain(|p| map[p.index()] != u32::MAX);
+                    }
                     for p in preds.iter_mut() {
                         *p = BlockId(map[p.index()]);
                     }

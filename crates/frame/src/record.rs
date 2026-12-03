@@ -133,8 +133,9 @@ pub struct RecordCaps {
 }
 
 impl RecordCaps {
-    /// The capacities of [`RecordList::new`], and the chunk [`RecordList::grow`] adds per step.
-    pub const DEFAULT: Self = Self { items: 16384, runs: 65536, descs: 16384, cuts: 4096 };
+    /// The capacities of [`RecordList::new`], and the chunk [`RecordList::grow`] adds per step. Each is at least the
+    /// headroom one D3D12 replay reserves, so a new list does not grow on its first replay.
+    pub const DEFAULT: Self = Self { items: 16384, runs: 65536, descs: 32768, cuts: 4096 };
     /// The most [`RecordList::grow`] reaches (the documented cap): 32,768 commands and barriers, 8 guest ranges and 4
     /// descriptor handles per entry on average (a list past it is refused whole). About 5 MiB of buffers at the cap.
     pub const MAX: Self = Self { items: 32768, runs: 262_144, descs: 131_072, cuts: 4096 };
