@@ -93,7 +93,7 @@ pub struct TableUse {
 pub struct Report {
     /// `"ioring"` or `"overlapped-iocp"`.
     pub io_backend: &'static str,
-    /// Requests enqueued.
+    /// Requests admitted into a queue.
     pub requests: u64,
     /// Requests completed successfully.
     pub completed: u64,
@@ -101,7 +101,7 @@ pub struct Report {
     pub failed: u64,
     /// Requests cancelled.
     pub cancelled: u64,
-    /// Failures per kind ([`ERROR_KINDS`]).
+    /// Admitted request and signal errors per kind ([`ERROR_KINDS`]).
     pub errors: [u64; ERROR_KINDS.len()],
     /// Enqueued requests per codec ([`MODES`]).
     pub modes: [u64; 4],
@@ -174,6 +174,8 @@ struct Inbox {
 pub struct Shared {
     /// The frontend.
     pub sink: Arc<dyn StreamSink>,
+    /// Publishes fence markers and reports a lane refusal before the fence becomes visible.
+    pub fence: crate::FencePublisher,
     /// Guest paths.
     pub mount: Arc<dyn Mount>,
     inbox: Mutex<Inbox>,
@@ -195,7 +197,7 @@ pub struct Shared {
 /// Who may still release markers (spec 21 T1 shutdown): one lock for every queue of the runtime.
 #[derive(Default)]
 struct Gate {
-    /// Uninstall closed admission: from here on no guest call enters a queue's order or reaches the sink.
+    /// Uninstall closed admission: from here on no guest call enters a queue's order.
     closed: bool,
     /// Guest calls admitted and not yet returned.
     inside: usize,
@@ -214,6 +216,25 @@ impl Drop for Admitted<'_> {
 }
 
 impl Shared {
+    fn new(sink: Arc<dyn StreamSink>, fence: crate::FencePublisher, mount: Arc<dyn Mount>, inbox: Inbox, waker: Waker, stats: Stats) -> Self {
+        Self {
+            sink,
+            fence,
+            mount,
+            inbox: Mutex::new(inbox),
+            waker,
+            stats: Mutex::new(stats),
+            stopped: AtomicBool::new(false),
+            lost: AtomicBool::new(false),
+            staging: AtomicU64::new(0),
+            queues: Mutex::new(Vec::new()),
+            gate: Mutex::new(Gate::default()),
+            gone: Condvar::new(),
+            #[cfg(feature = "fault-injection")]
+            delay: Mutex::new(None),
+        }
+    }
+
     fn inbox(&self) -> MutexGuard<'_, Inbox> {
         self.inbox.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -223,7 +244,7 @@ impl Shared {
     }
 
     /// Admits a guest call that may release markers (an enqueue, `Submit`, `Close`), for as long as the result
-    /// lives; `None` once uninstall closed admission, when the call must end its entry without the order or the sink.
+    /// lives; `None` once uninstall closed admission, when the call must refuse its entry outside the order.
     pub fn admit(&self) -> Option<Admitted<'_>> {
         let mut g = self.gate();
         if g.closed {
@@ -286,7 +307,7 @@ impl Shared {
         self.post(|_| ());
     }
 
-    /// Counts one enqueued request.
+    /// Counts one request admitted into a queue.
     pub fn count_request(&self, req: Option<&Req>) {
         let mut s = self.stats();
         s.r.requests += 1;
@@ -296,7 +317,7 @@ impl Shared {
         }
     }
 
-    /// Counts one terminal transition (`None`: success) or a failed signal.
+    /// Counts one request's terminal transition (`None`: success).
     pub fn count(&self, err: Option<StorageError>) {
         let mut s = self.stats();
         match err {
@@ -307,6 +328,11 @@ impl Shared {
         if let Some(e) = err {
             s.r.errors[e.kind()] += 1;
         }
+    }
+
+    /// Signals contribute to the error tally but do not enter the request totals.
+    pub fn count_signal_error(&self, error: StorageError) {
+        self.stats().r.errors[error.kind()] += 1;
     }
 
     /// The counters so far.
@@ -347,6 +373,17 @@ impl Shared {
         }
     }
 
+    /// The frontend only wakes the dispatcher here. The dispatcher owns the sweep, and the weak reference lets it
+    /// stop independently of the frontend.
+    pub fn loss_wake(self: &Arc<Self>) -> Arc<dyn Fn() + Send + Sync> {
+        let weak = Arc::downgrade(self);
+        Arc::new(move || {
+            if let Some(sh) = weak.upgrade() {
+                sh.note_loss();
+            }
+        })
+    }
+
     /// Publishes device loss (spec 21 T1): latches it, then ends what every tracked queue still holds unsubmitted
     /// (`DeviceLost`), so the markers behind those requests fire too. A sweep, not a drain: it publishes what this
     /// thread can and waits for nobody. Markers another thread is publishing are that thread's to finish, and a
@@ -383,8 +420,8 @@ impl Shared {
     /// publishes what it released, or leaves it in an outbox). Only then is the admitted work drained: what every
     /// queue still holds is submitted, so its requests end cancelled and its status entries and signals fire in
     /// enqueue order, each outbox is drained ([`QueueCore::drain`]), and a queue in its final release, which can no
-    /// longer be reached here, is waited for. When this returns every released marker is published and no publisher
-    /// is running or can start. No queue lock is held while waiting.
+    /// longer be reached here, is waited for. When this returns every admitted marker is published. No queue lock
+    /// is held while waiting.
     pub fn shutdown(&self) {
         let mut g = self.gate();
         g.closed = true;
@@ -447,27 +484,23 @@ enum St {
 #[cfg(test)]
 impl Shared {
     /// A runtime with no dispatcher (its inbox refuses every post, as after exit): the queue bookkeeping alone.
-    pub fn detached(sink: Arc<dyn StreamSink>, mount: Arc<dyn Mount>) -> Arc<Self> {
-        Arc::new(Self {
-            sink,
-            mount,
-            inbox: Mutex::new(Inbox { closed: true, ..Inbox::default() }),
-            waker: Waker::Event(0),
-            stats: Mutex::new(Stats::default()),
-            stopped: AtomicBool::new(false),
-            lost: AtomicBool::new(false),
-            staging: AtomicU64::new(0),
-            queues: Mutex::new(Vec::new()),
-            gate: Mutex::new(Gate::default()),
-            gone: Condvar::new(),
-            #[cfg(feature = "fault-injection")]
-            delay: Mutex::new(None),
-        })
+    pub fn detached(sink: Arc<dyn StreamSink>, fence: crate::FencePublisher, mount: Arc<dyn Mount>) -> Arc<Self> {
+        Arc::new(Self::new(sink, fence, mount, Inbox { closed: true, ..Inbox::default() }, Waker::Event(0), Stats::default()))
+    }
+
+    /// A dispatcher inbox with a real I/O wake handle, without GPU lanes.
+    pub fn listening(sink: Arc<dyn StreamSink>, fence: crate::FencePublisher, mount: Arc<dyn Mount>, io: &Io) -> Arc<Self> {
+        Arc::new(Self::new(sink, fence, mount, Inbox::default(), io.waker(), Stats::default()))
     }
 
     /// Uninstall closed admission (it may still be waiting for admitted calls).
     pub fn closing(&self) -> bool {
         self.gate().closed
+    }
+
+    /// Number of admitted calls that still hold their admission guard.
+    pub fn admitted_calls(&self) -> usize {
+        self.gate().inside
     }
 }
 
@@ -614,30 +647,25 @@ struct Engine {
 }
 
 /// Starts the dispatcher over `sink` and `mount`.
-pub fn start(sink: Arc<dyn StreamSink>, mount: Arc<dyn Mount>) -> Result<(Arc<Shared>, std::thread::JoinHandle<()>), InstallError> {
+pub fn start((sink, fence, subscribe): crate::Frontend, mount: Arc<dyn Mount>) -> Result<(Arc<Shared>, std::thread::JoinHandle<()>), InstallError> {
     let io = Io::new().ok_or(InstallError::Io)?;
     let gpu = Gpu::new(sink.clone(), crate::abi::DEFAULT_STAGING).map_err(InstallError::Gpu)?;
     let mut stats = Stats::default();
     stats.r.io_backend = io.name();
     stats.r.staging_bytes = gpu.staging_size();
-    let sh = Arc::new(Shared {
-        sink,
-        mount,
-        inbox: Mutex::new(Inbox::default()),
-        waker: io.waker(),
-        stats: Mutex::new(stats),
-        stopped: AtomicBool::new(false),
-        lost: AtomicBool::new(false),
-        staging: AtomicU64::new(0),
-        queues: Mutex::new(Vec::new()),
-        gate: Mutex::new(Gate::default()),
-        gone: Condvar::new(),
-        #[cfg(feature = "fault-injection")]
-        delay: Mutex::new(None),
-    });
+    let sh = Arc::new(Shared::new(sink, fence, mount, Inbox::default(), io.waker(), stats));
     let pool = Pool::new(&sh);
     let eng = Engine { sh: sh.clone(), io, gpu, pool, jobs: BTreeMap::new(), next: 0, reads: 0, read_bytes: 0, done: Vec::new(), lost: false, stopping: false };
-    let thread = std::thread::Builder::new().name("biscuit-storage".into()).spawn(move || eng.run()).map_err(|_| InstallError::Io)?;
+    let wake = sh.loss_wake();
+    let keep_wake = wake.clone();
+    let thread = std::thread::Builder::new()
+        .name("biscuit-storage".into())
+        .spawn(move || {
+            eng.run();
+            drop(keep_wake);
+        })
+        .map_err(|_| InstallError::Io)?;
+    subscribe(wake);
     Ok((sh, thread))
 }
 
@@ -732,10 +760,12 @@ impl Engine {
             let Some(j) = self.jobs.get_mut(&id) else { continue };
             match j.st {
                 St::Reading => {
-                    j.cancel = Some(StorageError::DeviceLost);
+                    j.cancel.get_or_insert(StorageError::DeviceLost);
                     self.io.cancel(id);
                 }
-                St::Decoding => j.cancel = Some(StorageError::DeviceLost),
+                St::Decoding => {
+                    j.cancel.get_or_insert(StorageError::DeviceLost);
+                }
                 _ => self.end(id, Err(StorageError::DeviceLost)),
             }
         }
@@ -848,6 +878,9 @@ impl Engine {
         let others = |jobs: &BTreeMap<u64, Job>| jobs.values().filter(|j| !matches!(j.st, St::Held(_))).count();
         let ids: Vec<u64> = self.jobs.iter().filter(|(_, j)| matches!(j.st, St::New | St::Held(_))).map(|(&id, _)| id).collect();
         for id in ids {
+            if self.sh.lost() {
+                return self.lose();
+            }
             let free = others(&self.jobs) == 0;
             let Some(j) = self.jobs.get_mut(&id) else { continue };
             match j.st {
@@ -918,6 +951,9 @@ impl Engine {
         // Any attempt may have reserved spans or begun a batch: flush closes them even when nothing was recorded.
         let mut recorded = false;
         for id in ids {
+            if self.sh.lost() {
+                return self.lose();
+            }
             let Some(j) = self.jobs.get_mut(&id) else { continue };
             let res = match j.req.dst {
                 Dst::Memory { ptr, len } => {
@@ -934,10 +970,6 @@ impl Engine {
                 }
                 Dst::Buffer { res, .. } | Dst::Region { res, .. } | Dst::Multi { res, .. } => res,
             };
-            if self.lost {
-                self.end(id, Err(StorageError::DeviceLost));
-                continue;
-            }
             let place = match self.sh.sink.place(res) {
                 Ok(p) => p,
                 Err(e) => {

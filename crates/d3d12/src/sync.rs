@@ -20,7 +20,7 @@ use biscuit_gpu::SinkError;
 use biscuit_mem::timeline::{MAX_QUEUES, Point, QueueId, RetireAt};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use windows_sys::Win32::System::Threading::SetEvent;
@@ -163,9 +163,12 @@ impl FenceCore {
     /// `point` is the lane point that orders `v` behind the predecessors `after`, or why it could not be submitted;
     /// `sem` gives a queue's raw timeline semaphore. Loss latches and completes the fence as lost. Any other failure
     /// is a refusal on a live device, where the predecessors still retire: `v` is published all the same, bound to
-    /// their points, so no wait on it hangs and a queue `Wait` on it still orders behind them. The error is returned
-    /// either way for the caller's record.
-    pub fn publish(&self, w: &Watch, v: u64, after: RetireAt, point: Result<Point, SinkError>, sem: impl Fn(QueueId) -> u64) -> Result<(), SinkError> {
+    /// their points, so no wait on it hangs and a queue `Wait` on it still orders behind them. The recorder runs
+    /// before publishing the fallback, with no fence lock held.
+    pub fn publish(&self, w: &Watch, v: u64, after: RetireAt, point: Result<Point, SinkError>, sem: impl Fn(QueueId) -> u64, report: impl FnOnce(SinkError)) {
+        if let Err(e) = point {
+            report(e);
+        }
         match point {
             Ok(p) => self.signal(v, p, sem(p.queue)),
             Err(SinkError::DeviceLost) => {
@@ -174,7 +177,6 @@ impl FenceCore {
             }
             Err(_) => self.signal_after(v, after, sem),
         }
-        point.map(drop)
     }
 
     /// Binds `v` to every point of `after`: complete once all of them are (now, when there is none).
@@ -194,6 +196,13 @@ impl FenceCore {
         } else {
             s.sets.push(Set { value: v, after: left, left, sems });
         }
+    }
+
+    /// Publishes after storage drained the queue, retaining the already retired points for later GPU waits.
+    pub fn signal_retired(&self, v: u64, after: RetireAt) {
+        let mut s = lock(&self.state);
+        s.seen = s.seen.merge(after);
+        s.done = s.done.max(v);
     }
 
     /// Binds `v` to `p` (value 0: nothing submitted, so `v` is complete now).
@@ -291,12 +300,14 @@ unsafe extern "system" fn set_event(this: *mut c_void, v: u64, event: *mut c_voi
 }
 
 type Waiters = (bool, Vec<(Arc<FenceCore>, u64, usize)>);
+type Wake = dyn Fn() + Send + Sync;
 
 /// The per-device event watcher, and the device-loss latch every fence reads (spec 21 T1).
 #[derive(Default)]
 pub struct Watch {
     /// `VK_ERROR_DEVICE_LOST` was observed on this device; never cleared.
     lost: AtomicBool,
+    storage: Mutex<Vec<Weak<Wake>>>,
     list: Mutex<Waiters>,
     cv: Condvar,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -315,12 +326,35 @@ impl Watch {
         self.lost.load(Ordering::Acquire)
     }
 
-    /// Latches device loss, from whichever path meets `VK_ERROR_DEVICE_LOST` first, and wakes the watcher: every
-    /// fence reports `u64::MAX` from its next poll on, so every event waiter is set. Takes no lock (a fence poll may
-    /// call it under the watcher's own list lock); a watcher with waiters polls every [`POLL`] regardless.
+    /// Subscribes storage to the latch. The caller retains `wake`; a late subscriber is notified immediately.
+    pub(crate) fn on_loss(&self, wake: Arc<Wake>) {
+        let mut storage = lock(&self.storage);
+        if self.lost() {
+            drop(storage);
+            wake();
+        } else {
+            storage.retain(|w| w.strong_count() > 0);
+            storage.push(Arc::downgrade(&wake));
+        }
+    }
+
+    /// Preserves the result of an owner operation and latches exact device loss before returning it.
+    pub(crate) fn observe<T>(&self, result: biscuit_gpu::Result<T>) -> biscuit_gpu::Result<T> {
+        if matches!(result, Err(biscuit_gpu::Error::Vk(vk::Result::ERROR_DEVICE_LOST))) {
+            self.lose();
+        }
+        result
+    }
+
+    /// Latches device loss and wakes storage and the fence watcher. A fence poll may call this with the list lock
+    /// held, so notification does not acquire that lock and storage callbacks only wake their dispatcher.
     pub fn lose(&self) {
         if !self.lost.swap(true, Ordering::AcqRel) {
             self.cv.notify_all();
+            let storage = std::mem::take(&mut *lock(&self.storage));
+            for wake in storage.into_iter().filter_map(|w| w.upgrade()) {
+                wake();
+            }
         }
     }
 
@@ -387,7 +421,7 @@ mod tests {
         let oom = SinkError::vk(vk::Result::ERROR_OUT_OF_HOST_MEMORY);
         let sem = |q: QueueId| q.index() as u64 + 1;
         let mut tl = [0; MAX_QUEUES];
-        assert_eq!(core.publish(&w, 9, after, Err(oom), sem), Err(oom), "the typed error is returned for the record");
+        core.publish(&w, 9, after, Err(oom), sem, |e| assert_eq!(e, oom));
         assert_eq!(core.completed_by(&w, at(tl)), 0, "not ahead of its predecessors, and not as a lost fence");
         assert!(matches!(core.point_by(&w, 9, at(tl)), Reach::At(set, ..) if set == after), "a GPU wait names every predecessor");
         tl[6] = 3;
@@ -397,9 +431,12 @@ mod tests {
         assert_eq!(core.point_by(&w, 9, at(tl)), Reach::Done(after), "the retired points stay for a later GPU wait");
         assert!(!w.lost(), "a refusal is not device loss");
         // Already retired predecessors (nothing left to wait for): complete at the first poll.
-        assert_eq!(core.publish(&w, 10, after, Err(SinkError::Refused("broken")), sem), Err(SinkError::Refused("broken")));
+        core.publish(&w, 10, after, Err(SinkError::Refused("broken")), sem, |e| {
+            assert_eq!(e, SinkError::Refused("broken"));
+            assert_eq!(core.completed_by(&w, at(tl)), 9, "the new value stays hidden until its error is recorded");
+        });
         assert_eq!(core.completed_by(&w, at(tl)), 10);
-        assert_eq!(core.publish(&w, 11, after, Err(SinkError::DeviceLost), sem), Err(SinkError::DeviceLost));
+        core.publish(&w, 11, after, Err(SinkError::DeviceLost), sem, |e| assert_eq!(e, SinkError::DeviceLost));
         assert!(w.lost(), "loss is latched for the runtime");
         assert_eq!(core.completed_by(&w, at(tl)), u64::MAX);
     }
@@ -415,5 +452,34 @@ mod tests {
         assert!(w.lost(), "the first observer latches it");
         assert_eq!(idle.completed_by(&w, at([0; MAX_QUEUES])), u64::MAX, "no point to ask, lost all the same");
         assert_eq!(idle.point_by(&w, 1, at([0; MAX_QUEUES])), Reach::Done(RetireAt::NOW));
+    }
+
+    #[test]
+    fn a_shutdown_signal_publishes_retired_points_without_polling() {
+        let (core, w) = (FenceCore::default(), Watch::default());
+        let after = RetireAt::NOW.after(point(6, 3)).after(point(5, 7));
+        core.signal_retired(8, after);
+        assert_eq!(core.completed_by(&w, |_, _| unreachable!()), 8);
+        assert_eq!(core.point_by(&w, 8, |_, _| unreachable!()), Reach::Done(after));
+    }
+
+    #[test]
+    fn owner_loss_wakes_storage_once_including_late_registration() {
+        use std::sync::atomic::AtomicUsize;
+        let w = Watch::default();
+        let calls = Arc::new(AtomicUsize::default());
+        let wake = Arc::new({
+            let calls = calls.clone();
+            move || { calls.fetch_add(1, Ordering::Relaxed); }
+        });
+        w.on_loss(wake.clone());
+        let observe = |e| w.observe::<()>(Err(biscuit_gpu::Error::Vk(e)));
+        assert!(observe(vk::Result::ERROR_OUT_OF_HOST_MEMORY).is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(matches!(observe(vk::Result::ERROR_DEVICE_LOST), Err(biscuit_gpu::Error::Vk(vk::Result::ERROR_DEVICE_LOST))));
+        w.lose();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        w.on_loss(wake);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 }
