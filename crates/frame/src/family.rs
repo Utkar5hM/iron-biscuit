@@ -121,6 +121,17 @@ impl FamilyMap {
         Ok(())
     }
 
+    /// The pages of `span` are owned by `family`: only for a range whose acquire half was accepted on its own (a
+    /// submission that failed after its releases), so pages that submission would have used first stay unowned.
+    pub fn claim_pages(&mut self, span: PageSpan, family: u8) -> Result<(), FamilyError> {
+        if family == NO_FAMILY {
+            return Err(FamilyError::Family);
+        }
+        let run = (span.first as usize).checked_add(span.count as usize).and_then(|end| self.pages.get_mut(span.first as usize..end));
+        run.ok_or(FamilyError::Range)?.fill(family);
+        Ok(())
+    }
+
     /// Image `id` is released (destroyed or recreated): its next use is a first use again.
     pub fn forget_image(&mut self, id: u32) {
         if let Some(f) = self.images.get_mut(id as usize) {

@@ -5,8 +5,8 @@
 //! batch whose pages are still in flight, a full staging ring or a refused upload stays queued for the next boundary.
 
 use crate::com::{
-    Com, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_OUTOFMEMORY, E_POINTER, Guid, Hresult, IID_BISCUIT_PRESENT, IID_COMMAND_QUEUE, IID_IUNKNOWN, IID_PAGEABLE, Interface,
-    S_OK, child_iids, query_interface,
+    Com, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_OUTOFMEMORY, E_POINTER, Guid, Hresult, IID_BISCUIT_PRESENT, IID_COMMAND_QUEUE, IID_PAGEABLE, Interface, S_OK,
+    child_iids, query_interface,
 };
 use crate::descriptors::Heap;
 use crate::list::{Allocator, List, Rec};
@@ -15,6 +15,7 @@ use crate::rt::{Config, Runtime, Section, Stats, Teardown, lock};
 use crate::sync::{Fence, Reach};
 use ash::vk;
 use ash::vk::Handle;
+use biscuit_frame::cbv::PageSpan;
 use biscuit_frame::family::{FamilyMap, Owned, Transfer};
 use biscuit_frame::record::RecordList;
 use biscuit_frame::slots::GuestSlotTable;
@@ -174,6 +175,9 @@ pub struct Owner {
     up: RecordList,
     segs: Vec<vk::CommandBuffer>,
     barriers: Vec<u32>,
+    /// Points of acquire halves submitted on their own (a roll forward): every queue added or reused later waits for
+    /// them, since a later submit of their family may touch the acquired ranges without any tracked dependency.
+    rolled: RetireAt,
     /// A Vulkan failure left state that cannot be undone ([`Stats::fatal`]): all GPU work is refused.
     broken: bool,
 }
@@ -236,6 +240,7 @@ impl Owner {
             up: RecordList::new(),
             segs: Vec::new(),
             barriers: Vec::new(),
+            rolled: RetireAt::NOW,
             broken: false,
         })
     }
@@ -261,7 +266,7 @@ impl Owner {
         if let Some(i) = self.queues.iter().position(|q| q.released && q.kind == kind) {
             let q = &mut self.queues[i];
             q.released = false;
-            q.waits = RetireAt::NOW;
+            q.waits = self.rolled;
             return Ok(i);
         }
         let i = self.queues.len();
@@ -296,7 +301,7 @@ impl Owner {
             pool,
             spare: Vec::new(),
             pending: VecDeque::new(),
-            waits: RetireAt::NOW,
+            waits: self.rolled,
             released: false,
         });
         Ok(i)
@@ -508,7 +513,11 @@ impl Owner {
         blocked |= regions.len() < b.uploads().len();
         let touches_w = |r: &Rec| r.rl.runs() > 0;
         // Step 3: merge, refusing lists whose barrier lands inside a segment (D3) and merging again without them.
+        // `stale` stamps descriptor slots with `seq` (I9), so the attempt consumes it whatever happens next: a stamp
+        // of an attempt that never reached the GPU retires with the in-flight prefix (`poll`'s `done_seq`) instead of
+        // pinning its slots until some later accepted submission happens to reuse the number.
         let seq = self.seq + 1;
+        self.seq = seq;
         let mut keep: Vec<usize> = (0..cand.len()).filter(|&i| !(blocked && touches_w(cand[i].1))).collect();
         let batch = loop {
             let mut rls: Vec<&RecordList> = Vec::with_capacity(keep.len() + 1);
@@ -585,11 +594,17 @@ impl Owner {
             }
             readbacks += usize::from(reads_back);
         }
+        // A transfer that cannot be expressed refuses the batch (fail closed): running without it would use another
+        // family's range. `xf_pages` and `xf_imgs` name exactly what the acquire halves move.
         let mut xf: Vec<(u8, Qfot, RetireAt)> = Vec::new();
+        let mut xf_pages: Vec<PageSpan> = Vec::new();
         for t in &merge.transfers {
-            if let Some(x) = page_qfot(rt, self.first_page, t) {
-                xf.push(x);
-            }
+            let Some((x, span)) = page_qfot(rt, self.first_page, t) else {
+                abandon_ring(&mut self.ring, &self.done);
+                return 0;
+            };
+            xf.push(x);
+            xf_pages.push(span);
         }
         let mut xf_imgs: Vec<u32> = Vec::new();
         for t in &imgs {
@@ -597,10 +612,12 @@ impl Owner {
             waits = waits.merge(users);
             if t.initialized.load(Ordering::Acquire) {
                 if let Ok(Some(tr)) = self.families.image_transfer(t.id, family as u8, users) {
-                    if let Ok(qf) = Qfot::new(image_range(t), u32::from(tr.from), family) {
-                        xf.push((tr.from, qf, users));
-                        xf_imgs.push(t.id);
-                    }
+                    let Ok(qf) = Qfot::new(image_range(t), u32::from(tr.from), family) else {
+                        abandon_ring(&mut self.ring, &self.done);
+                        return 0;
+                    };
+                    xf.push((tr.from, qf, users));
+                    xf_imgs.push(t.id);
                 }
             }
         }
@@ -661,7 +678,7 @@ impl Owner {
             drop(batch);
             abandon_ring(&mut self.ring, &self.done);
             if !xf.is_empty() {
-                self.roll_forward(rt, qi, &xf, &xf_imgs, released);
+                self.roll_forward(rt, qi, &xf, &xf_pages, &xf_imgs, released);
             }
             return 0;
         }
@@ -694,16 +711,16 @@ impl Owner {
         for _ in 0..readbacks {
             Stats::bump(&rt.stats.readback_lists);
         }
-        self.seq = seq;
         self.inflight.push_back((seq, point));
         Stats::bump(&rt.stats.submits);
         accepted.len()
     }
 
     /// After a failed submission whose release halves are queued: submits the matching acquire halves alone on queue
-    /// `qi` after `released` and records the new ownership, so no release stays unmatched or is issued twice. Every
-    /// queue of the family waits for it, so a later release from the family follows it. Fatal when that fails too.
-    fn roll_forward(&mut self, rt: &Runtime, qi: usize, xf: &[(u8, Qfot, RetireAt)], imgs: &[u32], released: RetireAt) {
+    /// `qi` after `released` and records the new ownership, so no release stays unmatched or is issued twice. Only the
+    /// acquired `pages` and `imgs` change owner (the failed batch's first-use ranges stay unowned), and the acquire
+    /// point orders every later submit touching them (see [`Owner::order_after_acquire`]). Fatal when it fails too.
+    fn roll_forward(&mut self, rt: &Runtime, qi: usize, xf: &[(u8, Qfot, RetireAt)], pages: &[PageSpan], imgs: &[u32], released: RetireAt) {
         let d = &rt.dev.device;
         let q = &mut self.queues[qi];
         let family = q.family;
@@ -723,17 +740,33 @@ impl Owner {
             p
         });
         let Some(point) = point else { return self.fail(rt) };
-        self.families.commit(&self.merge);
+        for &span in pages {
+            let _ = self.families.claim_pages(span, family as u8);
+            // The page users order a rebind and the next release of these pages (`FamilyMap::transfers`) after it.
+            for p in span.pages() {
+                if let Some(r) = self.table.get_mut(p) {
+                    r.used_at(point);
+                }
+            }
+        }
         for &id in imgs {
             let _ = self.families.claim_image(id, family as u8);
             if let Some(u) = self.img_users.get_mut(id as usize) {
                 *u = u.after(point);
             }
         }
+        self.order_after_acquire(family, point);
+        Stats::bump(&rt.stats.submits);
+    }
+
+    /// An acquire-only `point` on `family` that no tracked use records: every queue of the family, existing or added
+    /// later, waits for it before its next submission, and a semaphore wait also orders everything submitted after it
+    /// on that queue [A] Vulkan 1.4. Other families reach the ranges only through a release waiting on their users.
+    fn order_after_acquire(&mut self, family: u32, point: Point) {
         for o in self.queues.iter_mut().filter(|o| o.family == family) {
             o.waits = o.waits.after(point);
         }
-        Stats::bump(&rt.stats.submits);
+        self.rolled = self.rolled.after(point);
     }
 
     /// Marks the runtime unusable after a Vulkan failure it cannot undo: every later list, signal and present is
@@ -902,9 +935,7 @@ impl Owner {
                 if let Some(u) = self.img_users.get_mut(id as usize) {
                     *u = u.after(point);
                 }
-                for o in self.queues.iter_mut().filter(|o| o.family == family) {
-                    o.waits = o.waits.after(point);
-                }
+                self.order_after_acquire(family, point);
             }
             Stats::bump(&rt.stats.submits);
         } else if carry.is_some() {
@@ -929,8 +960,9 @@ impl Owner {
     pub unsafe fn destroy(mut self, dev: &Device) {
         // SAFETY: caller contract.
         unsafe {
-            if let (Some(sc), Some(q)) = (self.swapchain.take(), self.queues.iter_mut().find(|q| q.kind == GuestQueue::Direct)) {
-                sc.destroy(&mut q.sub);
+            // The device's presenting main queue (the DIRECT queue's), whether or not the guest created a DIRECT queue.
+            if let Some(sc) = self.swapchain.take() {
+                sc.destroy(&mut Submitter::new(dev, BIND_Q));
             }
             for q in self.queues.drain(..) {
                 dev.device.destroy_command_pool(q.pool, None);
@@ -1020,12 +1052,12 @@ fn stale(rec: &Rec, seq: u64) -> bool {
     })
 }
 
-/// A page-run transfer of the sparse window.
-fn page_qfot(rt: &Runtime, first_page: u32, t: &Transfer) -> Option<(u8, Qfot, RetireAt)> {
+/// A page-run transfer of the sparse window and its span.
+fn page_qfot(rt: &Runtime, first_page: u32, t: &Transfer) -> Option<((u8, Qfot, RetireAt), PageSpan)> {
     let Owned::Pages(span) = t.what else { return None };
     let offset = u64::from(span.first.checked_sub(first_page)?) * PAGE_SIZE;
     let range = QfotRange::Buffer { buffer: rt.window.buffer, offset, size: u64::from(span.count) * PAGE_SIZE };
-    Qfot::new(range, u32::from(t.from), u32::from(t.to)).ok().map(|q| (t.from, q, t.after))
+    Qfot::new(range, u32::from(t.from), u32::from(t.to)).ok().map(|q| ((t.from, q, t.after), span))
 }
 
 /// Every subresource of a texture, staying in `GENERAL`.
@@ -1064,6 +1096,9 @@ pub struct Queue {
     pub index: usize,
     /// Type.
     pub kind: GuestQueue,
+    /// The `IBiscuitPresent` tear-off (answered by DIRECT queues only): part of this object, so it shares its
+    /// reference count and lifetime and holds no reference of its own (no cycle).
+    present: PresentTear,
 }
 
 impl Interface for Queue {
@@ -1095,10 +1130,11 @@ pub fn list_type(ty: u32) -> Option<GuestQueue> {
 pub fn create_queue(rt: &Arc<Runtime>, desc: [u32; 4]) -> Result<*mut c_void, Hresult> {
     let kind = list_type(desc[0]).ok_or(E_INVALIDARG)?;
     let index = lock(&rt.owner).add_queue(rt, kind)?;
-    Ok(Com::create(Queue { rt: rt.clone(), index, kind }))
+    Ok(Com::create(Queue { rt: rt.clone(), index, kind, present: PresentTear { vtbl: &PRESENT_VTBL } }))
 }
 
-/// `QueryInterface`: the PC IIDs, plus [`IID_BISCUIT_PRESENT`] on a DIRECT queue (a new present object).
+/// `QueryInterface`: the PC IIDs, plus [`IID_BISCUIT_PRESENT`] on a DIRECT queue (its embedded tear-off, counted on
+/// the queue). The tear-off's own `QueryInterface` lands here too, so both return the same `IUnknown`.
 unsafe extern "system" fn queue_qi(this: *mut c_void, riid: *const Guid, out: *mut *mut c_void) -> Hresult {
     // SAFETY: COM contract: `riid` is null or a GUID.
     if out.is_null() || riid.is_null() || unsafe { *riid } != IID_BISCUIT_PRESENT {
@@ -1114,7 +1150,7 @@ unsafe extern "system" fn queue_qi(this: *mut c_void, riid: *const Guid, out: *m
     }
     q.add_ref();
     // SAFETY: as above.
-    unsafe { *out = Com::create(PresentObj { rt: q.body.rt.clone(), queue: std::ptr::from_ref(q) }) };
+    unsafe { *out = std::ptr::from_ref(&q.body.present).cast_mut().cast() };
     S_OK
 }
 
@@ -1158,26 +1194,28 @@ unsafe extern "system" fn wait(this: *mut c_void, fence: *mut c_void, value: u64
     // SAFETY: COM contract.
     let (Some(q), Some(f)) = (unsafe { Com::<Queue>::from(this) }, unsafe { Com::<Fence>::from(fence) }) else { return E_INVALIDARG };
     let rt = &q.body.rt;
-    match f.body.core.point_for(&rt.dev.device, value) {
-        Reach::Done => S_OK,
-        Reach::At(p, _) => {
-            let mut o = lock(&rt.owner);
-            let _submit = Section::enter(Section::SUBMIT, &rt.stats);
-            match o.queues.get_mut(q.body.index) {
-                Some(gq) => {
-                    gq.waits = gq.waits.after(p);
-                    S_OK
-                }
-                None => E_INVALIDARG,
-            }
-        }
+    // A completed value still names its signal points: the GPU wait (already satisfied, never a stall) is what makes
+    // the producer queue's writes visible here, also between distinct queues of one family.
+    let after = match f.body.core.point_for(&rt.dev.device, value) {
+        Reach::Done(seen) if seen == RetireAt::NOW => return S_OK,
+        Reach::Done(seen) => seen,
+        Reach::At(p, _) => RetireAt::NOW.after(p),
         // Wait-before-signal seam (refused, counted): a fence value maps to a queue timeline point only when a
         // `Signal` binds it, so a GPU wait for a value no `Signal` reached yet has no point to wait on. Accepting it
         // would need the queue's later submissions held on the CPU until that `Signal`, which D5 forbids.
         Reach::Unsignalled => {
             Stats::bump(&rt.stats.unsignalled_waits);
-            E_INVALIDARG
+            return E_INVALIDARG;
         }
+    };
+    let mut o = lock(&rt.owner);
+    let _submit = Section::enter(Section::SUBMIT, &rt.stats);
+    match o.queues.get_mut(q.body.index) {
+        Some(gq) => {
+            gq.waits = gq.waits.merge(after);
+            S_OK
+        }
+        None => E_INVALIDARG,
     }
 }
 
@@ -1195,41 +1233,56 @@ pub struct BiscuitPlane {
 
 const _: () = assert!(std::mem::size_of::<BiscuitPlane>() == 32);
 
-/// `IBiscuitPresent`, reached from a DIRECT queue.
-pub struct PresentObj {
-    rt: Arc<Runtime>,
-    queue: *const Com<Queue>,
+/// The `IBiscuitPresent` vtable (our IID and layout, spec 19 C3): `IUnknown` delegating to the owning queue, then
+/// `Present`.
+#[repr(C)]
+struct PresentVtbl {
+    qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> Hresult,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    present: unsafe extern "system" fn(*mut c_void, *const BiscuitPlane, u32) -> Hresult,
 }
 
-// SAFETY: `queue` is a counted reference to a `Sync` COM object, released in `Drop`.
-unsafe impl Send for PresentObj {}
-// SAFETY: as above.
-unsafe impl Sync for PresentObj {}
+static PRESENT_VTBL: PresentVtbl = PresentVtbl { qi: tear_qi, add_ref: tear_add_ref, release: tear_release, present };
 
-impl Drop for PresentObj {
-    fn drop(&mut self) {
-        // SAFETY: the reference taken in `queue_qi`.
-        if let Some(q) = unsafe { self.queue.as_ref() } {
-            // SAFETY: we own that reference.
-            unsafe { q.release() };
-        }
-    }
+/// `IBiscuitPresent`: a tear-off embedded in its DIRECT [`Queue`] (COM identity and reference count are the queue's).
+#[repr(C)]
+struct PresentTear {
+    vtbl: &'static PresentVtbl,
 }
 
-impl Interface for PresentObj {
-    const NAME: &'static str = "IBiscuitPresent";
-    const TRAP: usize = 10;
-    const IIDS: &'static [Guid] = &[IID_IUNKNOWN, IID_BISCUIT_PRESENT];
-    fn vtable() -> &'static [usize] {
-        static V: OnceLock<Box<[usize]>> = OnceLock::new();
-        crate::com::build::<Self, 10>(&V, 4, &[(3, present as *const () as usize)])
+/// The owning queue's COM pointer of a tear-off pointer; null for null or a foreign vtable.
+///
+/// # Safety
+/// COM contract: `this` is null or a live COM object pointer.
+unsafe fn tear_owner(this: *mut c_void) -> *mut c_void {
+    // SAFETY: caller contract: a live object starts with its vtable pointer.
+    if this.is_null() || !std::ptr::eq(unsafe { *this.cast::<*const PresentVtbl>() }, &PRESENT_VTBL) {
+        return std::ptr::null_mut();
     }
+    let at = std::mem::offset_of!(Com<Queue>, body) + std::mem::offset_of!(Queue, present);
+    this.cast::<u8>().wrapping_sub(at).cast()
+}
+
+unsafe extern "system" fn tear_qi(this: *mut c_void, riid: *const Guid, out: *mut *mut c_void) -> Hresult {
+    // SAFETY: COM contract.
+    unsafe { queue_qi(tear_owner(this), riid, out) }
+}
+
+unsafe extern "system" fn tear_add_ref(this: *mut c_void) -> u32 {
+    // SAFETY: COM contract.
+    unsafe { crate::com::add_ref::<Queue>(tear_owner(this)) }
+}
+
+unsafe extern "system" fn tear_release(this: *mut c_void) -> u32 {
+    // SAFETY: COM contract: the caller gives up one reference, which is the queue's.
+    unsafe { crate::com::release::<Queue>(tear_owner(this)) }
 }
 
 /// `Present(planes, count)`: one plane in Slice 7 (a second is refused, spec 19 §2).
 unsafe extern "system" fn present(this: *mut c_void, planes: *const BiscuitPlane, count: u32) -> Hresult {
     // SAFETY: COM contract.
-    let Some(p) = (unsafe { Com::<PresentObj>::from(this) }) else { return E_INVALIDARG };
+    let Some(q) = (unsafe { Com::<Queue>::from(tear_owner(this)) }) else { return E_INVALIDARG };
     if count != 1 || planes.is_null() {
         return E_INVALIDARG;
     }
@@ -1241,9 +1294,7 @@ unsafe extern "system" fn present(this: *mut c_void, planes: *const BiscuitPlane
     if l != 0 || t != 0 || r <= 0 || b <= 0 {
         return E_INVALIDARG;
     }
-    // SAFETY: the present object holds a reference on its queue.
-    let Some(q) = (unsafe { p.body.queue.as_ref() }) else { return E_INVALIDARG };
-    present_on(&p.body.rt, q.body.index, &res.body, vk::Extent2D { width: r as u32, height: b as u32 })
+    present_on(&q.body.rt, q.body.index, &res.body, vk::Extent2D { width: r as u32, height: b as u32 })
 }
 
 /// `IBiscuitPresent::Present` of `res` (source extent `src`) on queue `qi` (spec 19 C3). The owner lock is dropped

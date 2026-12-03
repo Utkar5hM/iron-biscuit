@@ -1,14 +1,17 @@
 //! `ID3D12Fence` over queue timeline points and the per-device event watcher (spec 19 D6).
 //!
 //! `Signal(fence, v)` binds `v` to the queue's latest submitted `Point`; `GetCompletedValue` polls those points (a
-//! timeline query, never a wait). `SetEventOnCompletion` registers with one watcher thread per device, which sets the
+//! timeline query, never a wait). A completed point is kept (per queue, highest value) rather than forgotten: a host
+//! observing a timeline value orders nothing on another queue, so a queue `Wait` on a completed value still enqueues a
+//! GPU wait on those points, which makes the producer's writes visible to the consumer queue [A] Vulkan 1.4 (semaphore
+//! signal and wait memory dependencies). The wait is already satisfied, so it never stalls. `SetEventOnCompletion` registers with one watcher thread per device, which sets the
 //! guest's event (a Win32 event handle from the kernel shims) once the value completed; a null event blocks the caller
 //! until then, as on PC [A].
 
 use crate::com::{Com, E_INVALIDARG, Guid, Hresult, IID_FENCE, IID_PAGEABLE, Interface, S_OK, child_iids};
 use crate::rt::{Runtime, lock};
 use ash::vk;
-use biscuit_mem::timeline::Point;
+use biscuit_mem::timeline::{Point, RetireAt};
 use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
@@ -23,6 +26,8 @@ const BLOCK_NS: u64 = 100_000_000;
 #[derive(Default)]
 struct FenceState {
     done: u64,
+    /// Every completed signal point (per queue, highest value): what a GPU wait on `done` must name.
+    seen: RetireAt,
     /// `(fence value, timeline point, raw timeline semaphore)`, in signal order.
     points: Vec<(u64, Point, u64)>,
 }
@@ -30,8 +35,8 @@ struct FenceState {
 /// Where a fence value stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reach {
-    /// Completed.
-    Done,
+    /// Completed, by the signal points in this set (empty for an initial value or a signal with nothing submitted).
+    Done(RetireAt),
     /// Reached by the first signal at this point (and its raw timeline semaphore).
     At(Point, u64),
     /// No signal reaches it yet.
@@ -54,15 +59,17 @@ impl FenceCore {
     /// The highest signalled value whose point completed.
     pub fn completed(&self, d: &ash::Device) -> u64 {
         let mut s = lock(&self.state);
-        let mut done = s.done;
+        let (mut done, mut seen) = (s.done, s.seen);
         s.points.retain(|&(v, p, sem)| {
             let hit = reached(d, p, sem);
             if hit {
                 done = done.max(v);
+                seen = seen.after(p);
             }
             !hit
         });
         s.done = done;
+        s.seen = seen;
         done
     }
 
@@ -78,10 +85,11 @@ impl FenceCore {
 
     /// Where value `v` stands.
     pub fn point_for(&self, d: &ash::Device, v: u64) -> Reach {
-        if self.completed(d) >= v {
-            return Reach::Done;
-        }
+        let done = self.completed(d);
         let s = lock(&self.state);
+        if done >= v {
+            return Reach::Done(s.seen);
+        }
         s.points.iter().find(|x| x.0 >= v).map_or(Reach::Unsignalled, |&(_, p, sem)| Reach::At(p, sem))
     }
 }
@@ -132,7 +140,7 @@ unsafe extern "system" fn set_event(this: *mut c_void, v: u64, event: *mut c_voi
     }
     loop {
         match core.point_for(d, v) {
-            Reach::Done => return S_OK,
+            Reach::Done(_) => return S_OK,
             Reach::At(p, sem) => {
                 use ash::vk::Handle;
                 let (sems, values) = ([vk::Semaphore::from_raw(sem)], [p.value]);
