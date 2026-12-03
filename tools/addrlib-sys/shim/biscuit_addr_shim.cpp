@@ -3,6 +3,7 @@
 // AddrLib interface (docs/specs/04-offline-gfx103-oracle-and-addrlib-abi.md section B.3).
 // Surface info: a BCn `format` selects convention (a) of spec 04 B.5 (pixel dims, bpp 0); otherwise dims and bpp are
 // in elements. Addr-from-coord always takes convention (b) (element dims, bpp per element); the Rust side converts.
+// Fragments equal samples (no EQAA); `num_slices` is the depth of a 3D surface; `sample` is the fragment coordinate.
 
 #include "addrinterface.h"
 #include "amdgpu_asic_addr.h"
@@ -23,12 +24,13 @@ struct XbSurfaceIn {
 struct XbSurfaceOut {
     uint64_t surf_size, slice_size, base_align;
     uint32_t pitch, height, bpp, block_width, block_height, mip_chain_in_tail, first_mip_in_tail, equation_index;
+    uint32_t block_slices;
 };
 struct XbMip {
     uint64_t macro_block_offset;
     uint32_t mip_tail_offset, tail_x, tail_y, tail_z, pitch, height, depth, equation_index;
 };
-struct XbCoord { uint32_t x, y, slice, mip; };
+struct XbCoord { uint32_t x, y, slice, mip, sample; };
 
 static VOID* ADDR_API biscuit_alloc(const ADDR_ALLOCSYSMEM_INPUT* in) { return std::malloc(in->sizeInBytes); }
 static ADDR_E_RETURNCODE ADDR_API biscuit_free(const ADDR_FREESYSMEM_INPUT* in) { std::free(in->pVirtAddr); return ADDR_OK; }
@@ -70,6 +72,7 @@ int biscuit_addr_surface_info(void* lib, const XbSurfaceIn* s, XbSurfaceOut* o, 
     in.numSlices = s->num_slices;
     in.numMipLevels = s->num_mips > 16 ? 16 : s->num_mips;
     in.numSamples = s->num_samples;
+    in.numFrags = s->num_samples;
     ADDR_E_RETURNCODE rc = Addr2ComputeSurfaceInfo(lib, &in, &out);
     if (rc != ADDR_OK) return static_cast<int>(rc);
     o->surf_size = out.surfSize;
@@ -83,6 +86,7 @@ int biscuit_addr_surface_info(void* lib, const XbSurfaceIn* s, XbSurfaceOut* o, 
     o->mip_chain_in_tail = out.mipChainInTail;
     o->first_mip_in_tail = out.firstMipIdInTail;
     o->equation_index = out.equationIndex;
+    o->block_slices = out.blockSlices;
     for (uint32_t i = 0; i < in.numMipLevels && i < cap; i++) {
         const ADDR2_MIP_INFO& m = mip_info[i];
         mips[i].macro_block_offset = m.macroBlockOffset;
@@ -111,6 +115,7 @@ int biscuit_addr_from_coords(void* lib, const XbSurfaceIn* s, const XbCoord* coo
     in.numSlices = s->num_slices;
     in.numMipLevels = s->num_mips;
     in.numSamples = s->num_samples;
+    in.numFrags = s->num_samples;
     in.pipeBankXor = s->pipe_bank_xor;
     for (uint32_t i = 0; i < n; i++) {
         ADDR2_COMPUTE_SURFACE_ADDRFROMCOORD_OUTPUT out = {};
@@ -119,6 +124,7 @@ int biscuit_addr_from_coords(void* lib, const XbSurfaceIn* s, const XbCoord* coo
         in.y = coords[i].y;
         in.slice = coords[i].slice;
         in.mipId = coords[i].mip;
+        in.sample = coords[i].sample;
         ADDR_E_RETURNCODE rc = Addr2ComputeSurfaceAddrFromCoord(lib, &in, &out);
         if (rc != ADDR_OK) return static_cast<int>(rc);
         addrs[i] = out.addr;

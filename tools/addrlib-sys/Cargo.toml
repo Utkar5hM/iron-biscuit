@@ -12,6 +12,9 @@ build = "build.rs"
 name = "addrlib-oracle"
 path = "src/main.rs"
 
+[dependencies]
+biscuit-stream = { path = "../../crates/stream" }
+
 [build-dependencies]
 cc.workspace = true
 

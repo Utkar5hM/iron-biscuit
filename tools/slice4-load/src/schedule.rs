@@ -7,7 +7,7 @@
 //! all in the slice's one 64 KiB tail block, so one staging span per slice), then one non-tail level per frame.
 
 use crate::payload::{self, Format};
-use biscuit_stream::tile::{ChipCfg, Surface, SwizzleMode, TileError};
+use biscuit_stream::tile::{ChipCfg, Dim, Surface, SwizzleMode, TileError};
 use std::ops::Range;
 
 /// GFX10.3 64 KiB swizzle modes of the Spec 12 §2 matrix.
@@ -93,6 +93,8 @@ impl Request {
             mips: self.mips,
             pbx: self.pbx,
             chip: ChipCfg::NAVI21_0X444,
+            dim: Dim::D2,
+            samples: 1,
         }
     }
     /// Upload events, coarse → fine: the tail levels as one range (one tail-block span per slice), then each

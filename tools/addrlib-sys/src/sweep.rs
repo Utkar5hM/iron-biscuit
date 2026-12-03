@@ -194,7 +194,7 @@ pub fn run(chip: Chip, threads: usize) -> Result<bool, String> {
 }
 
 /// Print the probed tables plus the chip-revision and RB+ controls.
-fn report_tables(lib: &AddrLib, tables: &[ModeEq], struck: &[(u32, u32)]) -> Result<(), String> {
+fn report_tables(lib: &AddrLib, tables: &[ModeEq], struck: &[model::Key]) -> Result<(), String> {
     println!("struck (mode, bpe): {struck:?}");
     for t in tables {
         let pbx_is_shift8 = t.pbx.iter().enumerate().all(|(b, &p)| p == 1 << (b + 8));
@@ -353,7 +353,7 @@ fn edges(n: u32, b: u32) -> Vec<u32> {
 
 fn coords_for(t: &ModeEq, l: &Layout, slice: u32, mip: u32, full: bool, rng: &mut Rng) -> Vec<Coord> {
     let m = &l.mips[mip as usize];
-    let c = |x, y| Coord { x, y, slice, mip };
+    let c = |x, y| Coord { x, y, slice, mip, sample: 0 };
     if full || m.tail.is_some() || u64::from(m.w) * u64::from(m.h) <= 8192 {
         return (0..m.h).flat_map(|y| (0..m.w).map(move |x| c(x, y))).collect();
     }

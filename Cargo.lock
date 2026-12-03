@@ -15,6 +15,7 @@ dependencies = [
 name = "biscuit-addrlib-sys"
 version = "0.0.0"
 dependencies = [
+ "biscuit-stream",
  "cc",
 ]
 

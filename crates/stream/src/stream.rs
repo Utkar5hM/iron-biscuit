@@ -575,10 +575,10 @@ mod tests {
     /// P1-11: a 64 MiB 4K RGBA8 mip 0 exceeds a 128 MiB ring's 32 MiB span limit; its region chunks stage one by one.
     #[test]
     fn large_mip_stages_in_chunks() -> Result<(), StreamError> {
-        use crate::tile::{ChipCfg, Format, Surface, SwizzleMode};
+        use crate::tile::{ChipCfg, Dim, Format, Surface, SwizzleMode};
         let ring = 128 << 20;
         let mut s = Streamer::new(StagingRing::new(ring, 64)?);
-        let surf = Surface { mode: SwizzleMode::Sw64KbS, format: Format::R8G8B8A8Unorm, width_px: 4096, height_px: 4096, slices: 1, mips: 13, pbx: 0, chip: ChipCfg::NAVI21_0X444 };
+        let surf = Surface { mode: SwizzleMode::Sw64KbS, format: Format::R8G8B8A8Unorm, width_px: 4096, height_px: 4096, slices: 1, mips: 13, pbx: 0, chip: ChipCfg::NAVI21_0X444, dim: Dim::D2, samples: 1 };
         let region = surf.region_span(0, 0).map_err(|_| StreamError::BadState)?;
         assert_eq!((region.size, s.decoded(region.size)), (64 << 20, Err(StreamError::TooLarge)));
         let chunks = surf.region_chunks(0, 0, s.ring().max_span()).map_err(|_| StreamError::BadState)?;

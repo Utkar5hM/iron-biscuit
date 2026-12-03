@@ -78,11 +78,11 @@ pub struct SurfaceIn {
     pub width: u32,
     /// Mip 0 height (pixels with a BCn `format`, else elements).
     pub height: u32,
-    /// Array slices or depth.
+    /// Array slices, or the depth of a 3D surface.
     pub num_slices: u32,
     /// Mip levels (at most 16).
     pub num_mips: u32,
-    /// Samples (1 for textures).
+    /// Samples; the shim passes it as the fragment count too (no EQAA).
     pub num_samples: u32,
     /// Pipe/bank XOR, only meaningful for `_X` modes (ignored by surface info).
     pub pipe_bank_xor: u32,
@@ -124,6 +124,8 @@ pub struct SurfaceOut {
     pub first_mip_in_tail: u32,
     /// Address-equation index.
     pub equation_index: u32,
+    /// Swizzle block depth in slices (1 for thin layouts).
+    pub block_slices: u32,
 }
 
 /// One mip level (mirrors `XbMip`). Byte offset of the level's origin = `macro_block_offset + mip_tail_offset`.
@@ -158,10 +160,12 @@ pub struct Coord {
     pub x: u32,
     /// Y in elements.
     pub y: u32,
-    /// Array slice.
+    /// Array slice, or z of a 3D surface.
     pub slice: u32,
     /// Mip level.
     pub mip: u32,
+    /// Sample (fragment) index.
+    pub sample: u32,
 }
 
 #[cfg(biscuit_addrlib)]

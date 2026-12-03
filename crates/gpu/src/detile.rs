@@ -1,5 +1,6 @@
-//! GPU detile pipeline (spec 12 §5): one compute dispatch per (mip, slice) region turns a GFX10.3 64KB-block or linear
-//! staging span into packed rows in W, ready for `vkCmdCopyBufferToImage2`.
+//! GPU detile pipeline (spec 12 §5, spec 21 W3): one compute dispatch per (mip, slice) region turns a GFX10.3
+//! 64KB-block or linear staging span into packed rows in W, ready for `vkCmdCopyBufferToImage2`. An *ext* dispatch
+//! (`shape` bit 13: 3D, or MSAA with bit 14) covers every z or sample of the region as `ez` packed planes.
 //!
 //! The shader (`shaders/detile.comp`, committed SPIR-V rebuilt by `cargo xtask check`) reads and writes memory by BDA
 //! only and takes the 128 B push words `biscuit_stream::tile` returns; this module never interprets them beyond the
@@ -118,9 +119,10 @@ impl DetilePipeline {
         self.layout
     }
 
-    /// Binds the pipeline, pushes `push` and dispatches `(ceil(ex/8), ceil(ey/8), 1)` for one (mip, slice) region of
-    /// 4, 8 or 16 B elements (1 B / 2 B: [`DetilePipeline::record_dispatch_subdword`]). `extent` (elements) must equal
-    /// the push words' `extent` field (word 6); an empty extent records nothing.
+    /// Binds the pipeline, pushes `push` and dispatches `(ceil(ex/8), ceil(ey/8), ez)` for one (mip, slice) region of
+    /// 4, 8 or 16 B elements (1 B / 2 B: [`DetilePipeline::record_dispatch_subdword`]); `ez` is 1, or word 13's planes
+    /// for an ext push (which also needs `shaderInt64` reads of its 64 B ext row, live while the dispatch runs).
+    /// `extent` (elements) must equal the push words' `extent` field (word 6); an empty extent records nothing.
     ///
     /// # Safety
     /// `cb` is a recording command buffer of this device outside a render pass instance, on a compute-capable queue;
@@ -160,6 +162,7 @@ impl DetilePipeline {
         if ex > 0xFFFF || ey > 0xFFFF || push[6] != ex | (ey << 16) {
             return Err(Error::Invalid("dispatch extent differs from the push words' extent"));
         }
+        let ez = planes(push)?;
         if ex == 0 || ey == 0 {
             return Ok(());
         }
@@ -184,16 +187,27 @@ impl DetilePipeline {
                     (fns.cmd_push_data)(cb, &info);
                 }
             }
-            d.cmd_dispatch(cb, ex.div_ceil(DETILE_GROUP), ey.div_ceil(DETILE_GROUP), 1);
+            d.cmd_dispatch(cb, ex.div_ceil(DETILE_GROUP), ey.div_ceil(DETILE_GROUP), ez);
         }
         Ok(())
     }
 }
 
+/// Dispatch z of `push`: 1, or the planes of an ext push (`shape` bit 13, word 13 low half, 1..=0xFFFF).
+fn planes(push: &[u32; 32]) -> Result<u32> {
+    if push[10] & 0x2000 == 0 {
+        return Ok(1);
+    }
+    match push[13] & 0xFFFF {
+        0 => Err(Error::Invalid("ext detile with zero planes")),
+        ez => Ok(ez),
+    }
+}
+
 /// The dword-padded device-address footprints `(source, destination)` of a 1 B / 2 B detile of `push` over
-/// `(ex, ey)` elements, from the push words alone (spec 12 §5 ABI): linear sources exactly, swizzled ones as the 64 KiB
-/// blocks between the first and the last block the extent reaches; destinations as the rows' bytes. Both widen to
-/// whole dwords. `Invalid` for an empty extent or an address overflow.
+/// `(ex, ey)` elements, from the push words alone (spec 12 §5, spec 21 W3 ABI): linear sources exactly, swizzled ones as
+/// the 64 KiB blocks between the first block the extent reaches and the last one of the last 3D z plane; destinations
+/// as the rows' bytes of every plane. Both widen to whole dwords. `Invalid` for an empty extent or an address overflow.
 pub fn subdword_footprint(push: &[u32; 32], (ex, ey): (u32, u32)) -> Result<(Range<u64>, Range<u64>)> {
     const BAD: Error = Error::Invalid("detile footprint out of range");
     if ex == 0 || ey == 0 {
@@ -203,16 +217,20 @@ pub fn subdword_footprint(push: &[u32; 32], (ex, ey): (u32, u32)) -> Result<(Ran
     let (src, dst, base, pitch, row, shape) = (w(0) | w(1) << 32, w(2) | w(3) << 32, w(4), w(5), w(8), push[10]);
     let bpe_log2 = shape & 0xF;
     let (ex, ey) = (u64::from(ex), u64::from(ey));
+    let ez = u64::from(planes(push)?);
+    // 3D: the last z plane starts `(ez - 1) >> bd_log2` planes of `plane_blocks` blocks later; samples share blocks.
+    let last_plane = if shape & 0x6000 == 0x2000 { ((ez - 1) >> (push[13] >> 16 & 0xF)) * w(14) } else { 0 };
     let rel = if shape & 0x1000 != 0 {
         base..base + (((ey - 1) * row + ex) << bpe_log2)
     } else {
         let (tx, ty) = (u64::from(push[7] & 0xFFFF), u64::from(push[7] >> 16));
         let (bw, bh) = ((shape >> 4) & 0xF, (shape >> 8) & 0xF);
         let block = |x: u64, y: u64| ((y >> bh) * row + (x >> bw)) << 16;
-        base + block(tx, ty)..base + block(ex - 1 + tx, ey - 1 + ty) + (1 << 16)
+        base + block(tx, ty)..base + (last_plane << 16) + block(ex - 1 + tx, ey - 1 + ty) + (1 << 16)
     };
     let source = src.wrapping_add(rel.start)..src.wrapping_add(rel.end);
-    let rows = (ey - 1).checked_mul(pitch).and_then(|r| r.checked_add(ex << bpe_log2)).ok_or(BAD)?;
+    let rows = (ey - 1).checked_mul(pitch).and_then(|r| r.checked_add(ex << bpe_log2));
+    let rows = rows.and_then(|r| (ez - 1).checked_mul(w(15))?.checked_add(r)).ok_or(BAD)?;
     let dest = dst..dst.checked_add(rows).ok_or(BAD)?;
     let pad = |r: Range<u64>| -> Option<Range<u64>> { (r.start < r.end).then_some(r.start & !3..r.end.checked_next_multiple_of(4)?) };
     Ok((pad(source).ok_or(BAD)?, pad(dest).ok_or(BAD)?))
@@ -281,6 +299,14 @@ mod tests {
         (w[7], w[10]) = (256 << 16, 8 << 4 | 8 << 8);
         let (src, _) = subdword_footprint(&w, (300, 10))?;
         assert_eq!(src, 0x10_0000 + (2 << 16)..0x10_0000 + (4 << 16), "block row 1, blocks 0 and 1");
+        // 3D ext: 3 z planes 5 blocks apart, destination planes 3000 B apart; MSAA (bit 14): samples share blocks.
+        (w[10], w[13], w[14], w[15]) = (8 << 4 | 8 << 8 | 1 << 13, 3, 5, 3000);
+        let (src, dst) = subdword_footprint(&w, (300, 10))?;
+        assert_eq!((src.end, dst), (0x10_0000 + ((10 + 4) << 16), 0x2000..0x2000 + 2 * 3000 + 9 * 300 + 300));
+        w[10] |= 1 << 14;
+        assert_eq!(subdword_footprint(&w, (300, 10))?.0.end, 0x10_0000 + (4 << 16));
+        w[13] = 0;
+        assert!(subdword_footprint(&w, (300, 10)).is_err(), "zero planes");
         Ok(())
     }
 }

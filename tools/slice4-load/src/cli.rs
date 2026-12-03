@@ -20,6 +20,8 @@ pub enum DeviceSel {
 pub enum Mode {
     /// GPU detile == CPU `tile::detile` (T1).
     Parity,
+    /// T1 over the spec 21 §6 rows (1 B / 2 B, `Z_X`, 3D, MSAA) on the detiled buffer (not part of `all`).
+    Parity8,
     /// End-to-end frames, RT_A == RT_B.
     Render,
     /// Stage 4D tables.
@@ -41,6 +43,7 @@ pub struct Args {
     pub plant_transfer_hazard: bool,
     pub plant_staging_reuse: bool,
     pub plant_bad_swizzle: bool,
+    pub plant_sample_swap: bool,
 }
 
 /// Result of parsing.
@@ -52,7 +55,8 @@ pub enum Cli {
 
 /// Usage text.
 pub const USAGE: &str = "usage: slice4-load [--frames N] [--device <uuid|index|rtx|amd>] [--validate] [--async-queue]
-                   [--mode <parity|render|bench|alloc|all>] [--plant-transfer-hazard] [--plant-staging-reuse] [--plant-bad-swizzle]
+                   [--mode <parity|parity8|render|bench|alloc|all>] [--plant-transfer-hazard] [--plant-staging-reuse]
+                   [--plant-bad-swizzle] [--plant-sample-swap]
 defaults: --frames 2000 --mode all, all devices";
 
 fn parse_device(s: &str) -> Result<DeviceSel, String> {
@@ -73,11 +77,12 @@ fn parse_device(s: &str) -> Result<DeviceSel, String> {
 fn parse_mode(s: &str) -> Result<Mode, String> {
     match s {
         "parity" => Ok(Mode::Parity),
+        "parity8" => Ok(Mode::Parity8),
         "render" => Ok(Mode::Render),
         "bench" => Ok(Mode::Bench),
         "alloc" => Ok(Mode::Alloc),
         "all" => Ok(Mode::All),
-        _ => Err(format!("bad --mode `{s}` (parity, render, bench, alloc or all)")),
+        _ => Err(format!("bad --mode `{s}` (parity, parity8, render, bench, alloc or all)")),
     }
 }
 
@@ -92,6 +97,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
         plant_transfer_hazard: false,
         plant_staging_reuse: false,
         plant_bad_swizzle: false,
+        plant_sample_swap: false,
     };
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
@@ -112,10 +118,11 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
             "--plant-transfer-hazard" => a.plant_transfer_hazard = true,
             "--plant-staging-reuse" => a.plant_staging_reuse = true,
             "--plant-bad-swizzle" => a.plant_bad_swizzle = true,
+            "--plant-sample-swap" => a.plant_sample_swap = true,
             "-h" | "--help" => return Ok(Cli::Help),
             _ => return Err(format!("unknown argument `{flag}`")),
         }
-        if inline.is_some() && matches!(flag.as_str(), "--validate" | "--async-queue" | "--plant-transfer-hazard" | "--plant-staging-reuse" | "--plant-bad-swizzle") {
+        if inline.is_some() && matches!(flag.as_str(), "--validate" | "--async-queue" | "--plant-transfer-hazard" | "--plant-staging-reuse" | "--plant-bad-swizzle" | "--plant-sample-swap") {
             return Err(format!("{flag} takes no value"));
         }
     }
@@ -146,8 +153,9 @@ mod tests {
             plant_transfer_hazard: true,
             plant_staging_reuse: true,
             plant_bad_swizzle: true,
+            plant_sample_swap: true,
         };
-        let line = "--frames 50 --device=RTX --validate --async-queue --mode render --plant-transfer-hazard --plant-staging-reuse --plant-bad-swizzle";
+        let line = "--frames 50 --device=RTX --validate --async-queue --mode render --plant-transfer-hazard --plant-staging-reuse --plant-bad-swizzle --plant-sample-swap";
         assert_eq!(p(line), Ok(Cli::Run(want)));
     }
 
@@ -163,5 +171,6 @@ mod tests {
         assert!(p("--frames").is_err() && p("--frames x").is_err() && p("--mode foo").is_err());
         assert!(p("--bogus").is_err() && p("--validate=1").is_err());
         assert_eq!(p("--help"), Ok(Cli::Help));
+        assert!(matches!(p("--mode parity8"), Ok(Cli::Run(Args { mode: Mode::Parity8, .. }))));
     }
 }

@@ -5,6 +5,7 @@
 //!   (BCn `--format` takes pixel dims; else `--bpp` with element dims). Add `--x 3 --y 5 --mip 0` for one element.
 //! - `--emit-equations`: probe the GFX10.3 equation and mip-tail tables (spec 12 §3 E1/E4) and print them as Rust.
 //! - `--sweep-slice4`: run the spec 12 §4 sweep against the pure-equation model in `model.rs`.
+//! - `--sweep-slice8`: run the spec 21 §6 W2 sweep against `biscuit_stream::tile` (`sweep8.rs`).
 //!
 //! Options: `--swizzle --format --bpp --width --height --mips --slices --pbx --x --y --mip --slice --gb-addr-config
 //! --revision --threads`.
@@ -12,6 +13,7 @@
 mod model;
 mod sha256;
 mod sweep;
+mod sweep8;
 
 use std::process::ExitCode;
 use biscuit_addrlib_sys::{AddrLib, Chip, Coord, SurfaceIn};
@@ -47,9 +49,12 @@ fn run() -> Result<bool, String> {
         print!("{}", model::emit_rust(&lib)?);
         return Ok(true);
     }
+    let threads = get("--threads")?.map_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()), |t| t as usize).max(1);
     if flag("--sweep-slice4") {
-        let threads = get("--threads")?.map_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()), |t| t as usize);
-        return sweep::run(chip, threads.max(1));
+        return sweep::run(chip, threads);
+    }
+    if flag("--sweep-slice8") {
+        return sweep8::run(chip, threads);
     }
     let lib = AddrLib::new(chip)?;
     let surface = SurfaceIn {
@@ -70,7 +75,7 @@ fn run() -> Result<bool, String> {
         println!("mip {i}: {mip:?}");
     }
     if let (Some(x), Some(y)) = (get("--x")?, get("--y")?) {
-        let coord = Coord { x, y, slice: get("--slice")?.unwrap_or(0), mip: get("--mip")?.unwrap_or(0) };
+        let coord = Coord { x, y, slice: get("--slice")?.unwrap_or(0), mip: get("--mip")?.unwrap_or(0), sample: get("--sample")?.unwrap_or(0) };
         println!("{coord:?}: byte {}", lib.addr_from_coord(&surface, coord)?);
     }
     Ok(true)

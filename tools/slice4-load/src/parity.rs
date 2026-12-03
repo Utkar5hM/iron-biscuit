@@ -16,7 +16,7 @@ use ash::vk;
 use biscuit_gpu::{DescriptorHeaps, DetileMode, DetilePipeline, StagingBuffer};
 use biscuit_mem::timeline::{Point, RetireAt};
 use biscuit_stream::stream::{StagingRing, StreamError};
-use biscuit_stream::tile::{ChipCfg, Surface, SwizzleMode};
+use biscuit_stream::tile::{ChipCfg, Dim, Surface, SwizzleMode};
 
 /// Surface sizes of the sweep (pixels).
 const DIMS: [(u32, u32); 7] = [(1, 1), (3, 5), (17, 17), (65, 129), (250, 127), (512, 256), (1023, 513)];
@@ -99,7 +99,7 @@ fn surfaces() -> Vec<(Surface, Format)> {
             for &(w, h) in &DIMS {
                 for &slices in &SLICES {
                     let mips = payload::mip_count(w, h);
-                    out.push((Surface { mode, format: fmt.tile(), width_px: w, height_px: h, slices, mips, pbx, chip: ChipCfg::NAVI21_0X444 }, fmt));
+                    out.push((Surface { mode, format: fmt.tile(), width_px: w, height_px: h, slices, mips, pbx, chip: ChipCfg::NAVI21_0X444, dim: Dim::D2, samples: 1 }, fmt));
                 }
             }
         }

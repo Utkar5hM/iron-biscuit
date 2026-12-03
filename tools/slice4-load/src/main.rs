@@ -18,6 +18,7 @@ mod cli;
 mod ctx;
 mod isa;
 mod parity;
+mod parity8;
 #[path = "gen.rs"]
 mod payload;
 mod render;
@@ -125,6 +126,25 @@ fn run_device(a: &Args, c: &Candidate, amd: Option<&Candidate>) -> Res<bool> {
             if r.pass() { "PASS" } else { "FAIL" }
         );
         ok &= r.pass() && (!a.plant_bad_swizzle || r.planted > 0);
+    }
+    if a.mode == Mode::Parity8 {
+        let planting = a.plant_bad_swizzle || a.plant_sample_swap;
+        let r = parity8::run(&mut ctx, a.plant_bad_swizzle, a.plant_sample_swap)?;
+        println!(
+            "parity8 (T1, spec 21 rows): {} surfaces, {} dispatches ({} ext, {} 1 B / 2 B), {:.1} MiB, mismatches {}, MSAA sample tags {} ok {} wrong, planted {} detected {} -> {}",
+            r.surfaces,
+            r.dispatches,
+            r.ext_dispatches,
+            r.subdword_dispatches,
+            r.bytes as f64 / f64::from(1 << 20),
+            r.mismatches,
+            r.msaa_tags,
+            r.msaa_tag_errors,
+            r.planted,
+            r.planted_detected,
+            if r.pass(planting) { "PASS" } else { "FAIL" }
+        );
+        ok &= r.pass(planting) && (!planting || r.planted > 0);
     }
     if a.mode == Mode::Alloc {
         ok &= alloc::run(&mut ctx)?;

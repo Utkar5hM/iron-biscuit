@@ -18,7 +18,7 @@ use crate::Res;
 use ash::vk;
 use biscuit_gpu::{DetileMode, DetilePipeline, StagingBuffer};
 use biscuit_mem::timeline::Point;
-use biscuit_stream::tile::{ChipCfg, Surface, SwizzleMode};
+use biscuit_stream::tile::{ChipCfg, Dim, Surface, SwizzleMode};
 use std::time::Instant;
 
 const SIZE: u32 = 4096;
@@ -67,7 +67,7 @@ fn detile(ctx: &mut Ctx<'_>) -> Res<()> {
         println!("bench: detile {SIZE}x{SIZE} full chain, 1 slice ({} GPU reps classic, {CPU_REPS} CPU passes on 1 thread)", GPU_REPS);
         for mode in MODES {
             for fmt in FORMATS {
-                let surf = Surface { mode, format: fmt.tile(), width_px: SIZE, height_px: SIZE, slices: 1, mips: payload::mip_count(SIZE, SIZE), pbx: 0, chip: ChipCfg::NAVI21_0X444 };
+                let surf = Surface { mode, format: fmt.tile(), width_px: SIZE, height_px: SIZE, slices: 1, mips: payload::mip_count(SIZE, SIZE), pbx: 0, chip: ChipCfg::NAVI21_0X444, dim: Dim::D2, samples: 1 };
                 let size = surf.layout()?.surf_size;
                 if size > STAGING {
                     return Err(format!("bench: {mode:?} {fmt:?} needs {size} staging bytes").into());
