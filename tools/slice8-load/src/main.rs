@@ -342,6 +342,9 @@ fn run_device(args: &Args, c: &Candidate, work: &Path) -> Res<Outcome> {
         process.traps(),
         process.probes()
     );
+    let sample: Vec<String> = log.stream_sample.iter().map(|&(n, t)| format!("scenario {n} {:.2} ms", t as f64 * 1.0e3 / log.qpf.max(1) as f64)).collect();
+    let worst = log.stream_sample.iter().map(|s| s.1).max().unwrap_or(0) as f64 * 1.0e3 / log.qpf.max(1) as f64;
+    println!("telemetry (report only): stream to sample, first enqueue to the sampled readback, per texture scenario: {}; p99 (the worst of {}) {worst:.2} ms", sample.join(", "), sample.len());
     // Spec 21 R1a: `--gate-r1` runs only (layers off, no plant; enforced by the command line).
     if let Some(why) = record_gate(&log, args.gate_r1) {
         println!("problem: {why}");

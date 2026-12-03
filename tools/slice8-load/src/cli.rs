@@ -54,7 +54,7 @@ pub const USAGE: &str = "usage: slice8-load [--device <rtx|amd|index|name|uuid>]
                    [--plant <corrupt-stream|source-tree-path|qfot-drop-release|swizzle-eq>] [--draws N] [--gate-r1]
 defaults: every device in turn (the discrete GPU first), no validation layer
 --validate   run under the Khronos validation layer with synchronization validation (implicit layers off)
---draws      the recording thread records N draws per R1 list instead of 3 (4 to 4096)
+--draws      the recording thread records N draws per R1 list instead of 3 (4 to 16384)
 --gate-r1    the spec 21 R1 gate run (R1a): implies --draws 1000, layers off, no plant; fails unless every draw list
              recorded 1,000 draws, no sample is missing and the record p50 is at most 250 ns/draw. Without it the
              record times (3 draws per list by default) are reported, not gated
@@ -81,7 +81,7 @@ pub fn parse(mut argv: impl Iterator<Item = String>) -> Result<Cli, String> {
                 continue;
             }
             "--draws" => {
-                a.draws = value()?.parse().ok().filter(|n| (4..=biscuit_guests::slice8::MAX_DRAWS).contains(n)).ok_or("--draws needs a number from 4 to 4096")?;
+                a.draws = value()?.parse().ok().filter(|n| (4..=biscuit_guests::slice8::MAX_DRAWS).contains(n)).ok_or("--draws needs a number from 4 to 16384")?;
                 continue;
             }
             "--gate-r1" => {

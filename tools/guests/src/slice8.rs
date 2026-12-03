@@ -230,6 +230,9 @@ pub const REC_DISPATCH: u64 = 1;
 pub const REC_DRAW: u64 = 2;
 /// Lists the guest recorded in all: `a` (the `N3_RECORD` notes it owes), noted before `N3_RESULT`.
 pub const N3_LISTS: u32 = 14;
+/// A texture scenario (spec 24 H0 item 5, report only): `a` = scenario, `b` = QPC ticks from its first storage enqueue
+/// to the return of the DIRECT list that sampled every streamed texel (stream to sample).
+pub const N3_STREAM_SAMPLE: u32 = 15;
 
 /// `Host3::data` kinds: a scenario 1 destination (`index` = request).
 pub const D_STREAM: u32 = 1;
@@ -257,7 +260,7 @@ pub const RESULT_STRANDED: u32 = 0xFFFF_0010;
 /// Draws per R1 list when `Host3::draws` is 0, as `slice7`'s `DRAWS_PER_LIST`.
 pub const DRAWS_PER_LIST: u32 = 3;
 /// Most draws per R1 list (`slice8-load --draws`).
-pub const MAX_DRAWS: u32 = 4096;
+pub const MAX_DRAWS: u32 = 16384;
 /// R1 lists recorded after each texture scenario that streamed a 2D texture. Each draw samples one of those textures
 /// in its vertex stage; the texture table and the root CBV change before every draw.
 pub const DRAW_LISTS: u32 = 48;

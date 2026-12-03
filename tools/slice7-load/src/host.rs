@@ -118,6 +118,10 @@ pub struct Log {
     pub qpf: u64,
     pub result: Option<(u64, u64)>,
     pub hresults: Vec<(u64, u64)>,
+    /// `(ticks, path)` of every timed fence wait (`--fence-latency`, spec 24 H0 item 4).
+    pub fences: Vec<(u64, u64)>,
+    /// When the first frame matched the expected readback (launch to first correct frame).
+    pub first_ok: Option<std::time::Instant>,
 }
 
 static LOG: Mutex<Option<Log>> = Mutex::new(None);
@@ -198,6 +202,7 @@ unsafe extern "system" fn note(key: u32, a: u64, b: u64) {
         N_PSO => l.pso_ticks = a,
         N_QPF => l.qpf = a,
         N_HRESULT => l.hresults.push((a, b)),
+        N_FENCE => l.fences.push((a, b)),
         _ => {}
     });
 }
@@ -249,8 +254,10 @@ unsafe extern "system" fn frame(n: u32, data: *const u8, bytes: u64) -> u32 {
             }
             return l.stop_on_wrong;
         }
+        l.first_ok.get_or_insert_with(std::time::Instant::now);
         false
     });
+    unprobed(|| crate::count::frame(n));
     u32::from(stop || CLOSED.load(Ordering::Acquire))
 }
 

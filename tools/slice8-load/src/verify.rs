@@ -272,6 +272,18 @@ pub fn scenarios(log: &Log, a: &Assets, plant: Option<Plant>) -> (Vec<String>, u
     wrong += tiled(log, a, 6, "6 tiled 3D upload", "R8G8 64KB_R_X 96x80x24, R8 64KB_Z_X 200x144x16, RGBA8 64KB_R_X 64x64x9 (entropy); first, middle and last depth slice of every mip, each with its own pattern", &mut all, plant);
     shutdown(log, a, SCENE_CLOSE, "7 shutdown in flight (queue Close)", &mut all);
     shutdown(log, a, SCENE_UNINSTALL, "8 shutdown in flight (runtime uninstall)", &mut all);
+    // Spec 22 §7 evidence gap (spec 24 H0 item 5): only scenario 3 forces a full staging ring.
+    let ring_full = |n: u64| log.phases.get(&n).map(|r| r.ring_full);
+    let last = log.phases.keys().next_back().copied().unwrap_or(0);
+    if let (Some(first), Some(end), Some(s3), Some(s4)) = (ring_full(1), ring_full(last), ring_full(3), ring_full(4)) {
+        let outside = (end - first).saturating_sub(s4 - s3);
+        println!("storage: ring_full {} in scenario 3 (forced), {outside} outside it", s4 - s3);
+        if outside > 0 {
+            all.push(format!("ring_full {outside} outside the forced scenario 3"));
+        }
+    } else {
+        all.push("ring_full: a scenario boundary was not recorded".into());
+    }
     let hung = log.fences.iter().filter(|(_, ok)| !ok).count();
     if hung > 0 || log.fences.is_empty() {
         all.push(format!("{hung} of {} fence waits timed out", log.fences.len()));

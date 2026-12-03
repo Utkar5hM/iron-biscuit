@@ -339,6 +339,16 @@ pub fn present(p: Obj, plane: &Plane) -> i32 {
     com!(p, 3, (*const Plane, u32) -> i32, plane, 1)
 }
 
+/// `ID3D12Fence::GetCompletedValue`.
+pub fn completed(fence: Obj) -> u64 {
+    com!(fence, 8, () -> u64,)
+}
+
+/// `ID3D12Fence::SetEventOnCompletion` with an event: sets it once `value` completed.
+pub fn set_event(fence: Obj, value: u64, event: *mut c_void) -> i32 {
+    com!(fence, 9, (u64, *mut c_void) -> i32, value, event)
+}
+
 /// `ID3D12Fence::SetEventOnCompletion` with a null event: blocks until `value`.
 pub fn block_until(fence: Obj, value: u64) -> i32 {
     com!(fence, 9, (u64, *mut c_void) -> i32, value, null_mut())

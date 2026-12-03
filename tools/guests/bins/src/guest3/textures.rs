@@ -78,6 +78,7 @@ pub fn stream(g: &mut Gpu, io: &mut Io, h: &Host3, scenario: u32, rec: &Recorder
     let mut tiled = null_mut();
     hr!(d3d::query(q, &ds::IID_BISCUIT_QUEUE, &mut tiled));
     g.keep(tiled)?;
+    let streamed_from = crate::gpu::qpc();
     for (i, t) in list.iter().enumerate().filter(|(_, t)| mine(t)) {
         let dest = if t.kind == KIND_REGION { Dest::Region(views[i], 0, t.width, t.height) } else { Dest::Multi(views[i]) };
         let r = io.whole(g, &t.asset, dest)?;
@@ -95,6 +96,9 @@ pub fn stream(g: &mut Gpu, io: &mut Io, h: &Host3, scenario: u32, rec: &Recorder
     }
     let mapped = g.mapped;
     sample(g, list, &views, mine, |i, sub, at, n| data(D_TEX, i as u32, sub, mapped.wrapping_add(at as usize * 4), u64::from(n) * 4))?;
+    if let (Some(from), Some(to)) = (streamed_from, crate::gpu::qpc()) {
+        note(N3_STREAM_SAMPLE, u64::from(scenario), (to - from) as u64);
+    }
     ds::close_queue(q);
     // Spec 21 R1: the 2D textures just streamed, drawn (their SRVs were written by the sampling above).
     let mut tables = [0u64; MAX_TEX];

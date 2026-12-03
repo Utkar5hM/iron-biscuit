@@ -19,6 +19,7 @@
 mod cache;
 mod causal;
 mod cli;
+mod count;
 mod gputime;
 mod host;
 mod native;
@@ -306,7 +307,49 @@ fn telemetry(log: &host::Log, r: &Report, frames: u32, native: Option<Vec<f64>>,
     }
 }
 
+/// Spec 24 H0 (report only): the steady-state call counts, the cold PSO split, the memory budget, launch to first
+/// correct frame, and the fence wait paths.
+fn h0(log: &host::Log, r: &Report, counts: Option<&count::Counts>, launch: std::time::Instant) {
+    let ns = |ticks: u64| ticks as f64 * 1.0e9 / log.qpf.max(1) as f64;
+    let ms = |n: u64| n as f64 / 1.0e6;
+    let first = log.first_ok.map_or("never".to_owned(), |t| format!("{:.1} ms", t.duration_since(launch).as_secs_f64() * 1.0e3));
+    println!("h0 launch: run start (before the device) to the first correct frame {first}");
+    if let Some(c) = counts {
+        let calls = |v: &[u64; 5]| count::COUNTED.iter().zip(v).map(|(n, k)| format!("{n} {k}")).collect::<Vec<_>>().join(", ");
+        println!("h0 steady-state calls (frame {} to the end): {}; whole run: {}", c.from, calls(&c.steady), calls(&c.total));
+        let per = |(n, t): (u64, u64)| format!("{n} calls {:.3} ms", ms(t));
+        let driver = c.modules.1 + c.pipelines.1;
+        let wait = r.create_pso_wait_ns;
+        let pipelines = r.pipelines_compiled.max(1);
+        println!(
+            "h0 cold PSO split ({} pipelines, totals): guest Create*PipelineState {:.3} ms; runtime create wait {:.3} ms; compiler worker build {:.3} ms (lift and mapping, the create wait less the build: {:.3} ms); vkCreateShaderModule {}; vkCreate*Pipelines {}; host-controlled share (create wait less both driver calls) {:.3} ms, {:.3} ms per PSO; first submission {:.1} us; create to first frame {:.2} ms",
+            r.pipelines_compiled,
+            ns(log.prewarm_ticks) / 1.0e6,
+            ms(wait),
+            ms(r.build_ns),
+            ms(wait.saturating_sub(r.build_ns)),
+            per(c.modules),
+            per(c.pipelines),
+            ms(wait.saturating_sub(driver)),
+            ms(wait.saturating_sub(driver)) / pipelines as f64,
+            log.submits.first().map_or(0.0, |&t| ns(t) / 1.0e3),
+            ns(log.pso_ticks) / 1.0e6
+        );
+        let heaps: Vec<String> = c.heaps.iter().enumerate().map(|(i, h)| format!("heap {i} peak {:.1} MiB of budget {:.1} MiB (window start {:.1})", h.0 as f64 / 1048576.0, h.1 as f64 / 1048576.0, h.2 as f64 / 1048576.0)).collect();
+        println!("h0 memory budget (VK_EXT_memory_budget, sampled per frame): {}", if heaps.is_empty() { "unavailable".to_owned() } else { heaps.join("; ") });
+    }
+    if !log.fences.is_empty() {
+        let mut lines = Vec::new();
+        for (path, name) in [(FENCE_SPIN, "GetCompletedValue spin"), (FENCE_BLOCK, "blocking SetEventOnCompletion"), (FENCE_EVENT, "event SetEventOnCompletion")] {
+            let mut v: Vec<f64> = log.fences.iter().filter(|f| f.1 == path).map(|f| ns(f.0) / 1.0e3).collect();
+            lines.push(format!("{name} p50 {:.1} p99 {:.1} max {:.1} ({} waits)", percentile(&mut v, 50), percentile(&mut v, 99), percentile(&mut v, 100), v.len()));
+        }
+        println!("h0 fence wait, submission to waiter return, us: {}", lines.join("; "));
+    }
+}
+
 fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8], work: &std::path::Path) -> Res<Outcome> {
+    let launch = std::time::Instant::now();
     let engine = Engine::new()?;
     let xmem = engine.0.clone();
     let com = args.plant == Some(Plant::ComSlot);
@@ -345,20 +388,23 @@ fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8
             println!("gpu-time: unavailable: {why}");
         }
     }
+    let frames = if args.plant.is_some() { args.frames.min(PLANT_FRAMES) } else { args.frames };
+    if !shimmed && args.plant.is_none() {
+        count::arm(&mut dev, frames)?;
+    }
     if shimmed {
         causal::begin(xmem.base(), push.then_some(DESCRIPTORS))?;
     }
     if let Some(f) = switch {
         fault::arm(f, true);
     }
-    let frames = if args.plant.is_some() { args.frames.min(PLANT_FRAMES) } else { args.frames };
     biscuit_d3d12::install(dev, xmem.clone(), cfg).map_err(|e| format!("install: {e:?}"))?;
     let image = process.load(guest, "guest2.exe", &LoadOptions { base: BasePolicy::ForceRelocate })?;
     // SAFETY: our own `guest2` fixture, loaded for this purpose, attached once.
     unsafe { image.process_attach() };
     let log = host::Log { expected, drop_publish: args.plant == Some(Plant::DropPublish), stop_on_wrong: args.plant.is_some(), ..host::Log::default() };
     host::begin(log, &xmem, win.as_ref());
-    let (mode, flags) = (if com { MODE2_COM_TRAP } else { MODE2_FRAMES }, (u32::from(args.swapchain) * FLAG_PRESENT) | (args.draws << FLAG_DRAWS_SHIFT));
+    let (mode, flags) = (if com { MODE2_COM_TRAP } else { MODE2_FRAMES }, (u32::from(args.swapchain) * FLAG_PRESENT) | (u32::from(args.fence_latency) * FLAG_FENCES) | (args.draws << FLAG_DRAWS_SHIFT));
     let table = host::table(mode, frames, flags);
     // SAFETY: the entry of a loaded `guest2` image has exactly the `Guest2Entry` signature; the table outlives the call.
     let code = unsafe {
@@ -374,6 +420,7 @@ fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8
     let (log, allocs, regions) = host::finish();
     let trace = causal::finish();
     let direct_gpu = gputime::finish();
+    let counts = count::finish();
     let report = biscuit_d3d12::uninstall().ok_or("no runtime to uninstall")?;
     let hits = switch.map(|f| {
         fault::arm(f, false);
@@ -407,6 +454,7 @@ fn run_device(args: &Args, c: &Candidate, process: &'static Process, guest: &[u8
     }
     println!("window records at exit: views {} placeholders {} sections {} pending binds {}; traps {} probes {}", books.views, books.placeholders, books.sections, books.pending_binds, process.traps(), process.probes());
     telemetry(&log, &report, frames, native_gpu, direct_gpu);
+    h0(&log, &report, counts.as_ref(), launch);
     let storage = if push { "mirror slot offsets" } else { "driver descriptor addresses" };
     if let Some((alias, desc, overflow)) = &trace {
         println!(

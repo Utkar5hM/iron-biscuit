@@ -35,6 +35,8 @@ pub struct Log {
     pub records: Vec<(u64, u64, u64)>,
     /// Lists the guest says it recorded (`N3_LISTS`).
     pub lists: Option<u64>,
+    /// `(scenario, ticks)` from a texture scenario's first enqueue to its sampled readback (`N3_STREAM_SAMPLE`).
+    pub stream_sample: Vec<(u64, u64)>,
 }
 
 static LOG: Mutex<Option<Log>> = Mutex::new(None);
@@ -78,6 +80,7 @@ unsafe extern "system" fn note(key: u32, a: u64, b: u64) {
         N3_QPF => l.qpf = a,
         N3_RECORD => l.records.push((a, b & ((1 << REC_SHIFT) - 1), b >> REC_SHIFT)),
         N3_LISTS => l.lists = Some(a),
+        N3_STREAM_SAMPLE => l.stream_sample.push((a, b)),
         _ => {}
     });
 }

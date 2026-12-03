@@ -711,8 +711,40 @@ fn frames(h: &Host2, s: &State, compiled_from: i64) -> Result<(), Failed> {
             note(N_PSO, (qpc() - compiled_from) as u64, 0);
         }
         if !go {
-            break;
+            return Ok(());
         }
     }
+    if h.flags & FLAG_FENCES != 0 {
+        return fences(h, s);
+    }
     Ok(())
+}
+
+/// Spec 24 H0 item 4: the last frame's COPY list submitted again [`FENCE_ROUNDS`] times per wait path, the paths taking
+/// turns so drift spreads over all three; each submission is timed from `ExecuteCommandLists` to the waiter's return.
+fn fences(h: &Host2, s: &State) -> Result<(), Failed> {
+    let event = d3d::CreateEventW(null(), 0, 0, null());
+    ensure!(!event.is_null());
+    // Values up to `frames + 1` signalled the frames.
+    let first = u64::from(h.frames) + 2;
+    let timed = (|| -> Result<(), Failed> {
+        for round in 0..3 * FENCE_ROUNDS {
+            let (value, path) = (first + u64::from(round), u64::from(round % 3));
+            let from = qpc();
+            d3d::execute(s.qy, &[s.copy]);
+            hr!(d3d::signal(s.qy, s.fy, value));
+            match path {
+                FENCE_SPIN => while d3d::completed(s.fy) < value {},
+                FENCE_BLOCK => hr!(d3d::block_until(s.fy, value)),
+                _ => {
+                    hr!(d3d::set_event(s.fy, value, event));
+                    ensure!(d3d::WaitForSingleObject(event, WAIT_MS) == 0);
+                }
+            }
+            note(N_FENCE, (qpc() - from) as u64, path);
+        }
+        Ok(())
+    })();
+    ensure!(d3d::CloseHandle(event) != 0);
+    timed
 }

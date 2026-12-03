@@ -1,5 +1,6 @@
 //! Hand-rolled command line (no dependencies), consistent with `slice6-load`.
 
+use biscuit_guests::slice7::MAX_DRAWS;
 use std::path::PathBuf;
 
 /// The planted faults of spec 19 §7.
@@ -56,6 +57,8 @@ pub struct Args {
     pub draws: u32,
     /// `--gate-r1`: the spec 21 R1 gate run ([`GATE_DRAWS`] draws per list, layers off, no plant).
     pub gate_r1: bool,
+    /// `--fence-latency`: after the frames, time the three fence wait paths (spec 24 H0 item 4).
+    pub fence_latency: bool,
 }
 
 /// Draws per list of the spec 21 R1 gate workload (owner amendment R1a).
@@ -70,7 +73,7 @@ pub enum Cli {
 
 pub const USAGE: &str = "usage: slice7-load [--frames N] [--no-swapchain] [--backend heap|push] [--coherency staged]
                    [--device <index|nvidia|amd|name>] [--guest PATH] [--validate] [--list]
-                   [--two-pass [--cache-dir PATH]] [--gpu-time] [--draws N] [--gate-r1]
+                   [--two-pass [--cache-dir PATH]] [--gpu-time] [--draws N] [--gate-r1] [--fence-latency]
                    [--plant-drop-publish | --plant-skip-alias-barrier | --plant-qfot-drop-release |
                     --plant-third-queue | --plant-desc-inplace | --plant-com-slot]
 defaults: --frames 2000, presenting through a window, heap backend where the device has the extension, every device
@@ -81,11 +84,16 @@ defaults: --frames 2000, presenting through a window, heap backend where the dev
              --cache-dir the directory is kept and its per-device subdirectory must be empty
 --gpu-time   layers-off measurement: a harness shim brackets each vkQueueSubmit2 on the DIRECT host queue with GPU
              timestamps (the production path has no timestamp); this run's submit CPU times include the shim
---draws      each recording thread records N draws per list instead of 3 (4 to 4096): the scene's three, then repeats
+--draws      each recording thread records N draws per list instead of 3 (4 to 16384): the scene's three, then repeats
              of them with both root constant buffers rebound before every draw; the frame is unchanged (depth test)
 --gate-r1    the spec 21 R1 gate run (R1a): implies --draws 1000, layers off, no plant; fails unless every list
              recorded 1,000 draws and the record p50 is at most 250 ns/draw. Without it the record times (3 draws per
              list by default, the Gate 7 workload) are reported, not gated
+--fence-latency after the frames, the last COPY list is submitted 500 times per fence wait path (GetCompletedValue
+             polled, SetEventOnCompletion blocking, SetEventOnCompletion with an event), the paths taking turns; each
+             is timed from ExecuteCommandLists to the waiter's return (report only)
+clean layers-off runs also count the steady-state calls (frame 200 on) to vkAllocateMemory, vkCreateBuffer,
+vkCreateImage, vkAllocateCommandBuffers and vkCreateDescriptorPool through a harness device-table shim (spec 24 H0)
 a clean run fails when any telemetry sample of a list or a frame is missing (R1 is computed over complete samples)
 exit codes: 0 clean pass; 1 failure, or a planted fault reported as PLANT DETECTED; 2 usage; 3 plant not detected;
             4 plant blocked (the core has no hook for it)";
@@ -105,6 +113,7 @@ pub fn parse(mut argv: impl Iterator<Item = String>) -> Result<Cli, String> {
         gpu_time: false,
         draws: 0,
         gate_r1: false,
+        fence_latency: false,
     };
     while let Some(arg) = argv.next() {
         let mut value = || argv.next().ok_or(format!("{arg} needs a value"));
@@ -160,11 +169,15 @@ pub fn parse(mut argv: impl Iterator<Item = String>) -> Result<Cli, String> {
                 continue;
             }
             "--draws" => {
-                a.draws = value()?.parse().ok().filter(|n| (4..=4096).contains(n)).ok_or("--draws needs a number from 4 to 4096")?;
+                a.draws = value()?.parse().ok().filter(|n| (4..=MAX_DRAWS).contains(n)).ok_or("--draws needs a number from 4 to 16384")?;
                 continue;
             }
             "--gate-r1" => {
                 a.gate_r1 = true;
+                continue;
+            }
+            "--fence-latency" => {
+                a.fence_latency = true;
                 continue;
             }
             "--list" => return Ok(Cli::List),
