@@ -90,6 +90,9 @@ impl Owner {
     fn stream_submit(&mut self, rt: &Runtime, lane: Lane, cbs: &[vk::CommandBuffer], writes: &[SinkWrite]) -> Result<Point, SinkError> {
         let _submit = Section::enter(Section::SUBMIT, &rt.stats);
         self.poll(rt);
+        if rt.watch.lost() {
+            return Err(SinkError::DeviceLost);
+        }
         if self.broken {
             return Err(SinkError::Refused("the runtime is broken"));
         }
@@ -227,6 +230,9 @@ impl Owner {
     fn stream_point(&mut self, rt: &Runtime, after: &RetireAt) -> Result<Point, SinkError> {
         let _submit = Section::enter(Section::SUBMIT, &rt.stats);
         self.poll(rt);
+        if rt.watch.lost() {
+            return Err(SinkError::DeviceLost);
+        }
         let qi = self.lane_index(Lane::Compute).filter(|_| !self.broken).ok_or(SinkError::Refused("no lane queue, or the runtime is broken"))?;
         let q = &mut self.queues[qi];
         let all = after.merge(q.waits);
@@ -272,6 +278,37 @@ impl Lanes {
         }
         if self.lost() { Err(SinkError::DeviceLost) } else { r }
     }
+
+    /// Reports a refusal before publishing its fallback. With no recorder (a shutdown refusal), the queue has
+    /// recorded the error and drained its own entries, so bind directly to their points without a lane submission.
+    pub(crate) fn publish_fence(&self, fence: u64, value: u64, after: RetireAt, report: Option<&mut dyn FnMut(SinkError)>) {
+        // SAFETY: guest contract: the fence named by `EnqueueSignal` is live until it was signalled.
+        let Some(f) = (unsafe { Com::<Fence>::from(fence as *mut c_void) }).filter(|f| Arc::ptr_eq(&f.body.rt, &self.rt)) else {
+            if let Some(report) = report {
+                report(SinkError::Refused("not a fence of this runtime"));
+            }
+            return;
+        };
+        let sem = |q: QueueId| self.rt.timelines[q.index()].load(Ordering::Acquire);
+        let Some(report) = report else {
+            if self.lost() {
+                f.body.core.lose();
+            } else {
+                f.body.core.signal_retired(value, after);
+            }
+            return;
+        };
+        let point = if self.lost() {
+            Err(SinkError::DeviceLost)
+        } else if after == RetireAt::NOW {
+            Ok(Point { queue: QueueId::MAIN, value: 0 })
+        } else {
+            // A point even when `after` already retired, so a later queue Wait carries the lanes' writes.
+            let p = lock(&self.rt.owner).stream_point(&self.rt, &after);
+            self.settle(p)
+        };
+        f.body.core.publish(&self.rt.watch, value, after, point, sem, report);
+    }
 }
 
 impl StreamSink for Lanes {
@@ -311,28 +348,9 @@ impl StreamSink for Lanes {
     }
 
     fn fence(&self, fence: u64, value: u64, after: RetireAt) -> Result<(), SinkError> {
-        // SAFETY: guest contract: the fence named by `EnqueueSignal` is live until it was signalled.
-        let f = unsafe { Com::<Fence>::from(fence as *mut c_void) }.ok_or(SinkError::Refused("not a fence"))?;
-        let f = &f.body;
-        if !std::ptr::eq(Arc::as_ptr(&f.rt), Arc::as_ptr(&self.rt)) {
-            return Err(SinkError::Refused("a fence of another runtime"));
-        }
-        // Loss first: a signal behind requests that failed on the lost device has nothing to wait for, yet it must
-        // still complete to `u64::MAX` like every lost fence (spec 21 S8), never to `value`.
-        if self.lost() {
-            f.core.lose();
-            return Err(SinkError::DeviceLost);
-        }
-        if after == RetireAt::NOW {
-            f.core.signal(value, Point { queue: QueueId::MAIN, value: 0 }, 0);
-            return Ok(());
-        }
-        // A point even when `after` already retired: a queue `Wait` on this value must carry the lanes' writes. A lost
-        // device completes the fence (as every lost fence does). Any other failure is the caller's typed error, and
-        // the value is published all the same, behind the points of `after` (which still retire on a live device),
-        // so no guest wait on it hangs and a queue `Wait` still carries those writes.
-        let p = lock(&self.rt.owner).stream_point(&self.rt, &after);
-        f.core.publish(&self.rt.watch, value, after, self.settle(p), |q| self.rt.timelines[q.index()].load(Ordering::Acquire))
+        let mut result = Ok(());
+        self.publish_fence(fence, value, after, Some(&mut |e| result = Err(e)));
+        result
     }
 
     fn completed(&self) -> Completed {

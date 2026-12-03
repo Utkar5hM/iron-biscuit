@@ -18,10 +18,10 @@
 //! operation pending on the handle [A] (all of them are reads of this ring, and all of them end here); once their
 //! completions are popped the ring is closed, every queued read completes with the submit's error and a new ring is
 //! opened. If none can be created, later reads fail at once. A cancel is one entry per read, rebuilt later if the
-//! submission queue was full, so cancellation never depends on a submit that keeps failing. The wait for those
-//! completions has no deadline of ours: `CancelIoEx` only requests cancellation and Windows documents no time limit
-//! for the operation to end [A], so recovery, and a shutdown behind it, lasts as long as the OS takes (spec 21 S8:
-//! the one explicit exception to bounded shutdown).
+//! submission queue was full, so cancellation never depends on a submit that keeps failing. A submitted cancel
+//! entry and the `CancelIoEx` fallback both request cancellation. The read's own completion is still required, with
+//! no Windows deadline [A]. Recovery, tag cancellation, close, uninstall and device loss share this exception
+//! (spec 21 S8). An overlapped read cancelled with `CancelIoEx` also keeps its buffer until its own completion.
 
 use std::collections::HashMap;
 use std::ffi::c_void;

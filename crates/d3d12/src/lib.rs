@@ -29,6 +29,7 @@ use crate::sync::Watch;
 use biscuit_gpu::heap::root::RootBackend;
 use biscuit_gpu::{DescriptorHeaps, Device, L2Status, PipelineCompiler, PushImages, SparseWindow, StreamSink};
 use biscuit_lift::{HostFloatCaps, L1Cache, TargetCaps};
+use biscuit_mem::timeline::RetireAt;
 use biscuit_os::mount::{MountError, PathRole, outside_source_tree};
 use biscuit_os::{ExportKey, Registry, RegistryError, Xmem};
 use std::ffi::c_void;
@@ -185,13 +186,22 @@ pub fn install(dev: Device, xmem: Arc<Xmem>, mut cfg: Config) -> Result<(), Inst
     Ok(())
 }
 
+type FencePublisher = Box<dyn Fn(u64, u64, RetireAt, Option<&mut dyn FnMut(biscuit_gpu::SinkError)>) + Send + Sync>;
+type LossSubscription = Box<dyn FnOnce(Arc<dyn Fn() + Send + Sync>)>;
+
+/// The lane sink, fence publisher and loss subscription passed to storage registration (spec 21 T1).
+pub type StorageFrontend = (Arc<dyn StreamSink>, FencePublisher, LossSubscription);
+
 /// The storage frontend side of the installed runtime (spec 21 S7): creates the two lane queues on first use. Drop
 /// every clone (uninstall storage) before [`uninstall`]: each holds the runtime. `None` when no runtime is installed or
 /// a lane queue could not be created.
-pub fn stream_sink() -> Option<Arc<dyn StreamSink>> {
+pub fn stream_sink() -> Option<StorageFrontend> {
     let rt = current()?;
     lock(&rt.owner).ensure_lanes(&rt).ok()?;
-    Some(Arc::new(queue::Lanes::new(rt)))
+    let sink = Arc::new(queue::Lanes::new(rt.clone()));
+    let publish = sink.clone();
+    let watch = rt.watch.clone();
+    Some((sink, Box::new(move |f, v, after, report| publish.publish_fence(f, v, after, report)), Box::new(move |wake| watch.on_loss(wake))))
 }
 
 #[cfg(feature = "fault-injection")]

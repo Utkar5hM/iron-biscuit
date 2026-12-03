@@ -383,15 +383,12 @@ impl Owner {
     pub fn poll(&mut self, rt: &Runtime) {
         let mut done = Completed::default();
         for q in &self.queues {
-            let v = q.tl.completed(&rt.dev);
-            if let Ok(v) = v {
+            if let Ok(v) = rt.watch.observe(q.tl.completed(&rt.dev)) {
                 done.observe(q.id, v);
                 rt.seen[q.id.index()].fetch_max(v, Ordering::Release);
-            } else if matches!(v, Err(biscuit_gpu::Error::Vk(vk::Result::ERROR_DEVICE_LOST))) {
-                rt.watch.lose(); // latched for every fence and for storage (spec 21 T1)
             }
         }
-        if let Ok(v) = self.bind_tl.completed(&rt.dev) {
+        if let Ok(v) = rt.watch.observe(self.bind_tl.completed(&rt.dev)) {
             done.observe(BIND_Q, v);
         }
         self.done = done;
@@ -914,8 +911,8 @@ impl Owner {
     }
 
     /// Submits the queue's pending waits with no work so a later signal is ordered after them (`Signal` after `Wait`).
-    pub fn flush_waits(&mut self, qi: usize) -> Result<Point, Hresult> {
-        if self.broken {
+    pub fn flush_waits(&mut self, rt: &Runtime, qi: usize) -> Result<Point, Hresult> {
+        if self.broken || rt.watch.lost() {
             return Err(E_FAIL);
         }
         let q = self.queues.get_mut(qi).ok_or(E_INVALIDARG)?;
@@ -923,7 +920,7 @@ impl Owner {
             return Ok(q.last);
         }
         let w = q.waits;
-        let p = q.submit(&[], &w).map_err(|_| E_FAIL)?;
+        let p = rt.watch.observe(q.submit(&[], &w)).map_err(|_| E_FAIL)?;
         q.waits = RetireAt::NOW;
         Ok(p)
     }
@@ -1330,7 +1327,7 @@ unsafe extern "system" fn signal(this: *mut c_void, fence: *mut c_void, value: u
     let mut o = lock(&rt.owner);
     let _submit = Section::enter(Section::SUBMIT, &rt.stats);
     o.poll(rt);
-    match o.flush_waits(q.body.index) {
+    match o.flush_waits(rt, q.body.index) {
         Ok(p) => {
             f.body.core.signal(value, p, rt.timelines[p.queue.index()].load(Ordering::Acquire));
             S_OK

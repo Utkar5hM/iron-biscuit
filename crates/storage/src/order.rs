@@ -49,6 +49,11 @@ pub struct Order {
 }
 
 impl Order {
+    /// Points of all terminal predecessors once the queue has retired its admitted entries.
+    pub fn retire(&self) -> RetireAt {
+        self.acc
+    }
+
     /// A submitted request; returns its sequence number.
     pub fn push_request(&mut self) -> u64 {
         self.results.push_back(None);

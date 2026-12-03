@@ -40,6 +40,7 @@ pub use file::Mount;
 
 use abi::{E_FAIL, hresult_from_win32};
 use biscuit_gpu::{SinkError, StreamSink};
+use biscuit_mem::timeline::RetireAt;
 use biscuit_os::{ExportKey, Registry, RegistryError};
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -169,16 +170,26 @@ struct Installed {
 
 static RT: Mutex<Option<Installed>> = Mutex::new(None);
 
-/// Starts the storage runtime over `sink` (the frontend) and `mount` (guest paths), and adds `biscuit_storage.dll`
+/// Publishes a fence, calling the error recorder before any fallback. With no recorder, the refusal has already
+/// been recorded and publication binds the value directly to `after` without submitting work.
+pub type FencePublisher = Box<dyn Fn(u64, u64, RetireAt, Option<&mut dyn FnMut(SinkError)>) + Send + Sync>;
+
+/// Installs a one-shot wakeup for the frontend's device-loss latch, including a loss already observed.
+pub type LossSubscription = Box<dyn FnOnce(Arc<dyn Fn() + Send + Sync>)>;
+
+/// The lane sink and its storage-specific hooks (spec 21 T1), supplied by the frontend at registration.
+pub type Frontend = (Arc<dyn StreamSink>, FencePublisher, LossSubscription);
+
+/// Starts the storage runtime over `frontend` and `mount` (guest paths), and adds `biscuit_storage.dll`
 /// with its one export, `BiscuitStorageGetFactory`, to `reg`. Uninstall it with [`uninstall`] before the frontend.
-pub fn register(reg: &mut Registry, sink: Arc<dyn StreamSink>, mount: Arc<dyn Mount>) -> Result<(), InstallError> {
+pub fn register(reg: &mut Registry, frontend: Frontend, mount: Arc<dyn Mount>) -> Result<(), InstallError> {
     let mut slot = RT.lock().unwrap_or_else(PoisonError::into_inner);
     if slot.is_some() {
         return Err(InstallError::Installed);
     }
     reg.shim(DLL).map_err(InstallError::Registry)?;
     reg.export(DLL, ExportKey::Name("BiscuitStorageGetFactory".into()), get_factory as *const () as usize).map_err(InstallError::Registry)?;
-    let (shared, thread) = engine::start(sink, mount)?;
+    let (shared, thread) = engine::start(frontend, mount)?;
     *slot = Some(Installed { shared, thread });
     Ok(())
 }
@@ -187,8 +198,8 @@ pub fn register(reg: &mut Registry, sink: Arc<dyn StreamSink>, mount: Arc<dyn Mo
 /// returns the final report; `None` when nothing was installed. Entries a queue holds unsubmitted are submitted then
 /// (spec 21 C3): each request ends `E_ABORT`, each status entry and fence signal fires in enqueue order (a signal
 /// through the sink, still installed). Admission closes for every queue at once before that drain (spec 21 T1), so
-/// when this returns every released marker has been published, whichever thread published it, and no guest call can
-/// release another: an entry enqueued afterwards is refused at once with `E_ABORT` and never reaches the sink.
+/// when this returns every admitted marker has been published. Later enqueues are refused with `E_ABORT`; a refused
+/// signal publishes its value on the CPU after its queue's admitted entries retire.
 pub fn uninstall() -> Option<Report> {
     let Installed { shared, thread } = RT.lock().unwrap_or_else(PoisonError::into_inner).take()?;
     shared.stop();
