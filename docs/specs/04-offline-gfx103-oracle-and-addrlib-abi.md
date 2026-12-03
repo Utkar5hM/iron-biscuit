@@ -1,4 +1,4 @@
-# 04 — Offline gfx1030 code-gen oracle & standalone AddrLib ABI (design research, nothing built or run)
+# 04 – Offline gfx1030 code-gen oracle & standalone AddrLib ABI (design research, nothing built or run)
 
 Status: research note for Gate 2 inputs. Every command below is **proposed, not run**. Labels: **V** = VERIFIED by reading
 the cited source at the recorded commit; **U** = UNVERIFIED (doc claim, memory, or inference).
@@ -31,7 +31,7 @@ Provenance tier for everything here: public spec / vendor-published open source.
 - PAL ABI: user data = 128 virtual entries mapped to physical SPI `USER_DATA` registers through the `.registers`
   metadata map; registers 0/1 reserved (AU:16972-17000); optional per-shader table in `.data` (AU:17082-17092). **V**
 - Verdict: real graphics-stage code from bare IR is possible but laborious (hand-written prologue args, exports,
-  no NGG lowering — that lives in LLPC/ACO front ends). Best use: **llvm-mc/llvm-objdump as ISA encode/decode oracle**,
+  no NGG lowering – that lives in LLPC/ACO front ends). Best use: **llvm-mc/llvm-objdump as ISA encode/decode oracle**,
   and `llc` on IR emitted by LLPC (`-emit-llvm`) or RADV's LLVM path (`RADV_DEBUG=llvm`, radv_instance.c:63 **V**).
 
 ### A.3 LLPC `amdllpc`
@@ -80,10 +80,10 @@ Provenance tier for everything here: public spec / vendor-published open source.
 - Prologs/epilogs: RADV can compile separate PS epilogs (radv_shader_args.c:1066) and VS prologs **V**; LLPC may emit
   relocatable/partial ELFs (llpc docs/DdnRelocatableShaderElf.md) **V**; lifter must follow `s_setpc`/`s_swappc` joins.
 - Idioms differ (exec save/restore, `s_and_saveexec` vs `s_cbranch_execz` layout, WQM/demote, waitcnt placement,
-  scalarisation) — ACO EXEC catalogue in notes/vkd3d-mesa.md §H. Treat each compiler as a separate corpus.
+  scalarisation) – ACO EXEC catalogue in notes/vkd3d-mesa.md §H. Treat each compiler as a separate corpus.
 
 ### A.7 Recommendation
-- **Primary (Linux CI, also WSL2 if it works):** Mesa RADV+ACO via drm-shim `navi21` — MIT, closest to a shipping RDNA2
+- **Primary (Linux CI, also WSL2 if it works):** Mesa RADV+ACO via drm-shim `navi21` – MIT, closest to a shipping RDNA2
   Vulkan driver, every stage, wave32/64 switchable, LLVM-backend comparison via `RADV_DEBUG=llvm`.
 - **Secondary (native Windows on the RTX 5070 box):** LLVM `llvm-mc`/`llvm-objdump` as encode/decode oracle + `amdllpc`
   built from source (MIT) for full graphics pipelines. Avoid RGA's bundled amdvlk (EULA).
@@ -97,7 +97,7 @@ Provenance tier for everything here: public spec / vendor-published open source.
 
 ## B. Standalone AddrLib (mesa `src/amd/addrlib`)
 
-### B.1 Licence — `Copyright (C) 2007-2026 Advanced Micro Devices, Inc. All rights reserved.` / `SPDX-License-Identifier:
+### B.1 Licence – `Copyright (C) 2007-2026 Advanced Micro Devices, Inc. All rights reserved.` / `SPDX-License-Identifier:
 MIT` (addrlib/inc/addrinterface.h:4-5; src/gfx10/gfx10addrlib.cpp:4-5) **V**. MIT is compatible with MIT OR Apache-2.0;
 keep the notice in a third-party directory.
 
@@ -137,18 +137,18 @@ keep the notice in a third-party directory.
   ≥FAMILY_AI); preferred mode (:2638); surface info + mip array (:2894-2975); pipe-bank xor (:3063, :3263); per-pixel
   address (:5265-5283).
 
-### B.4 Enums — `AddrSwizzleMode` (addrtypes.h:225-276) **V**: LINEAR 0; 256B_S 1, 256B_D 2; 4KB_Z/S/D/R 4-7; 64KB_Z/S/D/R
+### B.4 Enums – `AddrSwizzleMode` (addrtypes.h:225-276) **V**: LINEAR 0; 256B_S 1, 256B_D 2; 4KB_Z/S/D/R 4-7; 64KB_Z/S/D/R
 8-11; 64KB_Z_T/S_T/D_T/R_T 16-19; 4KB_Z_X/S_X/D_X/R_X 20-23; 64KB_Z_X/S_X/D_X/R_X 24-27; VAR_Z_X = MISCDEF28, VAR_R_X =
 MISCDEF31 (aliased with 256KB_*_X for GFX11); LINEAR_GENERAL 32. `AddrResourceType` TEX_1D 0, TEX_2D 1, TEX_3D 2
-(:307-312). Valid modes per (gfx10, type, bpp) are decided inside gfx10addrlib — query, don't assume.
+(:307-312). Valid modes per (gfx10, type, bpp) are decided inside gfx10addrlib – query, don't assume.
 
-### B.5 Block-compressed — two equivalent conventions **V**: (a) `format=ADDR_FMT_BC1..BC7` (addrtypes.h:429-435), pixel
+### B.5 Block-compressed – two equivalent conventions **V**: (a) `format=ADDR_FMT_BC1..BC7` (addrtypes.h:429-435), pixel
 dims, `bpp` left 0 (ac_surface.c:3375-3379,3414-3415); AddrLib's ElemLib sets bpp 64/128 and expandX/Y=4 and divides
 (addrelemlib.cpp:1451-1477; addrlib2.cpp:174-200). Outputs `pitch/height` are then in 4×4 blocks (addrinterface.h:2617-2626).
 (b) For AddrFromCoord there is no format: ac_surface passes `bpp=bpe*8` (bytes per block) and dims `DIV_ROUND_UP(w, blk_w)`
 (ac_surface.c:5268-5277). Detiler rule: work in element (=block) units everywhere.
 
-### B.6 Mip tail — use `pMipInfo[i]`; for any level (incl. `i ≥ firstMipIdInTail`) byte offset from surface base =
+### B.6 Mip tail – use `pMipInfo[i]`; for any level (incl. `i ≥ firstMipIdInTail`) byte offset from surface base =
 `macroBlockOffset + mipTailOffset` (exactly how ac_surface fills `prt_level_offset`, ac_surface.c:2908) **V**; tail mips also
 carry `mipTailCoordX/Y/Z` (element coords inside the tail block). `offset` is documented as descriptor-only (:2601-2603).
 Cross-check every texel with Addr2ComputeSurfaceAddrFromCoord(mipId=i).
@@ -163,7 +163,7 @@ Cross-check every texel with Addr2ComputeSurfaceAddrFromCoord(mipId=i).
   frags, 16 PKRs (decoded from the bitfields above) **V**.
 - **Warning:** console GB_ADDR_CONFIG / family / revision are retail- or NDA-derived and **out of bounds**; we may only
   validate against PC parameter sets. Non-XOR modes (LINEAR, 256B_*, 4KB_S/D, 64KB_S/D, *_T) do not depend on pipes/PKRs;
-  `_X` modes do (pipe/bank XOR bits) — any console-specific value must come from a lawful public source or stay a parameter.
+  `_X` modes do (pipe/bank XOR bits) – any console-specific value must come from a lawful public source or stay a parameter.
 
 ### B.8 Oracle workflow for the detiler (proposed)
 1. Vendor addrlib sources (MIT) into a separate oracle tool outside the runtime; build with B.2 defines.

@@ -1,4 +1,4 @@
-# 03 — NVIDIA / Vulkan 1.4 binding & sparse-memory rules (research note, pre-Gate-2)
+# 03 – NVIDIA / Vulkan 1.4 binding & sparse-memory rules (research note, pre-Gate-2)
 
 Sources (read-only, nothing executed): **VD** = KhronosGroup/Vulkan-Docs @d4e43a0 (2026-11-25; CC-BY-4.0);
 **MESA** = Mesa @7450d24 (MIT); **VKD** = vkd3d-proton @020fc94 `libs/vkd3d/` (LGPL-2.1, ideas only).

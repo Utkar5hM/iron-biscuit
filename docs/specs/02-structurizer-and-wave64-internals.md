@@ -1,4 +1,4 @@
-# 02 — Structurizer and Wave64 invariants for the lifter
+# 02 – Structurizer and Wave64 invariants for the lifter
 
 Status: design note. First-principles invariants derived from the public RDNA ISA documents and the Vulkan/SPIR-V specifications; no code reuse.
 
@@ -17,7 +17,7 @@ Status: design note. First-principles invariants derived from the public RDNA IS
    of 64 except one 32..63 group; < 32 threads with full-wave reductions.
 6. LDS producer/consumer pairs between lanes of one wave with no barrier/waitcnt fence (lockstep reliance).
 7. `s_setpc/swappc/call/rfe`, fork/join, `s_subvector_loop_*`, register-relative VGPR moves (`v_movrel*`) unless bounds proven.
-8. Shadow-VGPR budget exceeded (paired compute) — emit a diagnostic, not a spilled shader.
+8. Shadow-VGPR budget exceeded (paired compute) – emit a diagnostic, not a spilled shader.
 9. Loops with no proven bound must not get a silent watchdog: either trap with a diagnostic counter or reject.
 
 ### 2. Invariants we adopt

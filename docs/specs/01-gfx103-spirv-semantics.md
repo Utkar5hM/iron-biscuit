@@ -1,4 +1,4 @@
-# 01 — GFX10.3 ALU semantics vs SPIR-V 1.6 / Vulkan: mismatch matrix
+# 01 – GFX10.3 ALU semantics vs SPIR-V 1.6 / Vulkan: mismatch matrix
 
 Status: research note, design phase (no code). Applies to the GFX10.3 → SSA IR → SPIR-V 1.6 lifter.
 Labels: **V** = VERIFIED (I read the cited text), **U** = UNVERIFIED (recalled from the AMD RDNA2 ISA guide or inferred;
@@ -14,7 +14,7 @@ needs the oracle fixtures in §4 before anything relies on it). Access date for 
 | VK | Vulkan-Docs `main` `appendices/spirvenv.adoc` (raw GitHub) |
 | G | **Not fetched**: AMD RDNA2 ISA guide PDF (docs.amd.com serves a JS-only portal), SPIR-V/GLSL.std.450 HTML (registry.khronos.org Cloudflare challenge; not on GitHub raw). Claims from these are **U** |
 
-## 1. Task A — AMD machine-readable ISA licence (gates table generation)
+## 1. Task A – AMD machine-readable ISA licence (gates table generation)
 - Fetched: page `https://gpuopen.com/machine-readable-isa/` → link `/download/machine-readable-isa/latest/` → 302 to
   `AMD_GPU_MR_ISA_XML_2026_08_06.zip` (2,294,639 B; 10 XMLs: cdna1–5, rdna1, rdna2, rdna3, rdna3_5, rdna4). **V**
 - The zip has **no LICENSE/NOTICE file**. The licence is carried inside each XML header (`amdgpu_isa_rdna2.xml:2-8`): **V**
@@ -32,8 +32,8 @@ needs the oracle fixtures in §4 before anything relies on it). Access date for 
   **no** `V_MAD_F32`, `V_MAC_F32`, `V_MADAK/MADMK_F32`, `V_MAD_LEGACY_F32`, `V_MAC_LEGACY_F32`, `V_MAD_F16`,
   `V_LOG_CLAMP/RCP_CLAMP/LOG_LEGACY/EXP_LEGACY`, `V_MIN/MAX_LEGACY_F32`.
 
-## 2. Task B — mismatch matrix
-Host caps are `VkPhysicalDeviceVulkan12Properties` (float controls) unless noted. NVIDIA values: **U** — query at
+## 2. Task B – mismatch matrix
+Host caps are `VkPhysicalDeviceVulkan12Properties` (float controls) unless noted. NVIDIA values: **U** – query at
 runtime and gate; do not hard-code. Only aggregate data seen: vulkan.gpuinfo.org Windows distribution of
 `shaderSignedZeroInfNanPreserveFloat32` = true 2867 / false 33 reports, all vendors (**V**, per-vendor split not read).
 
@@ -44,7 +44,7 @@ runtime and gate; do not hard-code. Only aggregate data seen: vulkan.gpuinfo.org
 | 3 | Clamp bit (VOP3 `clamp`) | Saturate [0,1] after op & omod (clamp after omod **V** LF:2591); DX10_CLAMP=1 (RSRC1 bit 21): NaN→0, else NaN passes **V** LU. RADV sets DX10_CLAMP=1 on <GFX11.7 (`radv_shader.c:1763`) **V** | `FClamp(x,0,1)` undefined for NaN | `NMax(0,NMin(x,1))` gives NaN→0 (DX10_CLAMP=1); if DX10_CLAMP=0 use select(isnan) passthrough | `shaderSignedZeroInfNanPreserveFloat32` | LU, LF, A |
 | 4 | omod (×2/×4/÷2) | Applied after op, before clamp. **Ignored when output denorms enabled** (LF:2687) and **ignored when IEEE bit set**; turns -0 into +0 (LF:3365; `aco_optimizer.cpp:3263`, ACO uses omod only with denorm flush `:4008`) **V** | `FMul(r,2.0)` always → wrong when hardware ignored omod; -0 sign wrong | if (FP_DENORM out-preserve ∨ IEEE) → identity; else `r*k` then `r==0 ? +0 : r` (flush output denorm per mode) | none | LF, A |
 | 5 | abs/neg (VOP3), opsel, SDWA sel/sext, DPP | abs/neg are sign-bit ops on inputs (no canonicalisation) (**U**); opsel picks 16-bit halves; SDWA selects byte/word with zero/sign-ext; DPP `bound_ctrl` (gfx10 BC=1 → invalid lane reads 0) (**U**); DPP on integer `*subrev`/shifts applies to **src1** (ACO `README-ISA.md:219-222`) **V** | `FAbs/FNegate` may canonicalise NaN payload/flush denorm; DPP via subgroup shuffle on wrong operand | abs/neg as integer bit ops (`OpBitwiseAnd/Xor` on bitcast); SDWA via `OpBitFieldU/SExtract`; DPP → `OpGroupNonUniformShuffle`/`QuadBroadcast` with explicit 0/old fallback | `subgroupSupportedOperations` (SHUFFLE, QUAD), `subgroupSize` | A, U |
-| 6 | Shifts `v_lshlrev/lshrrev/ashrrev` b16/b32/b64, `s_lshl/lshr/ashr` | Count masked to low 4/5/6 bits (**U**, G). ACO lowers masked-count NIR shifts 1:1 to these ops (`aco_select_nir_alu.cpp:1083-1153`) — indirect **V**. "rev" = count in src0 **V** X | `OpShiftLeftLogical` etc.: result undefined if count ≥ width (**U**, G) | `OpBitwiseAnd(count, w-1)` then shift; scalar shifts also set SCC = result≠0 **V** X | `shaderInt64`, `shaderInt16` | X, A, U |
+| 6 | Shifts `v_lshlrev/lshrrev/ashrrev` b16/b32/b64, `s_lshl/lshr/ashr` | Count masked to low 4/5/6 bits (**U**, G). ACO lowers masked-count NIR shifts 1:1 to these ops (`aco_select_nir_alu.cpp:1083-1153`) – indirect **V**. "rev" = count in src0 **V** X | `OpShiftLeftLogical` etc.: result undefined if count ≥ width (**U**, G) | `OpBitwiseAnd(count, w-1)` then shift; scalar shifts also set SCC = result≠0 **V** X | `shaderInt64`, `shaderInt16` | X, A, U |
 | 7 | `v_mul_i32_i24/u32_u24`, `mul_hi_*24`, `v_mad_*24` | Operands = low 24 bits sign/zero-extended; lo/hi of 48-bit product; mad adds 32-bit **V** X (desc) | `IMul` on full 32-bit regs → wrong when upper 8 bits ≠ sext | `BitFieldS/UExtract(x,0,24)` then `IMul` / `S/UMulExtended`.hi | none | X |
 | 8 | `v_mul_hi_u32/i32`, `v_mad_u64_u32/i64_i32` | hi 32 of 64-bit product; mad64 writes 64-bit + carry-out **mask** **V** X | 64-bit `IMul` without carry; carry dropped | `U/SMulExtended` + `IAddCarry` on lo, add carry into hi; carry → lane-bool | `shaderInt64` optional | X |
 | 9 | `v_bfe_u32/i32`, `v_bfm_b32`, `v_bfi_b32` | offset/width from low 5 bits, width 0 → 0 (**U**, G); bfm = `((1<<w)-1)<<o`; bfi = `(m&a)|(~m&b)` **V** X (operand roles) | `BitFieldUExtract` with offset+count > 32 undefined (**U**) | mask o,w to 5 bits; `w==0 ? 0 : (o+w>32 ? manual shift-pair : BitFieldExtract)`; bfm/bfi as plain shifts/ands | none | X, U |

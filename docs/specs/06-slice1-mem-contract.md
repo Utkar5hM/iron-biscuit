@@ -1,4 +1,4 @@
-# Spec 06 — Slice 1 memory contract and Part B (remap transaction)
+# Spec 06 – Slice 1 memory contract and Part B (remap transaction)
 
 Part A (page record, radix table, page pool), Part B (remap), Part C (write ring) and the `biscuit-gpu` objects are
 implemented: `crates/mem/src/{timeline,page,pool,remap,ring,policy,win}.rs`, `crates/gpu/src/{caps,device,memory,bind}.rs`.

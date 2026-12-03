@@ -1,4 +1,4 @@
-# Spec 08 — Slice 2 binding contract (Stages 2A–2B)
+# Spec 08 – Slice 2 binding contract (Stages 2A–2B)
 
 Provenance: **[M]** = `vkprobe report --device N` (rerunnable; RTX 5070 driver 621.47, AMD RDNA2 iGPU 25.10.30.02, Windows 11,
 Vulkan 1.4 instance), `vkprobe cbv-bench` (section 4) and `slice1-load` (`binding:` line); **[A]** = Khronos registry/spec and the

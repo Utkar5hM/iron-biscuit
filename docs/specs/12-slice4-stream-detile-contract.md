@@ -1,4 +1,4 @@
-# Spec 12 — Slice 4 contract: streaming, GFX10.3 detile, first end-to-end frames (Stage 4A, frozen for 4B)
+# Spec 12 – Slice 4 contract: streaming, GFX10.3 detile, first end-to-end frames (Stage 4A, frozen for 4B)
 
 Provenance: **[A]** Vulkan 1.4 + `VK_KHR_synchronization2`/`dynamic_rendering`/timeline semaphores (core 1.3), AMD AddrLib public
 interface (spec 04 §B.3–B.7, MIT). **[B]** `tools/addrlib-sys` (`addrlib-oracle`, Mesa AddrLib MIT, not vendored) on synthetic
@@ -99,7 +99,7 @@ Slice 3 cannot lift graphics stages (`VINTRP`/`EXP` refused, spec 11 §1); addin
 | `sparseResidencyImage2D` / standard 2D block shape / `sparseResidencyAliased`; sparse 2D (usage `SAMPLED\|TRANSFER_DST`); image `memoryTypeBits` ∩ slab; tail LOD/size @ 4096²×6, 13 mips | yes/yes/yes; 6/6 incl. D32 (DEPTH aspect), granularity 64 KiB standard, no sparse flags; 0x3 ∩ slab type 1 ✓ (sparse and plain, 4 formats); tail LOD 6/4/5/6 (RGBA8/BC1/BC7/D32), 64 KiB per layer, offset after the chain | yes/yes/yes; 5/6, **D32 not sparse**; same granularity, no flags; 0xf ∩ slab type 2 ✓; tail LOD 6/4/5, 64 KiB per layer at **offset 0** of each layer stride; `vkGetDeviceImageSparseMemoryRequirements` segfaults → transient-image query |
 | queue families (graphics/compute/transfer-only), `minImageTransferGranularity`, second queue free | main fam 0 ×16; compute-only fam 2 ×8; transfer-only fam 1 ×2; all 1×1×1; free (async = queue 2) | main fam 0 ×8; compute-only fam 1 ×4 (1×1×1); transfer-only fam 2 ×1 (16×16×8); free (async = queue 2) |
 | `optimalBufferCopyOffset/RowPitchAlignment`, `shaderInt64`, `nonCoherentAtomSize`, ring kind/size; heap + classic pipeline mix (§5) | 1/1, yes, 64, `FullBar` 512 MiB (type 4); **mix [M 4C, re-run 4D]: 7,290 classic + 7,290 heap detile dispatches alternating in one command buffer, VVL + SyncVal 0 VUID / 0 hazard**, T1 exact | 1/1, yes, 128, none (UMA, `direct`); n.a. |
-| `addrlib-oracle` sweep: struck (mode, bpe) pairs; E1 linearity; E3/E4 hypotheses confirmed | **PASS** (0/34,848 layouts, 0/1.31B addrs, 0 struck, Mesa `027a31ca1897` rev 0x28); E1/E3/E4-slot confirmed; E2 (`pbx&0xCF` + slice XOR), E4 (`mips>1`, max 12 tail, pre-XOR offset), E5 (256 B mip base) amended above | — |
+| `addrlib-oracle` sweep: struck (mode, bpe) pairs; E1 linearity; E3/E4 hypotheses confirmed | **PASS** (0/34,848 layouts, 0/1.31B addrs, 0 struck, Mesa `027a31ca1897` rev 0x28); E1/E3/E4-slot confirmed; E2 (`pbx&0xCF` + slice XOR), E4 (`mips>1`, max 12 tail, pre-XOR offset), E5 (256 B mip base) amended above | – |
 
 ## 12. Stage 4D benchmarks [M] (`slice4-load --mode bench`, layers off, release, 2,000 frames; final post-4D-fix run)
 | Metric | RTX 5070 | AMD iGPU |

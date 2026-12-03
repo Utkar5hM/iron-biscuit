@@ -1,4 +1,4 @@
-# Spec 10 — Slice 3 lift contract (Stage 3A, frozen for 3B)
+# Spec 10 – Slice 3 lift contract (Stage 3A, frozen for 3B)
 
 Provenance: **[A]** = public spec: RDNA2 ISA guide "Microcode formats" / AMD MR-ISA XML `amdgpu_isa_rdna2.xml` (MIT, spec 01 §1),
 SPIR-V 1.6 §2.11–2.16, Vulkan 1.4 (subgroup size control, float controls), public CFG papers (Cooper–Harvey–Kennedy, Erosa–Hendren,

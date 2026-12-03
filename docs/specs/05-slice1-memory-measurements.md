@@ -1,4 +1,4 @@
-# Spec 05 — Slice 1 memory measurements (E9, E10, write ring)
+# Spec 05 – Slice 1 memory measurements (E9, E10, write ring)
 
 Measured 2026-12-02 with `tools/vkprobe` (`e9`, `e10`, `ring`), `VK_LOADER_LAYERS_DISABLE=~implicit~`, Windows 11
 26200. **[M]** = measured here. Re-run all three after every driver change; record the driver version beside the run.
@@ -8,7 +8,7 @@ Measured 2026-12-02 with `tools/vkprobe` (`e9`, `e10`, `ring`), `VK_LOADER_LAYER
 | dGPU (primary, chosen as first discrete GPU) | NVIDIA 617.14, Vulkan 1.4.351 | PCIe Gen 4 x16 |
 | iGPU (shader oracle only) | AMD 25.10.30.02, Vulkan 1.4.315 | UMA |
 
-## E9 — section-view host import with aliasing [M]
+## E9 – section-view host import with aliasing [M]
 
 Setup: one pagefile-backed section (`CreateFileMappingW`, `SEC_COMMIT`), a `VirtualAlloc2` placeholder reservation
 with `MEM_ADDRESS_REQUIREMENTS.HighestEndingAddress = 2^40 - 1`, split, and two `MapViewOfFile3` views
@@ -34,14 +34,14 @@ Contract taken from this:
   usual write→read barrier between them (checked within one submission).
 - The import size is a multiple of `minImportedHostPointerAlignment`; views use 64 KiB granularity, which covers it.
 
-## E10 — bandwidth by memory kind, 256 MiB regions [M]
+## E10 – bandwidth by memory kind, 256 MiB regions [M]
 
 GB/s, best of 5 GPU runs (timestamps around one dispatch or copy) and 3 CPU runs. "GPU rd" = shader XOR-read via
 device address; "copy>VR" counts bytes once. Every read result was checked against the CPU's expected XOR.
 
 | Memory (dGPU) | Type | GPU rd | GPU wr | copy>VRAM | CPU wr | CPU rd |
 |---|---|---|---|---|---|---|
-| VRAM | 1 DL | 649.6 | 692.2 | 307.3 | — | — |
+| VRAM | 1 DL | 649.6 | 692.2 | 307.3 | – | – |
 | ReBAR | 4 DL\|HV\|HC | 646.9 | 689.7 | 309.9 | 22.3 | **0.08** |
 | System, uncached | 2 HV\|HC | 25.5 | 25.1 | 25.2 | 26.0 | 0.58 |
 | System, cached | 3 HV\|HC\|HCached | 25.6 | 25.3 | 25.4 | 25.5 | 25.95 |

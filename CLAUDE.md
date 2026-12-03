@@ -1,4 +1,4 @@
-# iron-biscuit — standing rules
+# iron-biscuit – standing rules
 
 Clean-room, general-purpose RDNA2 / Vulkan memory, binding and shader-translation runtime, built from public AMD ISA,
 Vulkan and Windows specifications.
@@ -7,7 +7,7 @@ These rules were set by the project owner and apply to every session.
 ## Phase gates
 Work proceeds in gated phases. Do not start a phase until the owner approves the previous gate.
 1. Harvest of public specifications (Gate 1, approved).
-2. `docs/02-architecture-rfc.md` — architecture RFC (Gate 2, approved).
+2. `docs/02-architecture-rfc.md` – architecture RFC (Gate 2, approved).
 3. Vertical slices 1–5, one at a time, each verified externally before the next.
 
 Design phases produce documents only. Do not write implementation code until Phase 3 is approved.
