@@ -125,7 +125,8 @@ impl List {
         // SAFETY: the claim gives exclusive access to both.
         let (f, rec) = unsafe { (&*self.front.get(), &mut *self.rec.get()) };
         if !f.direct {
-            rec.begin(f.alloc);
+            // No allocator: the owner never reads it, and replaying the same closed list again spends nothing of it.
+            rec.begin(std::ptr::null());
             bake::replay(self, rec, f.calls.words());
             bake::finish(self, rec);
         }

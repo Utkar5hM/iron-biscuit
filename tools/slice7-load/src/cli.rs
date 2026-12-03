@@ -78,6 +78,8 @@ defaults: --frames 2000, presenting through a window, heap backend where the dev
              timestamps (the production path has no timestamp); this run's submit CPU times include the shim
 --draws      each recording thread records N draws per list instead of 3 (4 to 4096): the scene's three, then repeats
              of them with both root constant buffers rebound before every draw; the frame is unchanged (depth test)
+a clean run without --validate fails when record p50 is above 250 ns/draw (spec 21 R1) or any telemetry sample of
+a list or a frame is missing (the gate is computed over complete samples only)
 exit codes: 0 clean pass; 1 failure, or a planted fault reported as PLANT DETECTED; 2 usage; 3 plant not detected;
             4 plant blocked (the core has no hook for it)";
 

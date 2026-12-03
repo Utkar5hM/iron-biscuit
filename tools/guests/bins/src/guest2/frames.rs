@@ -1,7 +1,7 @@
 //! Objects, the four recording threads and the frame loop of `guest2` (see the crate notes).
 
 use crate::d3d::{self, Obj};
-use crate::{Failed, Shared, ensure, hr, note, probe, publish, qpc, shaders};
+use crate::{Failed, Shared, cpu, ensure, hr, note, probe, publish, qpc, shaders};
 use biscuit_guests::slice7::*;
 use core::ffi::c_void;
 use core::ptr::{null, null_mut};
@@ -315,6 +315,8 @@ fn record_thread(s: &State, t: u32, frame: u32) -> Result<(), Failed> {
     let th = &s.threads[t as usize];
     let l = th.list;
     let draws = LIST_DRAWS.load(SeqCst);
+    // This thread's CPU over the list, read outside the timed span so the `N_RECORD` metric stays as it was.
+    let cpu_from = cpu();
     if frame >= WARM {
         probe(true);
     }
@@ -338,12 +340,14 @@ fn record_thread(s: &State, t: u32, frame: u32) -> Result<(), Failed> {
     let end = qpc();
     let ticks = end - from;
     probe(false);
+    let cycles = cpu() - cpu_from;
     hr!(reset.0);
     hr!(reset.1);
     hr!(closed);
     note(N_RECORD, ticks as u64, u64::from(draws));
     let part = |a: i64, b: i64| (b - a) as u64 & 0xFFFF_FFFF;
     note(N_RECORD_PARTS, part(from, setup) << 32 | part(setup, looped), part(looped, end));
+    note(N_THREAD_CPU, cycles, 0);
     Ok(())
 }
 
@@ -483,6 +487,7 @@ fn compute_work(s: &State, v: u32, armed: bool, first: bool) -> Result<(), Faile
 
 fn direct_work(s: &State, frame: u32, value: u64) -> Result<(), Failed> {
     FRAME.store(frame, SeqCst);
+    let cpu_from = cpu();
     let from = qpc();
     for t in &s.threads {
         ensure!(d3d::SetEvent(t.start) != 0);
@@ -491,7 +496,6 @@ fn direct_work(s: &State, frame: u32, value: u64) -> Result<(), Failed> {
         ensure!(d3d::WaitForSingleObject(t.done, WAIT_MS) == 0);
     }
     ensure!(BROKEN.load(SeqCst) == 0);
-    let own = qpc();
 
     hr!(d3d::reset_allocator(s.alloc_direct));
     hr!(d3d::reset(s.prologue, s.alloc_direct));
@@ -516,7 +520,8 @@ fn direct_work(s: &State, frame: u32, value: u64) -> Result<(), Failed> {
     let t = &s.threads;
     submit(s.qd, &[s.prologue, t[3].list, t[2].list, t[1].list, t[0].list, e]);
     let submitted = qpc();
-    note(N_DIRECT, (submitted - from) as u64, (submitted - own) as u64);
+    let cycles = cpu() - cpu_from;
+    note(N_DIRECT, (submitted - from) as u64, cycles);
     hr!(d3d::signal(s.qd, s.fd, value));
     Ok(())
 }

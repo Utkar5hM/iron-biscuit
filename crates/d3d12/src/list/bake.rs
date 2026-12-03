@@ -158,7 +158,8 @@ impl Bind {
 
 /// A list's replayed recording: what the merge reads, and the host side of it.
 pub struct Rec {
-    /// The list's allocator (borrowed from the list for the replay: its segment budget and command buffers).
+    /// Direct mode: the list's allocator (borrowed from the list for the replay: its segment budget and command
+    /// buffers). Null in a deferred replay, which the owner runs and which never reads the allocator.
     alloc: *const Com<Allocator>,
     /// The recorded guest ranges and descriptor uses.
     pub rl: RecordList,
@@ -250,8 +251,9 @@ impl Rec {
         }
     }
 
-    /// Starts the replay of a recording made on `alloc`: everything recorded is cleared, keeping every buffer's
-    /// capacity, and the first segment starts.
+    /// Starts the replay of a recording: everything recorded is cleared, keeping every buffer's capacity, and the
+    /// first segment starts. `alloc` is the list's allocator when its recording thread replays it (direct), null
+    /// when the owner does (deferred).
     pub(super) fn begin(&mut self, alloc: *const Com<Allocator>) {
         self.alloc = alloc;
         self.rl.clear();
@@ -333,9 +335,15 @@ pub(super) fn end_rendering(rec: &mut Rec) {
 }
 
 /// Ends the current segment and starts the next at item `head` (spec 19 D3: an aliased command). False when the
-/// allocator grants no more segments.
+/// budget is spent. A direct replay runs on the recording thread and takes the segment from its allocator; a
+/// deferred replay runs at every execution of the closed list, so its cuts spend a budget of the list's own (at
+/// most [`ALLOC_BUFFERS`] segments, the first one included) and the same list replays the same way each time.
 fn cut(rec: &mut Rec, head: u32) -> bool {
-    if !rec.allocator().is_some_and(Allocator::grant) {
+    let granted = match rec.allocator() {
+        Some(a) => a.grant(),
+        None => rec.heads.len() < ALLOC_BUFFERS as usize,
+    };
+    if !granted {
         return false;
     }
     end_rendering(rec);
