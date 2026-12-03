@@ -284,8 +284,8 @@ pub struct Runtime {
     pub stats: Stats,
     /// The submission owner (spec 19 D5).
     pub owner: Mutex<Owner>,
-    /// Push-backend sampler cache (sampler creation only, never recording).
-    pub samplers: Mutex<Vec<([u32; 13], vk::Sampler)>>,
+    /// Push-backend sampler cache (lock-free, preallocated; spec 19 §8 Structure).
+    pub samplers: crate::descriptors::SamplerCache,
     /// Heap backend: free `(start, bytes)` ranges of the device resource (0) and sampler (1) heaps.
     pub partitions: Mutex<[Vec<(u64, u64)>; 2]>,
     /// Objects released by the guest, waiting for the owner's next poll (never taken with the owner lock held).

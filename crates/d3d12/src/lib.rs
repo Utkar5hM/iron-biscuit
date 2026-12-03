@@ -135,7 +135,7 @@ pub fn install(dev: Device, xmem: Arc<Xmem>, cfg: Config) -> Result<(), InstallE
         timelines: Default::default(),
         stats: Default::default(),
         owner: Mutex::new(owner),
-        samplers: Mutex::new(Vec::new()),
+        samplers: descriptors::SamplerCache::new(if matches!(desc, Descriptors::Push(_)) { descriptors::SAMPLER_CACHE } else { 0 }),
         partitions: Mutex::new(partitions),
         morgue: Mutex::new(Vec::new()),
         watch,
@@ -191,9 +191,7 @@ unsafe fn destroy(rt: Runtime) {
     // SAFETY: caller contract: no pending work; the window goes before the slab it was bound to.
     unsafe {
         let _ = compiler.shutdown();
-        for (_, s) in samplers.into_inner().unwrap_or_else(PoisonError::into_inner) {
-            dev.device.destroy_sampler(s, None);
-        }
+        samplers.destroy(&dev.device);
         drop(desc);
         window.destroy(&dev);
         owner.destroy(&dev);

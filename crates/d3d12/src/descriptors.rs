@@ -267,7 +267,7 @@ impl Heap {
             Desc::Sampler(s) => {
                 let info = sampler_info(&s).ok_or(E_INVALIDARG)?;
                 if let Descriptors::Push(_) = self.rt.desc {
-                    sampler = intern_sampler(&self.rt, &s).ok_or(E_INVALIDARG)?.as_raw();
+                    sampler = self.rt.samplers.intern(&self.rt.dev.device, &s).ok_or(E_INVALIDARG)?.as_raw();
                 }
                 HostWrite::Sampler(info)
             }
@@ -313,18 +313,111 @@ enum HostWrite<'a> {
     Sampler(vk::SamplerCreateInfo<'static>),
 }
 
-/// Push backend: the `VkSampler` of a sampler description, created once per distinct description. Sampler
-/// creation only (a mutex; never on the recording path).
-fn intern_sampler(rt: &Runtime, s: &[u32; 13]) -> Option<vk::Sampler> {
-    let mut cache = lock(&rt.samplers);
-    if let Some(&(_, v)) = cache.iter().find(|(k, _)| k == s) {
-        return Some(v);
+/// Push backend: distinct sampler descriptions the cache holds. Below the 4000 `maxSamplerAllocationCount` every
+/// Vulkan device reports at least **[A]**, leaving room for the runtime's own samplers.
+pub const SAMPLER_CACHE: usize = 2048;
+
+/// Entry states. An entry only moves forward from `EMPTY` and its key never changes once `BUSY`, so a reader that
+/// saw `BUSY`, `IDLE` or `READY` with `Acquire` can compare the key words with plain loads.
+const EMPTY: u64 = 0;
+/// One thread is storing the key.
+const CLAIMED: u64 = 1;
+/// Key stable; one thread is creating the sampler.
+const BUSY: u64 = 2;
+/// Key stable; creation failed (the next writer of the same description retries).
+const IDLE: u64 = 3;
+/// Key and sampler stable.
+const READY: u64 = 4;
+
+struct SamplerEntry {
+    state: AtomicU64,
+    key: [AtomicU64; 7],
+    sampler: AtomicU64,
+}
+
+/// Push backend: the `VkSampler` of each distinct `D3D12_SAMPLER_DESC`, created once and reused until uninstall.
+///
+/// A fixed open-addressed table sized at install: no lock and no heap allocation on any call. A hit is a few atomic
+/// loads. A miss claims an empty entry with one compare-exchange and calls `vkCreateSampler` on the writing thread
+/// (the only driver allocation, once per description). An entry another thread is keying or creating is contention
+/// and a full table is capacity: both refuse the write (`None`, counted by the caller), never wait.
+pub struct SamplerCache {
+    entries: Box<[SamplerEntry]>,
+}
+
+impl SamplerCache {
+    /// A table of `cap` entries (0 on the heap backend: every lookup refuses).
+    pub fn new(cap: usize) -> Self {
+        let entries = (0..cap)
+            .map(|_| SamplerEntry { state: AtomicU64::new(EMPTY), key: Default::default(), sampler: AtomicU64::new(0) })
+            .collect();
+        Self { entries }
     }
-    let info = sampler_info(s)?;
-    // SAFETY: valid create info; destroyed at uninstall.
-    let v = unsafe { rt.dev.device.create_sampler(&info, None) }.ok()?;
-    cache.push((*s, v));
-    Some(v)
+
+    /// The sampler of `s`, creating it on first sight; `None` for an invalid description, a failed creation,
+    /// contention on its entry or a full table.
+    pub fn intern(&self, dev: &ash::Device, s: &[u32; 13]) -> Option<vk::Sampler> {
+        let n = self.entries.len();
+        let key = encode(Desc::Sampler(*s));
+        let h = key.iter().fold(0u64, |h, &w| (h ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29));
+        let start = (h % n.max(1) as u64) as usize;
+        for k in 0..n {
+            let e = &self.entries[(start + k) % n];
+            let mut st = e.state.load(Ordering::Acquire);
+            if st == EMPTY {
+                match e.state.compare_exchange(EMPTY, CLAIMED, Ordering::Relaxed, Ordering::Acquire) {
+                    Ok(_) => {
+                        for (a, v) in e.key.iter().zip(key) {
+                            a.store(v, Ordering::Relaxed);
+                        }
+                        e.state.store(BUSY, Ordering::Release);
+                        return e.create(dev, s);
+                    }
+                    Err(now) => st = now,
+                }
+            }
+            if st == CLAIMED {
+                return None;
+            }
+            if e.key.iter().zip(key).any(|(a, v)| a.load(Ordering::Relaxed) != v) {
+                continue;
+            }
+            return match st {
+                READY => Some(vk::Sampler::from_raw(e.sampler.load(Ordering::Relaxed))),
+                IDLE if e.state.compare_exchange(IDLE, BUSY, Ordering::Acquire, Ordering::Relaxed).is_ok() => e.create(dev, s),
+                _ => None,
+            };
+        }
+        None
+    }
+
+    /// Destroys every sampler created.
+    ///
+    /// # Safety
+    /// The device is idle and no list records with these samplers again.
+    pub unsafe fn destroy(&self, dev: &ash::Device) {
+        for e in self.entries.iter().filter(|e| e.state.load(Ordering::Acquire) == READY) {
+            // SAFETY: caller contract; each handle was created once by `intern` and is destroyed once here.
+            unsafe { dev.destroy_sampler(vk::Sampler::from_raw(e.sampler.load(Ordering::Relaxed)), None) };
+        }
+    }
+}
+
+impl SamplerEntry {
+    /// Creates the sampler of a `BUSY` entry this thread holds and publishes it (`READY`), or releases the entry for
+    /// a retry (`IDLE`).
+    fn create(&self, dev: &ash::Device, s: &[u32; 13]) -> Option<vk::Sampler> {
+        // SAFETY: valid create info; destroyed by `SamplerCache::destroy` at uninstall.
+        let made = sampler_info(s).and_then(|info| unsafe { dev.create_sampler(&info, None) }.ok());
+        match made {
+            Some(v) => {
+                self.sampler.store(v.as_raw(), Ordering::Relaxed);
+                self.state.store(READY, Ordering::Release);
+            }
+            None => self.state.store(IDLE, Ordering::Release),
+        }
+        made
+    }
 }
 
 fn slot_error(e: SlotError) -> Hresult {
