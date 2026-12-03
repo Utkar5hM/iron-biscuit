@@ -7,7 +7,6 @@
 #![no_main]
 
 use biscuit_guests::{HostTable, TRAP_ARGS};
-use core::sync::atomic::{AtomicPtr, Ordering};
 
 #[path = "../rt.rs"]
 mod rt;
@@ -18,7 +17,7 @@ unsafe extern "system" {
 }
 
 /// A pointer to static data, so the image carries a base relocation and loads under `ForceRelocate` too.
-static ARGS: AtomicPtr<[u64; 4]> = AtomicPtr::new(core::ptr::from_ref(&TRAP_ARGS).cast_mut());
+static ARGS: &[u64; 4] = &TRAP_ARGS;
 
 /// Entry point (the PE entry): one call that never returns when the trampoline is in place.
 ///
@@ -26,8 +25,8 @@ static ARGS: AtomicPtr<[u64; 4]> = AtomicPtr::new(core::ptr::from_ref(&TRAP_ARGS
 /// Called by the harness through the loader; `_host` is unused.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn guest_entry(_host: *const HostTable) -> u32 {
-    // SAFETY: the pointer was initialized to the address of `TRAP_ARGS`, a live static.
-    let [a, b, c, d] = unsafe { *ARGS.load(Ordering::Relaxed) };
+    // SAFETY: ARGS is an initialized static. The volatile load keeps its base relocation in release builds.
+    let [a, b, c, d] = unsafe { *core::ptr::read_volatile(&raw const ARGS) };
     // SAFETY: an import bound to a trampoline slot; the arguments are plain integers.
     let r = unsafe { XSystemGetConsoleId(a, b, c, d) };
     // Only reachable if the import was (wrongly) implemented: report that as a distinct non-zero code.
