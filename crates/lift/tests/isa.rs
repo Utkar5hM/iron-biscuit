@@ -207,7 +207,8 @@ fn lds_read2_write2_swizzle() -> R {
         .vop2(Vop2Op::VAddNcU32, 4, v(7), 4)
         .store(4)
         .done()?;
-    let o = lift_ok("lds_read2_swizzle", &code, &compute32())?;
+    // A partial wave (24 items), so EXEC is not the all-ones launch constant the predicates fold away under.
+    let o = lift_ok("lds_read2_swizzle", &code, &LiftConfig { local_size: [24, 1, 1], ..compute32() })?;
     // Fix 9: an EXEC-inactive source lane contributes 0, so each shuffle reads an `OpSelect(active, v, 0)`.
     const OP_SELECT: u16 = 169;
     const OP_SHUFFLE: u16 = 345;

@@ -63,6 +63,15 @@ struct Emitter<'a> {
     cur_label: u32,
     defs: Vec<Option<(usize, usize)>>,
     image_types: Vec<ImageSampledType>,
+    /// Dword ids bitcast from an `f32` id, and the bits of `u32` constant ids, for [`Emitter::as_f32`].
+    f32_src: HashMap<u32, u32>,
+    u32_bits: HashMap<u32, u64>,
+    /// `f32` ids bitcast from a 32-bit integer id, for [`Emitter::flush`].
+    u32_src: HashMap<u32, u32>,
+    /// The dword bitcast of an `f32` id and the SPIR-V block (counted by [`Emitter::region`]) it was emitted in.
+    bits_of: HashMap<u32, (u32, u32)>,
+    /// Count of emitted labels: two ids emitted under the same count are in one SPIR-V block.
+    region: u32,
 }
 
 fn unsupported(i: &Inst) -> LiftError {
@@ -324,9 +333,11 @@ impl Emitter<'_> {
         inst(&mut self.body, op::SELECTION_MERGE, &[m, 0]);
         inst(&mut self.body, op::BRANCH_CONDITIONAL, &[p, t, m]);
         inst(&mut self.body, op::LABEL, &[t]);
+        self.region += 1;
         let r = f(self)?;
         inst(&mut self.body, op::BRANCH, &[m]);
         inst(&mut self.body, op::LABEL, &[m]);
+        self.region += 1;
         self.cur_label = m;
         Ok(match (r, rty) {
             (Some(r), Some(ty)) => {
@@ -420,9 +431,25 @@ impl Emitter<'_> {
         (lo, hi)
     }
 
+    /// Dword bitcast of the `f32` id `x`, shared within one SPIR-V block.
+    fn f32_bits(&mut self, x: u32) -> u32 {
+        match self.bits_of.get(&x) {
+            Some(&(b, r)) if r == self.region => b,
+            _ => {
+                let u = self.m.uint(32);
+                let b = self.emit(op::BITCAST, u, &[x]);
+                self.bits_of.insert(x, (b, self.region));
+                b
+            }
+        }
+    }
+
     fn flush(&mut self, x: u32) -> u32 {
         let (u, f, b) = (self.m.uint(32), self.m.float(32), self.m.bool());
-        let bits = self.emit(op::BITCAST, u, &[x]);
+        let bits = match self.u32_src.get(&x) {
+            Some(&b) => b,
+            None => self.f32_bits(x),
+        };
         let (em, sm, z) = (self.m.const_u32(0x7F80_0000), self.m.const_u32(0x8000_0000), self.m.const_u32(0));
         let e = self.emit(op::BITWISE_AND, u, &[bits, em]);
         let iz = self.emit(op::I_EQUAL, b, &[e, z]);
@@ -622,7 +649,17 @@ impl Emitter<'_> {
                         IrOp::SConvert => op::S_CONVERT,
                         _ => op::BITCAST,
                     };
-                    Some(self.emit(o, rty, &[a[0]]))
+                    let src_ty = self.func.ty(i.args[0]);
+                    let v = match (o == op::BITCAST, src_ty, rty_ir) {
+                        (true, Ty::F32, Some(Ty::U32 | Ty::I32)) => self.f32_bits(a[0]),
+                        _ => self.emit(o, rty, &[a[0]]),
+                    };
+                    match (o == op::BITCAST, src_ty, rty_ir) {
+                        (true, Ty::F32, _) => _ = self.f32_src.insert(v, a[0]),
+                        (true, Ty::U32 | Ty::I32, Some(Ty::F32)) => _ = self.u32_src.insert(v, a[0]),
+                        _ => {}
+                    }
+                    Some(v)
                 }
             }
             IrOp::MakeU64 => {
@@ -820,6 +857,7 @@ impl Emitter<'_> {
         let func = self.func;
         let block = &func.blocks[b];
         inst(&mut self.body, op::LABEL, &[self.labels[b]]);
+        self.region += 1;
         self.cur_label = self.labels[b];
         self.current = b;
         self.piece_cursor = 0;
@@ -912,6 +950,11 @@ pub fn emit(
         cur_label: 0,
         defs: func.defs(),
         image_types: res.images.iter().zip(0u32..).map(|(b, s)| image::sampled_type(func, cfg, b, s)).collect(),
+        f32_src: HashMap::new(),
+        u32_bits: HashMap::new(),
+        u32_src: HashMap::new(),
+        bits_of: HashMap::new(),
+        region: 0,
     };
     e.setup()?;
     for b in &func.blocks {
@@ -919,7 +962,12 @@ pub fn emit(
             let Some(r) = i.result else { continue };
             let t = func.ty(r);
             match i.op {
-                IrOp::Const(bits) => e.ids[r.index()] = e.cnst(t, bits),
+                IrOp::Const(bits) => {
+                    e.ids[r.index()] = e.cnst(t, bits);
+                    if matches!(t, Ty::U32 | Ty::I32) {
+                        e.u32_bits.insert(e.ids[r.index()], bits);
+                    }
+                }
                 IrOp::Undef => {
                     let ty = e.ty(t);
                     e.ids[r.index()] = e.m.undef(ty);

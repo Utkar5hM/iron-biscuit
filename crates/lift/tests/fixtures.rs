@@ -109,13 +109,14 @@ fn wave_ops(wave64: bool) -> Function {
 #[test]
 fn wave_strategies() -> R {
     // Subgroup ops after EXEC-predicated memory splits: the module declares subgroup-uniform control flow, or the
-    // lift fails closed when the host lacks `shaderSubgroupUniformControlFlow`.
+    // lift fails closed when the host lacks `shaderSubgroupUniformControlFlow`. The last guest wave is partial (96 and
+    // 48 items), so its launch mask is not the all-ones constant and the predicates stay.
     const SUBGROUP_UNIFORM_CF: u32 = 4421;
-    let mut no_ucf = cfg(true, WaveStrategy::Native64, 128);
+    let mut no_ucf = cfg(true, WaveStrategy::Native64, 96);
     no_ucf.host.subgroup_uniform_control_flow = false;
     let e = compile_ir(&Module { func: wave_ops(true) }, &no_ucf);
     assert_eq!(e, Err(LiftError::UnsupportedOp { offset: 0, op: "subgroup uniform control flow" }));
-    let n32 = lift_ok("wave_native32", wave_ops(false), &cfg(false, WaveStrategy::Native32, 64))?;
+    let n32 = lift_ok("wave_native32", wave_ops(false), &cfg(false, WaveStrategy::Native32, 48))?;
     assert!(has_mode(&n32.spirv, SUBGROUP_UNIFORM_CF));
     // Barriers carry UniformMemory | WorkgroupMemory | AcquireRelease (0x148).
     let barrier_sem: Vec<u32> = ops(&n32.spirv).iter().filter(|(o, _)| *o == 224).map(|(_, a)| a[2]).collect();
