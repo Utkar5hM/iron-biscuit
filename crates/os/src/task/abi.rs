@@ -288,8 +288,8 @@ pub unsafe extern "system" fn XTaskQueueSetCurrentProcessTaskQueue(queue: XTaskQ
     }
 }
 
-/// Returns the status of an async call, `E_PENDING` while it runs. With `wait`, blocks until it is over
-/// (including its completion callback, when the call is still attached to the block).
+/// Returns the status of an async call, `E_PENDING` while it runs. With `wait`, blocks until it is over and its
+/// completion callback, if any, returned; from inside that callback it returns the final status at once.
 ///
 /// # Safety
 /// `asyncBlock` is null or a valid block that was given to an async call.
