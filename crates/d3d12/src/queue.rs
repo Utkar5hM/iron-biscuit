@@ -185,14 +185,12 @@ pub struct Owner {
 unsafe impl Send for Owner {}
 
 /// The host-coherent memory type of the staging ring.
-fn host_memory_type(dev: &Device) -> Option<u32> {
+fn host_memory_type(dev: &Device) -> (Option<u32>, Option<u32>) {
     let hvc = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
     let none = vk::MemoryPropertyFlags::empty();
-    biscuit_gpu::caps::pick(&dev.memory, u32::MAX, &[
-        (hvc | vk::MemoryPropertyFlags::DEVICE_LOCAL, none),
-        (hvc | vk::MemoryPropertyFlags::HOST_CACHED, none),
-        (hvc, none),
-    ])
+    let local = biscuit_gpu::caps::pick(&dev.memory, u32::MAX, &[(hvc | vk::MemoryPropertyFlags::DEVICE_LOCAL, none)]);
+    let fallback = biscuit_gpu::caps::pick(&dev.memory, u32::MAX, &[(hvc | vk::MemoryPropertyFlags::HOST_CACHED, none), (hvc, none)]);
+    (local, fallback)
 }
 
 impl Owner {
@@ -202,7 +200,8 @@ impl Owner {
         let first = GuestPage::containing(xmem.base()).ok_or(invalid("the guest window is above 2^40"))?;
         let end = u32::try_from((xmem.base() + xmem.bytes()) >> PAGE_SHIFT).map_err(|_| invalid("window end"))?;
         let ring = Ring::new(RING_BYTES).ok_or(invalid("ring size"))?;
-        let host_ty = host_memory_type(dev).ok_or(invalid("no host-coherent memory"))?;
+        let (local_ty, host_ty) = host_memory_type(dev);
+        let host_ty = host_ty.ok_or(invalid("no host-coherent memory"))?;
         let slab = Slab::new(dev)?;
         let mut pool = PagePool::new();
         if pool.add_slab(slab.pages()).is_err() {
@@ -226,7 +225,12 @@ impl Owner {
         binder.set_bind_timeline(BIND_Q, bind_tl.semaphore());
         // Upload copies run on whichever guest queue executes: `CONCURRENT` over the guest families.
         let (families, n) = dev.guest_families();
-        let ring_mem = match BoundBuffer::concurrent(dev, RING_BYTES, host_ty, &families[..n]) {
+        let alloc_ring = |ty| BoundBuffer::concurrent(dev, RING_BYTES, ty, &families[..n]);
+        let ring_alloc = match local_ty.filter(|&ty| ty != host_ty) {
+            Some(ty) => alloc_ring(ty).or_else(|_| alloc_ring(host_ty)),
+            None => alloc_ring(host_ty),
+        };
+        let ring_mem = match ring_alloc {
             Ok(buffer) => buffer,
             Err(err) => {
                 // SAFETY: no GPU work has been submitted.
