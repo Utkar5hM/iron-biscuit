@@ -518,7 +518,15 @@ fn spawn(args: &Args, index: usize, cache_pass: Option<(&std::path::Path, cache:
                     Plant::QfotDropRelease => unmatched,
                     _ => false,
                 };
-            let seen = exercised && matches!(status, Some(1 | 3)) && (child || layer);
+            let witnessed = if p == Plant::QfotDropRelease {
+                let dropped_release = text.lines().filter_map(|line| {
+                    line.strip_prefix("plant-qfot-drop-release: ")?.strip_suffix(" barrier recordings dropped")?.parse::<u64>().ok()
+                }).any(|count| count > 0);
+                dropped_release && layer
+            } else {
+                child || layer
+            };
+            let seen = exercised && matches!(status, Some(1 | 3)) && witnessed;
             println!("{}: exit {status:?}, child {child}, validator {layer}: {}", p.name(), if seen { "PLANT DETECTED" } else { "PLANT NOT DETECTED" });
             if seen { Outcome::Detected } else { Outcome::NotDetected }
         }
