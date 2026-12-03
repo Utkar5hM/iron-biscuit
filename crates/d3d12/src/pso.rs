@@ -373,6 +373,11 @@ fn lift_cfg(rt: &Runtime, s: &Ibs0, root: &RootData) -> Option<LiftConfig> {
     let image_types = s.image_types.iter().map(|&(p, k, t)| (LiftSource::Bank { bank: p, offset: k * 32 }, t)).collect();
     Some(LiftConfig {
         stage,
+        wave: s.wave,
+        strategy: match s.wave {
+            biscuit_lift::MaskWidth::Wave32 => biscuit_lift::WaveStrategy::Native32,
+            biscuit_lift::MaskWidth::Wave64 => biscuit_lift::WaveStrategy::Paired64,
+        },
         float: s.float,
         host: rt.host_caps,
         push,

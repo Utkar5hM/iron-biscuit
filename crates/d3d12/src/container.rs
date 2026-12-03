@@ -25,6 +25,7 @@
 //! `DescSource::Bank`); see `rootsig`.
 
 use biscuit_lift::{BaryMode, EntryAbi, FloatMode, ImageSampledType, ParamLink, PosSlot, StageIo, UserVgprBinding, VgprSource};
+use biscuit_lift::MaskWidth;
 
 /// Why a stage blob was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,8 +40,6 @@ pub enum ShaderError {
     Malformed,
     /// The stage is not the one the pipeline slot expects.
     WrongStage,
-    /// Guest Wave64: `MaskWidth` is not reachable from this crate's DAG row (reported seam).
-    Wave64,
 }
 
 /// Most parts a container may have.
@@ -83,6 +82,8 @@ pub enum SgprRoot {
 pub struct Ibs0 {
     /// Stage.
     pub stage: ShaderStage,
+    /// Guest wave width.
+    pub wave: MaskWidth,
     /// RDNA2 instruction words.
     pub code: Vec<u32>,
     /// Guest workgroup size.
@@ -202,11 +203,11 @@ pub fn decode(blob: &[u8]) -> Result<Ibs0, ShaderError> {
         2 => ShaderStage::Pixel,
         _ => return Err(ShaderError::Malformed),
     };
-    match wave {
-        32 => {}
-        64 => return Err(ShaderError::Wave64),
+    let wave = match wave {
+        32 => MaskWidth::Wave32,
+        64 => MaskWidth::Wave64,
         _ => return Err(ShaderError::Malformed),
-    }
+    };
     let code = (0..code_words).map(|_| r.u32()).collect::<Result<Vec<_>, _>>()?;
     let local_size = [r.u32()?, r.u32()?, r.u32()?];
     let (mode, flags) = (r.u8()?, r.u32()?);
@@ -276,5 +277,5 @@ pub fn decode(blob: &[u8]) -> Result<Ibs0, ShaderError> {
         return Err(ShaderError::Malformed);
     }
     let abi = EntryAbi { sgprs: Vec::new(), local_id_vgprs, lds_bytes, vgprs };
-    Ok(Ibs0 { stage, code, local_size, float, sgprs, abi, io, image_types })
+    Ok(Ibs0 { stage, wave, code, local_size, float, sgprs, abi, io, image_types })
 }

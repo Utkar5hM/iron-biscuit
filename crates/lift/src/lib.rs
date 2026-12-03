@@ -29,6 +29,7 @@ mod ssa;
 mod structurize;
 mod wave64;
 
+pub use biscuit_isa::MaskWidth;
 pub use cache::{L1Cache, L1Reject, L1Source, L1Stats, ShaderKey};
 pub use config::{
     BankBinding, BaryMode, BdaRange, BindingDesc, BufferBinding, ConstantPath, DescSource, DescTable, EntryAbi,

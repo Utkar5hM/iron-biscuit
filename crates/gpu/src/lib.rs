@@ -21,6 +21,7 @@ pub mod detile;
 pub mod device;
 pub mod ext;
 pub mod heap;
+pub mod host;
 pub mod image_caps;
 pub mod l2;
 pub mod memory;
