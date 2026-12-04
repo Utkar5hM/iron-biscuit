@@ -35,6 +35,18 @@ The loader maps guest images and resolves imports through a registry populated b
 
 ## Status
 
+v0.1.0 hardening complete ([Spec 25](docs/specs/25-v0.1-handoff.md)), pending owner acceptance of two stated E6 misses.
+
+| v0.1.0 exit gate | RTX 5070 | AMD RDNA2 iGPU |
+|---|---|---|
+| E3 Slice 8 record p50 / p99 at 1k, ns/draw | 138 / 333 | 146 / 445 |
+| E4 10k/1k p50 ratio, Slice 7 / Slice 8 | 1.03 heap, 1.02 push / 0.93 | 0.89 push / 0.92 |
+| E5 Record-to-submit p50 at 1k, us | 366.4 heap, 368.3 push | 523.7 push |
+| E6 Cold create-to-first-frame, ms | 9.79, pass | 13.09, missed |
+| E7 Steady-state Vulkan allocation calls at 1k and 10k | 0 | 0 |
+| E8 GPU p50, us (change vs H0) | 111.4 (+1.0%) | 236.2 (+1.9%) |
+| E9 Fence event minus blocking p99, us | 12.2 | 14.6 |
+
 | Slice | Scope | Verification |
 |---|---|---|
 | Slice 1 | Sparse virtual memory & remap core | VVL + SyncVal PASS on RTX 5070 and AMD RDNA2 iGPU |
@@ -76,7 +88,7 @@ The AMD `slice8-load` margin is thin: one of four gate attempts measured p50 259
 
 ## Roadmap
 
-Slices 1-8 are signed off. The active milestone is [v0.1.0 hardening](docs/specs/24-v0.1-hardening-plan.md) as defined by Spec 24. It covers the task-engine wait fix, the `biscuit inspect` and `biscuit run --overlay` CLI commands, host recording, binding and submission performance with 10,000-draw lists, and shader lift latency measurement. [Spec 24 §5](docs/specs/24-v0.1-hardening-plan.md#5-exit-criteria-for-v010-all-required-steady-state) defines the exit criteria. Slice 9 (BVH4 ray tracing) is deferred until after v0.1.0.
+Slices 1-8 are signed off. v0.1.0 supports source-built PE32+ guests, RDNA2 graphics on Vulkan 1.4, overlay-backed writes and validated 10,000-draw lists. Slice 9 (BVH4 ray tracing, mesh and indirect work), BCPack and GDeflate decoding, input and audio are deferred. [Spec 25](docs/specs/25-v0.1-handoff.md) records the full boundaries and gate results.
 
 Open items and deferred scope are recorded in the [Slice 7 handoff](docs/specs/20-slice7-handoff.md) and the [Slice 8 handoff](docs/specs/22-slice8-handoff.md).
 
@@ -86,6 +98,17 @@ Open items and deferred scope are recorded in the [Slice 7 handoff](docs/specs/2
 | **Slice 10** | **Optional `VK_KHR_ray_query` Acceleration**: whole-traversal recognition behind a verified speedup gate | End-to-end synthetic guest suite + verified speedup gate on RT workloads |
 
 ## Quick start
+
+Build the CLI with `cargo build --release -p biscuit`, then run the binary from `target/release` or add it to your PATH.
+
+```text
+biscuit inspect <guest-dir|exe>
+biscuit run <guest-dir> --overlay <dir> [--device <sel>]
+```
+
+Keep the guest and overlay directories separate and outside the checkout. The overlay receives guest file writes, caches, scratch and saves.
+
+## Verification
 
 Requires Rust 1.85+ and the Vulkan SDK (`glslc`, `spirv-val`, `glslangValidator`).
 
