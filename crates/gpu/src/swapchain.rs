@@ -242,6 +242,13 @@ impl Swapchain {
         self.outstanding
     }
 
+    /// Most frames with unfinished submits at once, for a caller that presents every frame: `acquire` needs a free slot,
+    /// so at most `slots - 1` earlier frame submits were unfinished per the `done` it polled, and the work queued behind
+    /// the oldest of them spans the frame after the last finished one, those `slots - 1` and the one being recorded.
+    pub fn frames_in_flight(&self) -> usize {
+        self.live.as_ref().map_or(0, |g| g.slots.len()) + 1
+    }
+
     /// Registers the timeline semaphore that `queue`'s frame submits signal, so that a recreate can wait for them.
     pub fn set_timeline(&mut self, queue: QueueId, semaphore: vk::Semaphore) {
         self.timelines[queue.index()] = semaphore;
