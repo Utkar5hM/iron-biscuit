@@ -265,7 +265,7 @@ impl Swapchain {
     /// `timeout_ns` bounds the acquire itself; the slot check before it is a query of `done`, never a wait.
     pub fn acquire(&mut self, done: &Completed, timeout_ns: u64) -> Result<Acquire> {
         if self.dirty || self.live.is_none() {
-            if !self.can_recreate(done, timeout_ns) {
+            if !self.can_recreate(done, timeout_ns)? {
                 return Ok(Acquire::Busy);
             }
             match self.recreate()? {
@@ -293,7 +293,7 @@ impl Swapchain {
                 Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => return Ok(Acquire::Busy),
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                     self.dirty = true;
-                    if !retry || !self.can_recreate(done, timeout_ns) {
+                    if !retry || !self.can_recreate(done, timeout_ns)? {
                         return Ok(Acquire::Busy);
                     }
                     match self.recreate()? {
@@ -443,21 +443,25 @@ impl Swapchain {
     /// with `oldSwapchain` while frame submits of it (each waiting an acquire semaphore) are still queued blocked
     /// `vkCreateSwapchainKHR` in one desktop driver indefinitely [M: `slice5-load --mode present`], so recreate never
     /// starts before they completed; polling alone drops the present of every frame whose `done` predates the last one.
-    fn can_recreate(&self, done: &Completed, timeout_ns: u64) -> bool {
+    /// Device loss in that wait is returned.
+    fn can_recreate(&self, done: &Completed, timeout_ns: u64) -> Result<bool> {
         if self.outstanding != 0 {
-            return false;
+            return Ok(false);
         }
-        let Some(g) = self.live.as_ref().filter(|g| !g.uses.is_retired(done)) else { return true };
+        let Some(g) = self.live.as_ref().filter(|g| !g.uses.is_retired(done)) else { return Ok(true) };
         let (mut sems, mut values, mut n) = ([vk::Semaphore::null(); MAX_QUEUES], [0; MAX_QUEUES], 0);
         for q in (0..MAX_QUEUES as u8).filter_map(QueueId::new).filter(|&q| g.uses.value(q) > done.get(q)) {
             if self.timelines[q.index()] == vk::Semaphore::null() {
-                return false;
+                return Ok(false);
             }
             (sems[n], values[n], n) = (self.timelines[q.index()], g.uses.value(q), n + 1);
         }
         let info = vk::SemaphoreWaitInfo::default().semaphores(&sems[..n]).values(&values[..n]);
         // SAFETY: timeline semaphores of this device's queues, live while the swapchain is (registered by the owner).
-        unsafe { self.device.wait_semaphores(&info, timeout_ns) }.is_ok()
+        match unsafe { self.device.wait_semaphores(&info, timeout_ns) } {
+            Err(vk::Result::ERROR_DEVICE_LOST) => Err(Error::Vk(vk::Result::ERROR_DEVICE_LOST)),
+            r => Ok(r.is_ok()),
+        }
     }
 
     /// Re-queries the surface and creates a new generation (retiring the live one).
