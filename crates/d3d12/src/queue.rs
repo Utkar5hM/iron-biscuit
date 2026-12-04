@@ -37,6 +37,7 @@ use std::sync::atomic::Ordering;
 
 mod stream;
 pub use stream::Lanes;
+use stream::{image_range, init_image};
 #[cfg(feature = "fault-injection")]
 pub use stream::{arm_drop_storage_release, dropped_storage_releases};
 
@@ -107,6 +108,8 @@ pub struct GuestQ {
     pool: vk::CommandPool,
     spare: Vec<vk::CommandBuffer>,
     pending: VecDeque<(u64, vk::CommandBuffer)>,
+    /// Buffers begun since the last present: one frame's demand ([`GuestQ::frame_end`]).
+    frame: usize,
     /// GPU waits for the next submission (queue `Wait`).
     pub waits: RetireAt,
     /// Its `ID3D12CommandQueue` was released: a new queue of the same type takes this slot and its timeline.
@@ -117,17 +120,16 @@ impl GuestQ {
     /// An owner command buffer (pre copies, transfer halves, present blit), begun.
     fn cb(&mut self, d: &ash::Device) -> Option<vk::CommandBuffer> {
         if self.spare.is_empty() {
-            // `done` can predate a blocking acquire (present blit): reuse what retired since. Else one call doubles the
-            // pool (as many as are in flight), so a peak first reached after warm-up finds spares.
+            // `done` can predate a blocking acquire (present blit): reuse what retired since. Else the pool doubles (as
+            // many as are in flight): the fallback for demand `frame_end` has not sized it for.
             // SAFETY: a query (never a wait) of this queue's live timeline semaphore.
             self.recycle(unsafe { d.get_semaphore_counter_value(self.tl.semaphore()) }.unwrap_or(0));
-        }
-        if self.spare.is_empty() {
-            let info = vk::CommandBufferAllocateInfo::default().command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY);
-            // SAFETY: owner-only pool (owner lock).
-            self.spare = unsafe { d.allocate_command_buffers(&info.command_buffer_count(self.pending.len().max(1) as u32)) }.ok()?;
+            if self.spare.is_empty() {
+                self.grow(d, self.pending.len().max(1));
+            }
         }
         let cb = self.spare.pop()?;
+        self.frame += 1;
         let begin = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         // SAFETY: a buffer of a `RESET_COMMAND_BUFFER` pool that is not pending (spare); begin resets it.
         if unsafe { d.begin_command_buffer(cb, &begin) }.is_err() {
@@ -135,6 +137,25 @@ impl GuestQ {
             return None;
         }
         Some(cb)
+    }
+
+    /// Adds `n` buffers to the pool (none when the host cannot allocate them).
+    fn grow(&mut self, d: &ash::Device, n: usize) {
+        let info = vk::CommandBufferAllocateInfo::default().command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(n as u32);
+        // SAFETY: owner-only pool (owner lock).
+        self.spare.extend(unsafe { d.allocate_command_buffers(&info) }.unwrap_or_default());
+    }
+
+    /// A present ends a frame: sizes the pool for `frames` frames as heavy as this one, the most a guest pacing itself
+    /// by presents alone has in flight ([`Swapchain::frames_in_flight`]), so the steady state never allocates. Nothing
+    /// else bounds it (`ExecuteCommandLists` never waits; the guest's fence waits only lower it), so a stretch with no
+    /// present counts as one frame, and one call at most doubles the pool: a load is not sized as if it were a frame.
+    fn frame_end(&mut self, d: &ash::Device, frames: usize) {
+        let have = self.spare.len() + self.pending.len();
+        let more = (frames * std::mem::take(&mut self.frame)).saturating_sub(have).min(have);
+        if more > 0 {
+            self.grow(d, more);
+        }
     }
 
     /// Submits `cbs` signalling this queue's next point; claims it on success. A failure keeps its exact error.
@@ -375,6 +396,7 @@ impl Owner {
             pool,
             spare: Vec::new(),
             pending: VecDeque::new(),
+            frame: 0,
             waits,
             released: false,
         });
@@ -1208,34 +1230,6 @@ fn page_qfot(rt: &Runtime, first_page: u32, t: &Transfer) -> Option<((u8, Qfot, 
     Qfot::new(range, u32::from(t.from), u32::from(t.to)).ok().map(|q| ((t.from, q, t.after), span))
 }
 
-/// Every subresource of a texture, staying in `GENERAL`.
-fn image_range(t: &Texture) -> QfotRange {
-    let range = vk::ImageSubresourceRange {
-        aspect_mask: t.image.aspect(),
-        base_mip_level: 0,
-        level_count: vk::REMAINING_MIP_LEVELS,
-        base_array_layer: 0,
-        layer_count: vk::REMAINING_ARRAY_LAYERS,
-    };
-    QfotRange::Image { image: t.image.image, range, old: vk::ImageLayout::GENERAL, new: vk::ImageLayout::GENERAL }
-}
-
-/// The first-use transition `UNDEFINED -> GENERAL`.
-fn init_image(d: &ash::Device, cb: vk::CommandBuffer, t: &Texture) {
-    let QfotRange::Image { range, .. } = image_range(t) else { return };
-    let b = [vk::ImageMemoryBarrier2::default()
-        .src_stage_mask(S2::NONE)
-        .src_access_mask(A2::NONE)
-        .dst_stage_mask(DST.0)
-        .dst_access_mask(DST.1)
-        .old_layout(vk::ImageLayout::UNDEFINED)
-        .new_layout(vk::ImageLayout::GENERAL)
-        .image(t.image.image)
-        .subresource_range(range)];
-    // SAFETY: `cb` is recording outside rendering; the image is live and never used before.
-    unsafe { d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&b)) };
-}
-
 /// `ID3D12CommandQueue`: an index into the owner's queues (which outlive it until uninstall).
 pub struct Queue {
     /// The runtime.
@@ -1471,6 +1465,7 @@ fn present_on(rt: &Runtime, qi: usize, res: &Res, src: vk::Extent2D) -> Hresult 
             Stats::bump(&rt.stats.presents_dropped);
             return S_OK;
         };
+        o.queues.iter_mut().for_each(|q| q.frame_end(&rt.dev.device, sc.frames_in_flight()));
         (sc, o.done)
     };
     crate::rt::cpu_wait();

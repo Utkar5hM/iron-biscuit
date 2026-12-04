@@ -70,6 +70,34 @@ mod plant {
 #[cfg(feature = "fault-injection")]
 pub use plant::{arm_drop_storage_release, dropped_storage_releases};
 
+/// Every subresource of a texture, staying in `GENERAL`.
+pub(super) fn image_range(t: &Texture) -> QfotRange {
+    let range = vk::ImageSubresourceRange {
+        aspect_mask: t.image.aspect(),
+        base_mip_level: 0,
+        level_count: vk::REMAINING_MIP_LEVELS,
+        base_array_layer: 0,
+        layer_count: vk::REMAINING_ARRAY_LAYERS,
+    };
+    QfotRange::Image { image: t.image.image, range, old: vk::ImageLayout::GENERAL, new: vk::ImageLayout::GENERAL }
+}
+
+/// The first-use transition `UNDEFINED -> GENERAL`.
+pub(super) fn init_image(d: &ash::Device, cb: vk::CommandBuffer, t: &Texture) {
+    let QfotRange::Image { range, .. } = image_range(t) else { return };
+    let b = [vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(S2::NONE)
+        .src_access_mask(A2::NONE)
+        .dst_stage_mask(DST.0)
+        .dst_access_mask(DST.1)
+        .old_layout(vk::ImageLayout::UNDEFINED)
+        .new_layout(vk::ImageLayout::GENERAL)
+        .image(t.image.image)
+        .subresource_range(range)];
+    // SAFETY: `cb` is recording outside rendering; the image is live and never used before.
+    unsafe { d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&b)) };
+}
+
 impl Owner {
     fn lane_index(&self, lane: Lane) -> Option<usize> {
         self.queues.iter().position(|q| q.id == lane_id(lane))
