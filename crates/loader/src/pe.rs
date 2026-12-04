@@ -146,8 +146,9 @@ pub(crate) fn parse(b: &[u8]) -> Result<Headers, LoadError> {
         next = align_up(end, u64::from(section_alignment)).max(start + 1);
         sections.push(Section { va, vsize, raw_ptr, raw_size, chars });
     }
-    // A non-zero entry is called: it lies in a section the load maps executable (a discardable one is read-only).
-    let runs = |s: &Section| s.chars & (SCN_EXECUTE | SCN_DISCARDABLE) == SCN_EXECUTE && (s.va..s.va + s.vsize).contains(&entry);
+    // A non-zero entry is called: it lies in the file-backed part of a section the load maps executable (a discardable
+    // one is read-only; the zero-filled tail past the copied bytes holds no code).
+    let runs = |s: &Section| s.chars & (SCN_EXECUTE | SCN_DISCARDABLE) == SCN_EXECUTE && (s.va..s.va + s.copied()).contains(&entry);
     if entry != 0 && !sections.iter().any(runs) {
         return Err(LoadError::BadHeader("AddressOfEntryPoint outside an executable section"));
     }
