@@ -196,7 +196,8 @@ impl RecordList {
     /// allocation failure is returned, never an abort; a kind's capacity changes only after its reservation succeeded.
     pub fn grow(&mut self, headroom: RecordCaps) -> Result<RecordCaps, TryReserveError> {
         fn to(v: &mut Vec<impl Sized>, cap: &mut u32, need: u32, chunk: u32, max: u32) -> Result<(), TryReserveError> {
-            let want = v.len() as u32 + need;
+            // Clamped to `max` before rounding, so a huge `need` cannot overflow.
+            let want = (v.len() as u32).saturating_add(need).min(max);
             if want > *cap && *cap < max {
                 let next = (want.div_ceil(chunk) * chunk).min(max);
                 v.try_reserve_exact(next as usize - v.len())?;
@@ -386,6 +387,8 @@ mod tests {
         b.set(GuestPage::new(0).unwrap_or_else(|| unreachable!()));
         f.clear();
         assert_eq!((f.record(&[big], &b), f.len()), (Err(DrawError::Full), 0), "an aliased command needs a cut slot");
+        let huge = RecordCaps { items: u32::MAX, runs: u32::MAX, descs: u32::MAX, cuts: u32::MAX };
+        assert_eq!(RecordList::with_caps(RecordCaps { items: 0, runs: 0, descs: 0, cuts: 0 }).grow(huge).ok(), Some(RecordCaps::MAX));
         Ok(())
     }
 
