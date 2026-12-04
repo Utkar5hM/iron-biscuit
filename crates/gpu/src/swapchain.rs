@@ -21,6 +21,7 @@
 //!   retired entry holding the merged `RetireAt` of its `submitted` points.
 
 use crate::device::{Device, DeviceOwner, Error, Result};
+use crate::memory::Timeline;
 use crate::submit::Submitter;
 use crate::wsi::{AcquireSlots, RetiredList, WsiSync, Wsi};
 use ash::vk;
@@ -318,6 +319,25 @@ impl Swapchain {
         if g.acquire.iter().position(|s| *s == frame.acquire).is_some_and(|slot| g.slots.submitted(slot, point)) {
             g.uses = g.uses.after(point);
         }
+    }
+
+    /// Gives back `frame` unpresented when nothing could be recorded for it: one batch on `sub` with no command buffers
+    /// [A] waits its acquire (and signals its present semaphore, never waited) and signals `tl`'s next point, claimed and
+    /// returned. The generation retires no earlier than that point and is recreated at the next acquire, so its acquire
+    /// semaphore is not destroyed with the acquire's signal pending, and that slot and present semaphore are never used
+    /// again. A refused batch is returned; the frame is given back either way.
+    ///
+    /// # Safety
+    /// `sub` submits on the device's main queue and signals `tl`; `frame` was acquired and not submitted.
+    pub unsafe fn abandon(&mut self, sub: &mut Submitter, tl: &mut Timeline, frame: Frame) -> Result<Point> {
+        self.outstanding = self.outstanding.saturating_sub(1);
+        self.dirty = true;
+        let point = Point { queue: sub.queue_id(), value: tl.peek_next() };
+        // SAFETY: caller contract; `point` is the queue's next timeline value, claimed only once the batch is accepted.
+        unsafe { sub.submit_frame(&[], &RetireAt::NOW, &[], point, frame.sync(vk::PipelineStageFlags2::ALL_COMMANDS)) }?;
+        tl.next_value();
+        self.submitted(&frame, point);
+        Ok(point)
     }
 
     /// Presents `frame` on `sub`'s queue (the device's main queue). `Ok(false)`: suboptimal or out of date, recreated at

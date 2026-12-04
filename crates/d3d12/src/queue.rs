@@ -1046,8 +1046,8 @@ impl Owner {
 
     /// Gives an acquired `frame` back without its blit: a submit that waits its acquire, moves it to
     /// `PRESENT_SRC_KHR` (and runs `carry`'s acquire halves after their releases: the roll forward), then a present.
-    /// When that cannot be submitted the swapchain drops the frame itself (retiring its generation) and a carried
-    /// transfer is fatal. Always counted as a dropped present.
+    /// When that cannot be submitted the swapchain drops the frame unpresented after an empty batch that waits its
+    /// acquire ([`Swapchain::abandon`]) and a carried transfer is fatal. Always counted as a dropped present.
     fn retire_frame(&mut self, rt: &Runtime, qi: usize, sc: &mut Swapchain, frame: Frame, carry: Carry<'_>) -> Hresult {
         Stats::bump(&rt.stats.presents_dropped);
         let d = &rt.dev.device;
@@ -1099,7 +1099,13 @@ impl Owner {
         } else if carry.is_some() {
             self.fail(rt);
         }
-        let _ = rt.watch.observe(sc.present(&mut self.queues[qi].sub, frame));
+        let q = &mut self.queues[qi];
+        if submitted.is_none() {
+            // SAFETY: the DIRECT submitter is on the presenting main queue, signalling `tl`; the frame was not submitted.
+            q.last = rt.watch.observe(unsafe { sc.abandon(&mut q.sub, &mut q.tl, frame) }).unwrap_or(q.last);
+        } else {
+            let _ = rt.watch.observe(sc.present(&mut q.sub, frame));
+        }
         E_FAIL
     }
 
