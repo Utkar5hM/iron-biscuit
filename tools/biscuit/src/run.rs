@@ -49,14 +49,15 @@ static STAGE: AtomicUsize = AtomicUsize::new(0);
 /// The guest entry: one pointer argument (null here), a 32-bit result.
 type Entry = unsafe extern "system" fn(*const c_void) -> u32;
 
+/// Fallible output: a closed stdout must not panic (and unwind) while guest code may run.
 fn stage(at: usize, detail: &str) {
     STAGE.store(at, SeqCst);
-    println!("stage {}{detail}", STAGES[at]);
+    let _ = writeln!(std::io::stdout().lock(), "stage {}{detail}", STAGES[at]);
 }
 
 /// `on_trap`: the loader already wrote the trap line; add where the boot stood.
 fn blocked(_: &TrapRecord) {
-    println!("blocked at stage {}", STAGES[STAGE.load(SeqCst)]);
+    let _ = writeln!(std::io::stdout().lock(), "blocked at stage {}", STAGES[STAGE.load(SeqCst)]);
     let _ = std::io::stdout().flush();
 }
 
@@ -178,7 +179,7 @@ pub fn run(raw: &[String]) -> Res<()> {
     let xmem = Arc::new(Xmem::new(XmemConfig { window_bytes: WINDOW_BYTES, lowest: 0, phys_budget: WINDOW_BYTES })?);
     install_xmem(xmem.clone())?;
     let dev = device(a.device.as_deref())?;
-    println!("device: {} ({})", dev.name, dev.driver);
+    let _ = writeln!(std::io::stdout().lock(), "device: {} ({})", dev.name, dev.driver);
     let cfg = config(&dev, &cache);
     biscuit_d3d12::install(dev, xmem, cfg).map_err(|e| format!("install: {e:?}"))?;
     let mut reg = registry(&biscuit_svc::SvcConfig::with_save_root(save))?;
@@ -199,6 +200,8 @@ pub fn run(raw: &[String]) -> Res<()> {
     install_mount(mount).map_err(mount_err)?;
     stage(MOUNTED, "");
 
+    // Process lifetime from here: guest code may run on other threads until `exit`, so no unwind may unmap the image.
+    let image: &'static _ = Box::leak(Box::new(image));
     // SAFETY: the image was loaded for this purpose and is attached once.
     unsafe { image.process_attach() };
     stage(ENTERED, "");
@@ -211,8 +214,9 @@ pub fn run(raw: &[String]) -> Res<()> {
         let _ = biscuit_storage::uninstall();
     }
     let r = biscuit_d3d12::uninstall().ok_or("no runtime to uninstall")?;
-    println!("report submits={} presents={} lists_refused={} refused_calls={}", r.submits, r.presents, r.lists_refused, r.refused_calls);
-    let _ = std::io::stdout().flush();
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "report submits={} presents={} lists_refused={} refused_calls={}", r.submits, r.presents, r.lists_refused, r.refused_calls);
+    let _ = out.flush();
     // Guest code may still run on other threads: end the process with the image, the mount and the window in place
     // (`exit` runs no destructor, so nothing is detached or unmapped first).
     std::process::exit(0)
