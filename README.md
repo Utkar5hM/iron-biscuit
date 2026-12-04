@@ -35,7 +35,7 @@ The loader maps guest images and resolves imports through a registry populated b
 
 ## Status
 
-v0.1.0 hardening complete ([Spec 25](docs/specs/25-v0.1-handoff.md)), pending owner acceptance of two stated E6 misses.
+v0.1.0 hardening complete ([Spec 25](docs/specs/25-v0.1-handoff.md)); two stated E6 timing misses accepted by the owner.
 
 | v0.1.0 exit gate | RTX 5070 | AMD RDNA2 iGPU |
 |---|---|---|
