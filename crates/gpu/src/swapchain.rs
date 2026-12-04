@@ -13,8 +13,9 @@
 //!   presented) and dirty; `TIMEOUT` / `NOT_READY` `Busy`; `ERROR_OUT_OF_DATE_KHR` (no image, semaphore untouched)
 //!   recreates now and retries once, then `Busy`. Present `SUBOPTIMAL_KHR` / `ERROR_OUT_OF_DATE_KHR` releases the image
 //!   and still runs the semaphore wait [A]: dirty. Anything else (surface lost, device lost) is `Error::Vk`.
-//! - **Recreate** only inside `acquire`, never with a frame outstanding, and only once the polled `Completed` reached every
-//!   submit of the live generation (else `Busy`). A `0x0` current or maximum extent creates
+//! - **Recreate** only inside `acquire`, never with a frame outstanding, and only once every submit of the live generation
+//!   completed: the polled `Completed` reached them, or a wait of at most the acquire's `timeout_ns` on the timelines
+//!   registered with [`Swapchain::set_timeline`] saw them complete (else `Busy`). A `0x0` current or maximum extent creates
 //!   nothing (VUID-VkSwapchainCreateInfoKHR-imageExtent-01689): `Acquire::Minimized` until it is nonzero. Otherwise the
 //!   new swapchain takes `oldSwapchain`, `generation` is bumped, and the old swapchain, views and semaphores park in a
 //!   retired entry holding the merged `RetireAt` of its `submitted` points.
@@ -23,7 +24,7 @@ use crate::device::{Device, DeviceOwner, Error, Result};
 use crate::submit::Submitter;
 use crate::wsi::{AcquireSlots, RetiredList, WsiSync, Wsi};
 use ash::vk;
-use biscuit_mem::timeline::{Completed, Point, RetireAt};
+use biscuit_mem::timeline::{Completed, MAX_QUEUES, Point, QueueId, RetireAt};
 use std::sync::Arc;
 
 /// Result of [`Swapchain::acquire`].
@@ -180,6 +181,8 @@ pub struct Swapchain {
     dirty: bool,
     outstanding: u32,
     retired: RetiredList<Generation>,
+    /// Timeline semaphore per queue id ([`Swapchain::set_timeline`]); null when not registered.
+    timelines: [vk::Semaphore; MAX_QUEUES],
 }
 
 impl Swapchain {
@@ -208,6 +211,7 @@ impl Swapchain {
             dirty: true,
             outstanding: 0,
             retired: RetiredList::default(),
+            timelines: [vk::Semaphore::null(); MAX_QUEUES],
         };
         this.recreate()?;
         Ok(this)
@@ -238,6 +242,11 @@ impl Swapchain {
         self.outstanding
     }
 
+    /// Registers the timeline semaphore that `queue`'s frame submits signal, so that a recreate can wait for them.
+    pub fn set_timeline(&mut self, queue: QueueId, semaphore: vk::Semaphore) {
+        self.timelines[queue.index()] = semaphore;
+    }
+
     /// Requests a recreate at the next `acquire` (a window resize), with the extent used when the surface leaves it to
     /// the application (`currentExtent = 0xFFFF_FFFF`).
     pub fn resize(&mut self, extent_hint: vk::Extent2D) {
@@ -249,7 +258,7 @@ impl Swapchain {
     /// `timeout_ns` bounds the acquire itself; the slot check before it is a query of `done`, never a wait.
     pub fn acquire(&mut self, done: &Completed, timeout_ns: u64) -> Result<Acquire> {
         if self.dirty || self.live.is_none() {
-            if !self.can_recreate(done) {
+            if !self.can_recreate(done, timeout_ns) {
                 return Ok(Acquire::Busy);
             }
             match self.recreate()? {
@@ -277,7 +286,7 @@ impl Swapchain {
                 Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => return Ok(Acquire::Busy),
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                     self.dirty = true;
-                    if !retry || !self.can_recreate(done) {
+                    if !retry || !self.can_recreate(done, timeout_ns) {
                         return Ok(Acquire::Busy);
                     }
                     match self.recreate()? {
@@ -422,11 +431,26 @@ impl Swapchain {
         }
     }
 
-    /// No frame is outstanding and `done` has reached every submit of the live generation (a query, never a wait).
-    /// Creating with `oldSwapchain` while frame submits of it (each waiting an acquire semaphore) are still queued blocked
-    /// `vkCreateSwapchainKHR` in one desktop driver indefinitely [M: `slice5-load --mode present`], so recreate polls.
-    fn can_recreate(&self, done: &Completed) -> bool {
-        self.outstanding == 0 && self.live.as_ref().is_none_or(|g| g.uses.is_retired(done))
+    /// No frame is outstanding and every submit of the live generation completed: `done` reached it, or a wait of at
+    /// most `timeout_ns` on the registered timelines saw it (false when one of its queues is not registered). Creating
+    /// with `oldSwapchain` while frame submits of it (each waiting an acquire semaphore) are still queued blocked
+    /// `vkCreateSwapchainKHR` in one desktop driver indefinitely [M: `slice5-load --mode present`], so recreate never
+    /// starts before they completed; polling alone drops the present of every frame whose `done` predates the last one.
+    fn can_recreate(&self, done: &Completed, timeout_ns: u64) -> bool {
+        if self.outstanding != 0 {
+            return false;
+        }
+        let Some(g) = self.live.as_ref().filter(|g| !g.uses.is_retired(done)) else { return true };
+        let (mut sems, mut values, mut n) = ([vk::Semaphore::null(); MAX_QUEUES], [0; MAX_QUEUES], 0);
+        for q in (0..MAX_QUEUES as u8).filter_map(QueueId::new).filter(|&q| g.uses.value(q) > done.get(q)) {
+            if self.timelines[q.index()] == vk::Semaphore::null() {
+                return false;
+            }
+            (sems[n], values[n], n) = (self.timelines[q.index()], g.uses.value(q), n + 1);
+        }
+        let info = vk::SemaphoreWaitInfo::default().semaphores(&sems[..n]).values(&values[..n]);
+        // SAFETY: timeline semaphores of this device's queues, live while the swapchain is (registered by the owner).
+        unsafe { self.device.wait_semaphores(&info, timeout_ns) }.is_ok()
     }
 
     /// Re-queries the surface and creates a new generation (retiring the live one).

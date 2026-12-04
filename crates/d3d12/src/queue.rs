@@ -116,14 +116,18 @@ pub struct GuestQ {
 impl GuestQ {
     /// An owner command buffer (pre copies, transfer halves, present blit), begun.
     fn cb(&mut self, d: &ash::Device) -> Option<vk::CommandBuffer> {
-        let cb = match self.spare.pop() {
-            Some(cb) => cb,
-            None => {
-                let info = vk::CommandBufferAllocateInfo::default().command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1);
-                // SAFETY: owner-only pool (owner lock).
-                unsafe { d.allocate_command_buffers(&info) }.ok()?.pop()?
-            }
-        };
+        if self.spare.is_empty() {
+            // `done` can predate a blocking acquire (present blit): reuse what retired since. Else one call doubles the
+            // pool (as many as are in flight), so a peak first reached after warm-up finds spares.
+            // SAFETY: a query (never a wait) of this queue's live timeline semaphore.
+            self.recycle(unsafe { d.get_semaphore_counter_value(self.tl.semaphore()) }.unwrap_or(0));
+        }
+        if self.spare.is_empty() {
+            let info = vk::CommandBufferAllocateInfo::default().command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY);
+            // SAFETY: owner-only pool (owner lock).
+            self.spare = unsafe { d.allocate_command_buffers(&info.command_buffer_count(self.pending.len().max(1) as u32)) }.ok()?;
+        }
+        let cb = self.spare.pop()?;
         let begin = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         // SAFETY: a buffer of a `RESET_COMMAND_BUFFER` pool that is not pending (spare); begin resets it.
         if unsafe { d.begin_command_buffer(cb, &begin) }.is_err() {
@@ -147,12 +151,9 @@ impl GuestQ {
         self.pending.push_back((point.value, cb));
     }
 
-    fn recycle(&mut self, done: &Completed) {
-        while self.pending.front().is_some_and(|&(v, _)| v <= done.get(self.id)) {
-            if let Some((_, cb)) = self.pending.pop_front() {
-                self.spare.push(cb);
-            }
-        }
+    fn recycle(&mut self, done: u64) {
+        let n = self.pending.iter().take_while(|&&(v, _)| v <= done).count();
+        self.spare.extend(self.pending.drain(..n).map(|(_, cb)| cb));
     }
 }
 
@@ -361,6 +362,7 @@ impl Owner {
         sub.set_timeline(BIND_Q, self.bind_tl.semaphore());
         self.binder.set_timeline(id, sem);
         rt.timelines[id.index()].store(sem.as_raw(), Ordering::Release);
+        self.swapchain.iter_mut().for_each(|sc| sc.set_timeline(id, sem));
         let waits = self.acquire_waits(family, sub.queue());
         let i = self.queues.len();
         self.queues.push(GuestQ {
@@ -407,7 +409,7 @@ impl Owner {
             t.retire_completed(done_seq);
         }
         for q in &mut self.queues {
-            q.recycle(&done);
+            q.recycle(done.get(q.id));
         }
         if let Some(s) = &mut self.swapchain {
             s.collect(&done);
